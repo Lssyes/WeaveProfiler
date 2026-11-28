@@ -4,41 +4,29 @@
 
 > **See what every SM/CU and warp/wave is doing microsecond by microsecond — an automated intra-kernel GPU profiling framework built for modern asynchronous pipelines and agent-driven Recursive Self-Improvement (RSI).**
 
-**WeaveProfiler** aligns **closed-loop automated intra-kernel software instrumentation** with **same-run hardware utilization counters** in a single static four-panel timeline image (`overview.png`). It integrates directly inside AI coding agents (`Claude Code`, `Qwen Code`, `OpenAI Codex CLI`, `Antigravity`) via **`Skill + MCP + Hook`**, and also provides a standalone CLI and Python SDK. Across **CUDA C++, HIP C++, Triton (NVIDIA PTX & AMD AMDGCN), and CuTeDSL**, all probe injection and verification run in isolated scratch copies with zero edits to production code or function signatures.
+**WeaveProfiler** aligns **automated intra-kernel software instrumentation** with **same-run hardware utilization counters** in a timeline image. It integrates directly inside AI coding agents (`Claude Code`, `Qwen Code`, `OpenAI Codex CLI`, `Antigravity`) via **`Skill + MCP + Hook`**, and also provides a standalone CLI. Across **CUDA C++, HIP C++, Triton, and CuTeDSL**, semantic stage identification is handled by an LLM, while probe injection and output post-processing are executed by deterministic code to maximize reliability and stability.
 
 ---
 
 ## 1. Why WeaveProfiler
 
-Modern LLM kernels (MegaMoE, FlashAttention-3, FlashMLA, GDN) increasingly run as **persistent fused megakernels**: warps inside each CTA split up data loading, matrix math, and inter-GPU communication, hiding latency behind multi-stage **asynchronous hardware pipelines** (NVIDIA `cp.async` / TMA / `wgmma` / `tcgen05`, AMD `buffer_load` / `vmcnt` / `MFMA`). Tuning them comes down to two numbers: **in-flight depth `d`** (how many async operations are concurrently in flight) and **Exposed Wait** (how much time warps actually spend stalled at wait instructions).
+Modern LLM kernels (MegaMoE, FlashAttention-3, FlashMLA, GDN) increasingly run as **persistent fused megakernels**: warps inside each CTA split up data loading, matrix math, and inter-GPU communication, hiding latency behind multi-stage **asynchronous hardware pipelines** (NVIDIA `cp.async` / TMA / `wgmma` / `tcgen05`, AMD `buffer_load` / `vmcnt` / `MFMA`).
 
 Existing hardware profilers and free-form LLM code edits hit three practical roadblocks:
 
-1. **Free-form code edits break traces without verification**: Vendor profilers (`nsys`, `rocprofv3`) treat each kernel launch as a black box. Asking an LLM to rewrite kernel source for instrumentation routinely leaves unpaired spans across branches, misses warps, overflows buffers, or slows down hot loops.
-2. **Async instructions get mismeasured as instant synchronous calls**: Source-level probes close right after non-blocking issue, missing lowered commit/wait points (such as Triton's `commit_group` / `wait_group` or AMD's `s_waitcnt vmcnt(N)`). Load durations look `30×–120×` shorter than reality, in-flight depth reads `d = 0`, and real wait stalls get lumped into compute stages.
+1. **Free-form code edits break traces without verification**: Vendor profilers (`nsys`, `rocprofv3`) treat each kernel launch as a black box. Asking an LLM to rewrite kernel source for instrumentation routinely misses warps, overflows buffers, or slows down hot loops.
+2. **Async instructions get mismeasured as instant synchronous calls**: Source-level probes close right after non-blocking issue, missing lowered commit/wait points (such as Triton's `commit_group` / `wait_group` or AMD's `s_waitcnt vmcnt(N)`), making load durations look `30×–120×` shorter than reality.
 3. **Heavy recorder state triggers register spills or occupancy cliffs**: Production fused kernels run right up against register and shared-memory limits. Adding 4–10 live registers causes `STL/LDL` local-memory spills, while kilobyte shared-memory buffers drop occupancy (e.g., `2 → 1 CTA/SM`).
 
 ---
 
-## 2. Core Idea & Four Key Designs
+## 2. Core Idea & Three Key Designs
 
-> **Core Idea**: Only **recognizing stage boundaries** requires an LLM to read source code; probe injection, async pairing, and trace checks can all run as **deterministic rules**. And because hardware async queues retire work in FIFO order, runtime probe state fits in **one 32-bit register** (`0 B` shared memory).
-
-```text
-Protected Source (Read-Only) ──► Read-Only Stage Identification (LLM) ──► probe.json
-                                                                              │
-                                                                              ▼
-             Out-of-Workspace Auto-Injection (C++/CuTe Source · NVIDIA PTX / AMD AMDGCN Async Pass)
-                                                                              │
-                                                                              ▼
-                       Same-Run HW Sampling (200 kHz nsys / rocprof-sys) + Four Hard Gates
-                         ├── Any gate fails ──► return offending probes in feedback.json -> coarsen & retry
-                         └── All gates pass ──► render aligned 4-panel overview.png + HMAC-SHA256 seal
-```
+> **Core Idea**: Only **recognizing stage boundaries** requires an LLM to read source code; probe injection, async pairing, and trace checks can all run as **deterministic code**.
 
 ### 2.1 Closed-Loop Auto-Instrumentation & Four Hard Gates
-- **Read-only stage identification + automatic injection**: The LLM only reads kernel code and outputs warp roles plus line boundaries (`probe.json`). Deterministic tooling injects probes into a scratch copy—and for Triton kernels, instruments **NVIDIA PTX and AMD AMDGCN assembly directly** without touching Python loops.
-- **Four fail-closed checks**: (1) **Assembly & resources** (core instruction order preserved, zero added spill `Δspill ≤ 0 B`, zero added shared memory `Δsmem ≤ 0 B`); (2) **Numerical output** (matches unmodified baseline); (3) **Trace completeness** (every `begin` paired with `end`, zero drops, 100% physical warp/wave64 coverage); (4) **Bidirectional overhead** (steady-state median runtime within `±10%`; over-budget probes are automatically coarsened and re-verified).
+- **Read-only stage identification + automatic injection**: Inside AI coding agents, **`Skill + MCP + Hook`** work together—the `Skill` defines the profiling workflow, lifecycle `Hooks` (`PreToolUse` / `PostToolUse` / `Stop`) block unsealed source edits and stray probe pollution, and the standalone `MCP` server exposes the profiling tools. The LLM only reads kernel code to emit warp roles and stage line boundaries (`probe.json`), after which deterministic code behind `MCP` injects probes and runs verification in an isolated scratch copy outside the workspace (for Triton kernels, direct **NVIDIA PTX and AMD AMDGCN assembly** async instrumentation is also supported).
+- **Four fail-closed checks**: (1) **Assembly order & spill check** (core instruction order preserved, zero added spill `Δspill ≤ 0 B`, unchanged occupancy); (2) **Numerical output** (matches unmodified baseline); (3) **Trace completeness** (every `begin` paired with `end`, zero drops, 100% physical warp/wave64 coverage); (4) **Bidirectional overhead** (steady-state median runtime within `±10%`; over-budget probes are automatically coarsened and re-verified).
 - **Out-of-workspace tamper protection**: Validation runs in a separate MCP process signing `HMAC-SHA256` seals, paired with lifecycle hooks and optional `bubblewrap` read-only mounts so agents cannot relax thresholds or leave stray edits.
 
 ### 2.2 Asynchronous Pipeline Tracing (Single-Warp & Cross-Warp)
@@ -49,7 +37,7 @@ Protected Source (Read-Only) ──► Read-Only Stage Identification (LLM) ─�
 - **Per-warp buffer slices + single-register state (`WP_CTX_REG`)**: Each `(CTA, warp/wave)` writes 16-byte records sequentially from `lane 0` with **zero atomics and zero cross-warp sync**. `WP_CTX_REG` packs slot ID and write cursor into **one 32-bit register and `0 B` shared memory** (initialized before `setmaxnreg`), with an optional `16 B` shared-memory fallback (`WP_CTX_SMEM`).
 - **Cycle-counter calibration + out-of-band binding**: Hot loops read fast local cycle counters (`%clock64` / `s_memtime`) anchored by open/close wall clocks, fusing back-to-back stage boundaries into one clock read; multi-header C++ kernels bind buffers via module-scope device symbols without changing any `__global__` / `__device__` function signature.
 
-### 2.4 Silicon-Calibrated Hardware Utilization Curves (Avoiding Static Datasheet Distortion)
+### Implementation Details: Silicon-Calibrated Hardware Utilization Curves (Avoiding Static Datasheet Distortion)
 Raw vendor profiler percentages can severely misrepresent hardware headroom on regulated or derived GPU SKUs. WeaveProfiler calibrates Panel (A) curves against first-principles silicon microbenchmarks (pure-compute + full-memory GEMM):
 - **NVIDIA H20 (`sm_90a`) — `1/4` Die-Width Calibration (`×4.0`)**: `nsys` normalizes `Tensor Active` against the full GH100 die's Tensor pipe width, capping a 100%-saturated H20 kernel at `25%` raw; WeaveProfiler automatically detects H20 and restores `×4.0`.
 - **AMD Instinct MI308X (`gfx942`, 80 CUs) — Live Dynamic-Clock Cycle Duty (Eliminating the `398.7T` Denominator Trap)**:
