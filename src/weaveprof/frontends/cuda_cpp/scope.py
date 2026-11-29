@@ -1,0 +1,356 @@
+"""What probes need between functions (UI 2.4, rules 9 and 11 to 14).
+
+Responsible for: finding the kernel by name; finding the chain of functions
+that leads from it to every probe, by the names of the calls, across the
+files of `sources` and through functions that hold no probe themselves; for
+each function on that chain, where its scope object goes and which
+statements that call the next function are to be wrapped.
+Not responsible for: where a probe may go inside a function (local);
+writing anything (write).
+
+Calls are matched by name alone: the tree knows no types. Every call
+spelled with the name of a function on the chain is wrapped, whichever
+overload it reaches; that costs a little and breaks nothing. A call made
+through a pointer or from inside a macro cannot be seen. If that is the
+only way to a probe the probe is refused; if a visible call exists too, the
+unseen one is missed and the records come out of order (UI 2.4 rule 12).
+
+Functions that are not on the chain are left alone, another kernel that
+calls the same probed function included.
+"""
+
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+
+from tree_sitter import Node
+
+from weaveprof.formats.feedback import Problem, Rejected
+from weaveprof.formats.probe import FILE_NAME, ProbeSpec
+from weaveprof.formats.vocab import Action, Check
+from weaveprof.frontends.base import ProbeSite, ScopeSite
+from weaveprof.frontends.cuda_cpp.local import Illegal, Spot, check, line_before, point
+from weaveprof.frontends.cuda_cpp.tree import BLOCKS, Source
+
+_CONDITIONALS = ("preproc_if", "preproc_ifdef")
+
+
+@dataclass(frozen=True, eq=False)
+class _Function:
+    """A function defined in the sources. Compared by identity: overloads share a name."""
+
+    name: str
+    file: str
+    source: Source
+    node: Node
+    calls: tuple[tuple[str, Node], ...]  # calls in its body to names defined in the sources
+
+    @property
+    def lines(self) -> tuple[int, int]:
+        return self.source.lines(self.node)
+
+    def holds(self, site: ProbeSite) -> bool:
+        return site.file == self.file and self.lines[0] <= site.line <= self.lines[1]
+
+
+def scopes(
+    probe: ProbeSpec, sources: dict[str, Source], sites: tuple[ProbeSite, ...]
+) -> tuple[ScopeSite, ...]:
+    """The scope object and the wrapped calls of every function between the
+    kernel and a probe, in the order of the sources. Raises Rejected."""
+    functions = _functions(sources)
+    by_name: dict[str, list[_Function]] = {}
+    for function in functions:
+        by_name.setdefault(function.name, []).append(function)
+
+    def callees(function: _Function) -> list[_Function]:
+        return [callee for name, _ in function.calls for callee in by_name[name]]
+
+    entry = _entry(probe.kernel, by_name.get(probe.kernel, []))
+    probed = [function for function in functions if any(map(function.holds, sites))]
+    from_entry = _closure([entry], callees)
+    # A function leads to a probe if it holds one or calls a function that does.
+    leading = set(probed)
+    while grown := [f for f in functions if f not in leading and leading & set(callees(f))]:
+        leading.update(grown)
+    chain = [function for function in functions if function in from_entry and function in leading]
+
+    def blame(function: _Function) -> str:
+        """The first declaration of probe.json that sits in or below this function."""
+        below = _closure([function], callees)
+        return next(s.marks[0].ref for s in sites if any(f.holds(s) for f in below))
+
+    def blame_callee(name: str) -> str:
+        return blame(next(function for function in chain if function.name == name))
+
+    problems = _chain_problems(probe.kernel, sites, probed, chain, callees, blame)
+    wanted = {function.name for function in chain}
+    wrapped = {f: _wrapped(f, wanted, blame_callee, problems) for f in chain}
+    problems += _probes_inside_calls(sites, wrapped)
+    found = []
+    for function in chain if not problems else []:
+        try:
+            found.append(_scope(function, function is entry, sites, wrapped))
+        except Illegal as illegal:
+            what = f"{function.file}: {function.name}: {illegal.what}"
+            problems.append(_problem(what, blame(function), Action.MOVE, **illegal.measured))
+    if problems:
+        raise Rejected(problems, next=f"Move the listed probes in {FILE_NAME} and call again.")
+    return tuple(found)
+
+
+def _functions(sources: dict[str, Source]) -> list[_Function]:
+    """Every named function with a body, in the order of the sources. What is
+    nested in another function is not one: a macro followed by a braced block
+    reads as a definition."""
+    found: list[tuple[str, str, Source, Node]] = []
+    for file, source in sources.items():
+        stack = [source.root]
+        while stack:
+            node = stack.pop()
+            if node.type != "function_definition":
+                stack.extend(reversed(node.children))
+                continue
+            name = _name(node.child_by_field_name("declarator"))
+            body = node.child_by_field_name("body")
+            if name is not None and body is not None and body.type == "compound_statement":
+                found.append((name, file, source, node))
+    defined = {name for name, _, _, _ in found}
+    return [_Function(*each, _calls(each[3], defined)) for each in found]
+
+
+def _name(node: Node | None) -> str | None:
+    """The plain name a declarator or a callee ends in: no namespace, no
+    template arguments, no object. None for operators and the like."""
+    while node is not None:
+        if node.type in ("identifier", "field_identifier"):
+            return node.text.decode()
+        if node.type in ("qualified_identifier", "template_function", "template_method"):
+            node = node.child_by_field_name("name")
+        elif node.type == "field_expression":
+            node = node.child_by_field_name("field")
+        else:
+            node = node.child_by_field_name("declarator")
+    return None
+
+
+def _calls(function: Node, defined: set[str]) -> tuple[tuple[str, Node], ...]:
+    """Calls in a function, lambdas included, to names defined in the sources."""
+    found = []
+    stack = [function.child_by_field_name("body")]
+    while stack:
+        node = stack.pop()
+        if node.type == "call_expression":
+            name = _name(node.child_by_field_name("function"))
+            if name in defined:
+                found.append((name, node))
+        stack.extend(reversed(node.children))
+    return tuple(found)
+
+
+def _closure(
+    start: Iterable[_Function], callees: Callable[[_Function], list[_Function]]
+) -> set[_Function]:
+    """The start functions and everything they call, directly or not."""
+    found: set[_Function] = set()
+    stack = list(start)
+    while stack:
+        function = stack.pop()
+        if function not in found:
+            found.add(function)
+            stack.extend(callees(function))
+    return found
+
+
+def _entry(kernel: str, candidates: list[_Function]) -> _Function:
+    """Rule 9: the one function named like the kernel."""
+    if len(candidates) == 1:
+        return candidates[0]
+    where = f"{FILE_NAME}:/kernel"
+    if not candidates:
+        what = f"no function named {kernel} is defined in the sources"
+        problem = Problem(
+            check=Check.INPUT, what=what, where=where, action=Action.FIX_INPUT, who="agent"
+        )
+        raise Rejected([problem], next=f"Fix the kernel name or the sources in {FILE_NAME}.")
+    problem = Problem(
+        check=Check.INPUT,
+        what=f"{kernel} is defined more than once in the sources",
+        measured={"definitions": [f"{f.file}:{f.lines[0]}" for f in candidates]},
+        where=where,
+        action=Action.NONE,
+        who="user",
+    )
+    raise Rejected([problem], next="Ask the user which definition is the kernel to profile.")
+
+
+def _chain_problems(
+    kernel: str,
+    sites: tuple[ProbeSite, ...],
+    probed: list[_Function],
+    chain: list[_Function],
+    callees: Callable[[_Function], list[_Function]],
+    blame: Callable[[_Function], str],
+) -> list[Problem]:
+    """Probes outside any named function, probes the kernel does not reach
+    (rule 12), and recursion on the way (rule 14)."""
+    problems = []
+    for site in sites:
+        if not any(function.holds(site) for function in probed):
+            what = f"{site.file}:{site.line}: this probe is not in a function with a plain name"
+            problems.append(_problem(what, site.marks[0].ref, Action.MOVE))
+    for function in probed:
+        if function not in chain:
+            what = (
+                f"no chain of calls from {kernel} to {function.name} was found in the sources; "
+                "if it passes through another file, list that file in sources"
+            )
+            problems.append(_problem(what, blame(function), Action.ADD_SOURCE))
+    recursive = [f for f in chain if f in _closure(callees(f), callees)]
+    if recursive:
+        names = sorted({function.name for function in recursive})
+        what = "a probe is in, or reached through, a recursive function"
+        problems.append(_problem(what, blame(recursive[0]), Action.MOVE, functions=names))
+    return problems
+
+
+def _wrapped(
+    function: _Function, wanted: set[str], blame: Callable[[str], str], problems: list[Problem]
+) -> list[tuple[str, Spot]]:
+    """Rule 13: the statements of `function` that call a function on the chain,
+    each of which must stand on its own so that it can be wrapped."""
+    found: list[tuple[str, Spot]] = []
+    for name, call in function.calls:
+        if name not in wanted:
+            continue
+        line = function.source.lines(call)[0]
+        try:
+            found.append((name, _own_statement(call, function.source)))
+        except Illegal as illegal:
+            what = f"{function.file}:{line}: the call to {name} {illegal.what}"
+            problems.append(_problem(what, blame(name), Action.MOVE, line=line, calls=name))
+    return found
+
+
+def _probes_inside_calls(
+    sites: tuple[ProbeSite, ...], wrapped: dict[_Function, list[tuple[str, Spot]]]
+) -> list[Problem]:
+    """A probe of the caller inside a wrapped statement: in a lambda handed to
+    the callee, say. The caller's position in its buffer is stale while the
+    callee runs, so that probe would write over the callee's records."""
+    problems: dict[tuple[str, int], Problem] = {}  # one per declaration and statement
+    for function, calls in wrapped.items():
+        for name, spot in calls:
+            first, last = spot.lines
+            for site in sites:
+                inside = first < site.line <= last if site.before else first <= site.line < last
+                if site.file == function.file and inside:
+                    ref = site.marks[0].ref
+                    what = (
+                        f"{site.file}:{site.line}: this probe is inside a statement that calls "
+                        f"{name}, which holds or leads to probes itself"
+                    )
+                    problems.setdefault((ref, first), _problem(what, ref, Action.MOVE, line=first))
+    return list(problems.values())
+
+
+def _own_statement(call: Node, source: Source) -> Spot:
+    """The statement a call is in, if that statement is the call and little else."""
+    statement = call
+    while statement.parent.type not in BLOCKS:
+        statement = statement.parent
+    if statement.type not in ("expression_statement", "declaration"):
+        raise Illegal("is part of a larger statement: a condition, a return, a loop without braces")
+    try:
+        spot = point(source, source.lines(statement)[0])
+    except Illegal:
+        spot = None
+    if spot is None or spot.statements[0] != statement:
+        raise Illegal("shares its line with other code")
+    try:
+        check(spot, must_leave_at_end=True)
+    except Illegal as illegal:
+        raise Illegal(f"cannot be wrapped: {illegal.what}") from None
+    return spot
+
+
+def _scope(
+    function: _Function,
+    is_entry: bool,
+    sites: tuple[ProbeSite, ...],
+    wrapped: dict[_Function, list[tuple[str, Spot]]],
+) -> ScopeSite:
+    source = function.source
+    spots = list(dict.fromkeys(spot for _, spot in wrapped[function]))
+    call_sites = tuple(
+        (line_before(spot.statements[0], source), spot.lines[1]) for spot in spots
+    )
+    needs = [site.line for site in sites if function.holds(site)] + [a for a, _ in call_sites]
+    called_from = sum(
+        name == function.name for calls in wrapped.values() for name, _ in dict.fromkeys(calls)
+    )
+    return ScopeSite(
+        function=function.name,
+        file=function.file,
+        line=_scope_line(function, needs),
+        is_kernel_entry=is_entry,
+        call_sites=call_sites,
+        lines=function.lines,
+        called_from=called_from,
+    )
+
+
+def _scope_line(function: _Function, needs: list[int]) -> int:
+    """Rule 12: before the first statement of the function body that holds a
+    probe or a wrapped call.
+
+    When that statement is an `#if` and one of its branches holds everything
+    that needs the scope object, the object goes inside that branch: bodies
+    wrapped whole in an `#if` are common, and a scope object that lives
+    through all the set-up code keeps a register busy for nothing.
+    """
+    source, block = function.source, function.node.child_by_field_name("body")
+    while True:
+        first = next(s for s in _statements(block) if _holds_any(s, needs, source))
+        branches = [first]
+        while first.type in _CONDITIONALS and branches[-1].child_by_field_name("alternative"):
+            branches.append(branches[-1].child_by_field_name("alternative"))
+        inside = [
+            branch
+            for branch in branches
+            if all(any(_holds_any(s, [n], source) for s in _statements(branch)) for n in needs)
+        ]
+        if first.type in _CONDITIONALS and inside:
+            block = inside[0]
+            continue
+        line = source.lines(first)[0]
+        if source.span(line, line).code_start != first.start_byte:
+            raise Illegal(
+                "the first statement that needs the scope object shares its line with other code",
+                line=line,
+            )
+        return line_before(first, source)
+
+
+def _statements(block: Node) -> list[Node]:
+    """The statements in sequence in a block: not its braces, directives or condition."""
+    return [
+        child
+        for index, child in enumerate(block.children)
+        if child.is_named and child.type != "comment" and block.field_name_for_child(index) is None
+    ]
+
+
+def _holds_any(node: Node, lines: list[int], source: Source) -> bool:
+    first, last = source.lines(node)
+    return any(first <= line <= last for line in lines)
+
+
+def _problem(what: str, ref: str, action: Action, **measured: object) -> Problem:
+    return Problem(
+        check=Check.INPUT,
+        what=what,
+        measured=measured,
+        where=f"{FILE_NAME}:{ref}",
+        action=action,
+        who="agent",
+    )

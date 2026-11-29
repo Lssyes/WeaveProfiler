@@ -11,7 +11,9 @@ ERROR node there and reads on (UI 5).
 """
 
 from bisect import bisect_right
+from collections.abc import Iterable
 from dataclasses import dataclass
+from pathlib import Path
 
 import tree_sitter
 import tree_sitter_cpp
@@ -106,6 +108,11 @@ def parse(data: bytes) -> Source:
     for line in data.splitlines(keepends=True):
         starts.append(starts[-1] + len(line))
     return Source(data, _PARSER.parse(data).root_node, tuple(starts))
+
+
+def parse_files(names: Iterable[str], source_dir: Path) -> dict[str, Source]:
+    """Parse each named file of the source directory, keeping the order of the names."""
+    return {name: parse((source_dir / name).read_bytes()) for name in names}
 
 
 def block_around(span: Span, source: Source) -> Node:

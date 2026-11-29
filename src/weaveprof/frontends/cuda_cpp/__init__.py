@@ -7,16 +7,18 @@ Not responsible for: the recorder itself (recorders), building or running.
 
     tree   the syntax tree of one file, and how lines map onto it
     local  where probes go, as far as one function can tell
+    scope  what probes need between functions: scope objects and call sites
 
-Not implemented yet: `plan` needs the scope objects and call sites of
-rw/03-inject-scope on top of `local.place`; `write` arrives in
-rw/05-inject-write, `find_binaries` in rw/11-checks-binary.
+Not implemented yet: `write` arrives in rw/05-inject-write, `find_binaries`
+in rw/11-checks-binary.
 """
 
 from pathlib import Path
 
 from weaveprof.formats.probe import ProbeSpec
 from weaveprof.frontends.base import InjectionPlan, RecorderConstants
+from weaveprof.frontends.cuda_cpp import local, scope
+from weaveprof.frontends.cuda_cpp.tree import parse_files
 
 
 class CudaCpp:
@@ -24,7 +26,9 @@ class CudaCpp:
     suffixes = (".cu", ".cuh", ".cpp", ".cc", ".h", ".hpp")
 
     def plan(self, probe: ProbeSpec, source_dir: Path) -> InjectionPlan:
-        raise NotImplementedError("cuda_cpp.plan arrives in rw/03-inject-scope")
+        sources = parse_files(probe.sources, source_dir)
+        sites = local.place(probe, sources)
+        return InjectionPlan(self.name, sites, scope.scopes(probe, sources, sites))
 
     def write(self, plan: InjectionPlan, copy_dir: Path, constants: RecorderConstants) -> None:
         raise NotImplementedError("cuda_cpp.write arrives in rw/05-inject-write")

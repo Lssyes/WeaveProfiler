@@ -56,9 +56,11 @@ class ScopeSite:
     file: str
     line: int  # the object is placed before this line
     is_kernel_entry: bool
-    # Statements in this function that call another probed function, as
-    # (first line, last line): the recorder state is saved around each.
+    # Statements in this function that call another function with a scope
+    # object, as (line to save before, line to restore after).
     call_sites: tuple[tuple[int, int], ...]
+    lines: tuple[int, int]  # first and last line of the function: which probes it holds
+    called_from: int  # how many of all the call sites above call this function
 
 
 @dataclass(frozen=True)
