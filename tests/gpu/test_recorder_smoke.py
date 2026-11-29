@@ -163,5 +163,126 @@ class RecorderSmokeTest(unittest.TestCase):
         self.assertTrue(res["summary"].get("errors"))
 
 
+@unittest.skipUnless(ENABLED, "set WEAVEPROF_GPU_SMOKE=1 on a machine with nvcc, PyTorch, Triton, and an NVIDIA GPU")
+class CuteRecorderRealTorchSmokeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        import torch
+
+        if getattr(torch, "_is_wp_test_fake_torch", False) or not hasattr(torch, "_C"):
+            raise AssertionError("CuteRecorderRealTorchSmokeTest requires real PyTorch, not the offline fake stub")
+        cute_test_path = ROOT / "tests" / "test_cute_recorder.py"
+        spec = importlib.util.spec_from_file_location("_wp_gpu_smoke_cute_recorder", str(cute_test_path))
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"cannot load {cute_test_path}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        if getattr(mod, "USING_FAKE_TORCH", True):
+            raise AssertionError("test_cute_recorder activated USING_FAKE_TORCH despite real PyTorch being installed")
+        if sys.modules.get("torch") is not torch:
+            raise AssertionError("sys.modules['torch'] was replaced while loading test_cute_recorder")
+        cls.cute_mod = mod
+
+    def _run_cute_case(self, cls_name: str, method_name: str) -> None:
+        import torch
+
+        self.assertFalse(getattr(torch, "_is_wp_test_fake_torch", False))
+        self.assertFalse(self.cute_mod.USING_FAKE_TORCH)
+        case_cls = getattr(self.cute_mod, cls_name)
+        case = case_cls(method_name)
+        case.setUp()
+        try:
+            getattr(case, method_name)()
+        finally:
+            case.tearDown()
+
+    def test_cute_open_and_event_pack_aux_in_high_32_bits(self):
+        self._run_cute_case("RecorderBehaviorTests", "test_open_and_event_pack_aux_in_high_32_bits")
+
+    def test_cute_gran1_selects_linear_thread_zero_only(self):
+        self._run_cute_case("RecorderBehaviorTests", "test_gran1_selects_linear_thread_zero_only")
+
+    def test_cute_gran0_selects_one_lane_per_warp(self):
+        self._run_cute_case("RecorderBehaviorTests", "test_gran0_selects_one_lane_per_warp")
+
+    def test_cute_store_and_open_fail_closed_on_capacity_and_slot(self):
+        self._run_cute_case("RecorderBehaviorTests", "test_store_and_open_fail_closed_on_capacity_and_slot")
+
+    def test_cute_meta_has_arch_backend_numeric_gran_and_decodes_as_nvidia(self):
+        self._run_cute_case("DumpBehaviorTests", "test_meta_has_arch_backend_numeric_gran_and_decodes_as_nvidia")
+
+    def test_cute_dump_counts_by_low_tag_not_timestamp_or_aux(self):
+        self._run_cute_case("DumpBehaviorTests", "test_dump_counts_by_low_tag_not_timestamp_or_aux")
+
+    def test_cute_dump_rejects_noncontiguous_zero_tag_gap(self):
+        self._run_cute_case("DumpBehaviorTests", "test_dump_rejects_noncontiguous_zero_tag_gap")
+
+    def test_cute_gran_strings_conflicts_and_amd_targets_are_rejected(self):
+        self._run_cute_case("DumpBehaviorTests", "test_gran_strings_conflicts_and_amd_targets_are_rejected")
+
+    def test_cute_gran1_records_numeric_sm_geometry(self):
+        self._run_cute_case("DumpBehaviorTests", "test_gran1_records_numeric_sm_geometry")
+
+    def test_cute_names_do_not_invent_tile_aux_and_accept_constexpr_keys(self):
+        self._run_cute_case("NamesBehaviorTests", "test_names_do_not_invent_tile_aux_and_accept_constexpr_keys")
+
+    def test_cute_write_names_normalizes_keys_and_rejects_collisions(self):
+        self._run_cute_case("NamesBehaviorTests", "test_write_names_normalizes_keys_and_rejects_collisions")
+
+
+@unittest.skipUnless(ENABLED, "set WEAVEPROF_GPU_SMOKE=1 on a machine with nvcc, PyTorch, Triton, and an NVIDIA GPU")
+class TritonNvidiaRecorderSmokeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        import torch
+        import triton
+
+        if getattr(torch, "_is_wp_test_fake_torch", False) or not hasattr(torch, "_C"):
+            raise AssertionError("TritonNvidiaRecorderSmokeTest requires real PyTorch")
+        if getattr(triton, "__file__", None) is None:
+            raise AssertionError("TritonNvidiaRecorderSmokeTest requires real Triton")
+        triton_test_path = ROOT / "tests" / "test_triton_recorder.py"
+        spec = importlib.util.spec_from_file_location("_wp_gpu_smoke_triton_recorder", str(triton_test_path))
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"cannot load {triton_test_path}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        if getattr(mod, "_USING_TRITON_STUB", True) or getattr(mod, "_NV_MISSING_DEPS", ["missing"]):
+            raise AssertionError(f"test_triton_recorder missing real dependencies: {getattr(mod, '_NV_MISSING_DEPS', None)}")
+        if mod._ptxas_path() is None:
+            raise AssertionError("bundled NVIDIA ptxas not found in Triton installation on GPU smoke host")
+        cls.triton_mod = mod
+
+    def _run_nv_case(self, method_name: str) -> None:
+        case = self.triton_mod.NvidiaRecordGateTests(method_name)
+        case.setUp()
+        try:
+            getattr(case, method_name)()
+        finally:
+            case.tearDown()
+
+    def test_triton_nv_dump_preserves_unsigned_timer_words(self):
+        self._run_nv_case("test_dump_preserves_unsigned_timer_words")
+
+    def test_triton_nv_capacity_gate_is_per_physical_record(self):
+        self._run_nv_case("test_capacity_gate_is_per_physical_record")
+
+    def test_triton_nv_slot_and_warp_oob_block_every_store(self):
+        self._run_nv_case("test_slot_and_warp_oob_block_every_store")
+
+    def test_triton_nv_generated_ptx_uses_bounds_and_capacity_predicates(self):
+        self._run_nv_case("test_generated_ptx_uses_bounds_and_capacity_predicates")
+
+    def test_triton_nv_write_names_unwraps_constexpr_and_non_string_keys(self):
+        self._run_nv_case("test_write_names_unwraps_constexpr_and_non_string_keys")
+
+    def test_triton_nv_generated_ptx_passes_ptxas(self):
+        self._run_nv_case("test_generated_ptx_passes_ptxas")
+
+
 if __name__ == "__main__":
     unittest.main()

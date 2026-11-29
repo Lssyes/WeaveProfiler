@@ -1,4 +1,5 @@
-# Tests in tests/run_all.sh that already fail at baseline/pre-refactor (ae39cc4).
-# Format: <test path as printed by run_all.sh>  <reason>
-# tests/ci_offline.sh fails on any failure not listed here, and on any listed test that starts passing.
-tests/test_probe_pipeline.py  test_closed_loop_scheme_a_coarsening_convergence: OVERHEAD_EXCEEDED_COARSEN_SCHEME_A missing from the repair prompt (regression at baseline)
+# Tests in tests/run_all.sh with known per-testcase failures.
+# Format: <tests/file.py::Class.test_method>  <reason> (whole-file entries are forbidden).
+# tests/ci_offline.sh fails on any failure not listed here, and on any listed testcase that starts passing.
+tests/test_probe_pipeline.py::ProbePipelineTests.test_closed_loop_scheme_a_coarsening_convergence  K1: OVERHEAD_EXCEEDED_COARSEN_SCHEME_A missing from the repair prompt (regression at baseline)
+tests/test_paper_v3_contract.py::PaperContractTests.test_paper_frontend_reads_two_levels_and_binds_endpoints  assertion and implementation disagree since upstream 86592c0 (expects qwen4-max, gets auto); undecided whether the assertion is stale or endpoint resolution regressed

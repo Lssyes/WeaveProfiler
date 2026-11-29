@@ -19,8 +19,87 @@ import types
 import unittest
 from pathlib import Path
 
+import numpy as np
+
 ROOT = Path(__file__).resolve().parents[1]
 FRONTEND = ROOT / "recorders" / "cutedsl" / "wp_cute.py"
+
+
+class _FakeTorchTensor:
+    """Minimal pure-NumPy CPU storage container for offline FiBuffer tests when PyTorch is absent."""
+
+    __slots__ = ("_arr",)
+
+    def __init__(self, arr: np.ndarray) -> None:
+        self._arr = arr
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return tuple(self._arr.shape)
+
+    @property
+    def dtype(self):
+        return self._arr.dtype
+
+    @property
+    def is_cuda(self) -> bool:
+        return False
+
+    def numel(self) -> int:
+        return int(self._arr.size)
+
+    def zero_(self) -> "_FakeTorchTensor":
+        self._arr.fill(0)
+        return self
+
+    def detach(self) -> "_FakeTorchTensor":
+        return self
+
+    def cpu(self) -> "_FakeTorchTensor":
+        return self
+
+    def numpy(self) -> np.ndarray:
+        return self._arr
+
+    def item(self):
+        return self._arr.item()
+
+    def __getitem__(self, idx):
+        return self._arr[idx]
+
+    def __setitem__(self, idx, value) -> None:
+        self._arr[idx] = value
+
+
+def _build_fake_torch_module() -> types.ModuleType:
+    mod = types.ModuleType("torch")
+    mod._is_wp_test_fake_torch = True
+    mod.int64 = np.int64
+    mod.int32 = np.int32
+
+    def _zeros(shape, *, dtype=np.float32, device="cpu") -> _FakeTorchTensor:
+        if str(device) != "cpu":
+            raise RuntimeError(f"offline fake torch container only supports device='cpu', got {device!r}")
+        return _FakeTorchTensor(np.zeros(shape, dtype=dtype))
+
+    mod.zeros = _zeros
+    mod.cuda = types.SimpleNamespace(
+        is_available=lambda: False,
+        synchronize=lambda: None,
+    )
+    return mod
+
+
+try:
+    import torch as _probe_torch
+
+    if getattr(_probe_torch, "_is_wp_test_fake_torch", False):
+        USING_FAKE_TORCH = True
+    else:
+        USING_FAKE_TORCH = False
+except ImportError:
+    sys.modules["torch"] = _build_fake_torch_module()
+    USING_FAKE_TORCH = True
 
 
 class Scalar:

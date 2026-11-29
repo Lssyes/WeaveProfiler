@@ -252,11 +252,65 @@ NAMES=()
 CMDS=()
 RCS=()
 MS=()
+SEEN_LABELS=()
 SELECTED_TESTS=0
+
+register_unique_label() {
+  local label="$1" existing
+  if [ -z "$label" ]; then
+    echo "错误：tests/run_all.sh 注册了空标签" >&2
+    exit 2
+  fi
+  for existing in "${SEEN_LABELS[@]}"; do
+    if [ "$existing" = "$label" ]; then
+      echo "错误：tests/run_all.sh 存在重复标签：$label" >&2
+      exit 2
+    fi
+  done
+  SEEN_LABELS+=("$label")
+}
+
+run_py_min_executed() {
+  local min_exec="$1" sublog rc
+  shift
+  sublog="$(mktemp "${TMP}/min_exec.XXXXXX")" || return 2
+  "$@" >"$sublog" 2>&1
+  rc=$?
+  cat "$sublog"
+  if [ "$rc" -ne 0 ]; then
+    rm -f "$sublog"
+    return "$rc"
+  fi
+  "$PY_LAUNCH" -I -B - "$min_exec" "$sublog" <<'PYMIN'
+import pathlib
+import re
+import sys
+
+min_exec = int(sys.argv[1])
+txt = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace")
+m_ran = re.findall(r"^Ran (\d+) tests? in [0-9.]+s$", txt, re.M)
+if len(m_ran) != 1:
+    sys.stderr.write(f"错误：未找到唯一的 unittest 'Ran N tests' 汇总行（匹配 {len(m_ran)} 处）\n")
+    raise SystemExit(1)
+ran = int(m_ran[0])
+m_skip = re.search(r"\bskipped=(\d+)\b", txt)
+skipped = int(m_skip.group(1)) if m_skip else 0
+executed = ran - skipped
+if executed < min_exec:
+    sys.stderr.write(
+        f"错误：实际执行的非跳过用例数 {executed} (ran={ran}, skipped={skipped}) 少于最低要求 {min_exec}\n"
+    )
+    raise SystemExit(1)
+PYMIN
+  rc=$?
+  rm -f "$sublog"
+  return "$rc"
+}
 
 run_item() {
   local label="$1"
   shift
+  register_unique_label "$label"
 
   if [ -n "$ONLY" ] && [[ "$label" != *"$ONLY"* ]]; then
     return 0
@@ -281,21 +335,27 @@ run_item() {
     return 0
   fi
 
-  local safe log t0 t1 rc
+  local safe log t0 t1 elapsed_ms rc
   safe="$(printf '%s' "$label" | tr -c 'A-Za-z0-9._-' '_')"
   log="$LOGS/$(printf '%03d' "${#NAMES[@]}")_${safe}.log"
   t0=$(date +%s%3N)
   ( cd "$PKG" && "$@" ) >"$log" 2>&1
   rc=$?
   t1=$(date +%s%3N)
+  elapsed_ms=$((t1 - t0))
+  if [ "$elapsed_ms" -lt 0 ]; then
+    printf '[clock-skew] negative elapsed_ms=%d clamped to 0 (raw t0=%s t1=%s)\n' \
+      "$elapsed_ms" "$t0" "$t1" >>"$log"
+    elapsed_ms=0
+  fi
   RCS+=("$rc")
-  MS+=("$((t1 - t0))")
+  MS+=("$elapsed_ms")
 
   if [ "$rc" -eq 0 ]; then
-    printf '[PASS] %s (%.2fs)\n' "$label" "$(awk "BEGIN {print (${t1}-${t0})/1000}")"
+    printf '[PASS] %s (%ss)\n' "$label" "$(awk -v ms="$elapsed_ms" 'BEGIN{printf "%.2f", ms/1000}')"
   else
-    printf '[FAIL] %s (rc=%d, %.2fs)\n' "$label" "$rc" \
-      "$(awk "BEGIN {print (${t1}-${t0})/1000}")"
+    printf '[FAIL] %s (rc=%d, %ss)\n' "$label" "$rc" \
+      "$(awk -v ms="$elapsed_ms" 'BEGIN{printf "%.2f", ms/1000}')"
     printf '       command: %s\n' "$display"
     printf '       log: %s\n' "$log"
     tail -n 30 "$log" | sed 's/^/       | /' >&2
@@ -305,6 +365,7 @@ run_item() {
 
 skip_item() {
   local label="$1"
+  register_unique_label "$label"
   if [ -n "$ONLY" ] && [[ "$label" != *"$ONLY"* ]]; then
     return 0
   fi
@@ -324,10 +385,16 @@ run_item "KB tests/semantic_kb_test.py" "${PY_RUN[@]}" tests/semantic_kb_test.py
 run_item "KB tests/test_code_patterns.py" "${PY_RUN[@]}" tests/test_code_patterns.py
 run_item "CONTRACT tests/test_contract_consistency.py" \
   "${PY_RUN[@]}" tests/test_contract_consistency.py
+run_item "CONTRACT tests/test_scan_contract.py" \
+  "${PY_RUN[@]}" tests/test_scan_contract.py
+run_item "CONTRACT tests/test_paper_v3_contract.py" \
+  "${PY_RUN[@]}" tests/test_paper_v3_contract.py
 run_item "ROUTE tests/test_registry_language.py" "${PY_RUN[@]}" tests/test_registry_language.py
 
 # Scan and deterministic instrumentation.
 run_item "INSTRUMENT tests/test_card_schema.py" "${PY_RUN[@]}" tests/test_card_schema.py
+run_item "INSTRUMENT tests/test_triton_amdgcn_async.py" \
+  "${PY_RUN[@]}" tests/test_triton_amdgcn_async.py
 run_item "PROBE tests/test_probe_pipeline.py" "${PY_RUN[@]}" tests/test_probe_pipeline.py
 run_item "EXPERIMENTS tests/experiments/test_direct_probe_agent.py" \
   "${PY_RUN[@]}" tests/experiments/test_direct_probe_agent.py
@@ -352,6 +419,10 @@ run_item "RECORDER tests/frontend_api_check.py" \
   "${PY_RUN[@]}" tests/frontend_api_check.py
 run_item "RECORDER tests/test_hip_recorder.py --compile-only" \
   "${PY_RUN[@]}" tests/test_hip_recorder.py --compile-only
+run_item "RECORDER tests/test_cute_recorder.py" \
+  "${PY_RUN[@]}" tests/test_cute_recorder.py
+run_item "RECORDER tests/test_triton_recorder.py" \
+  run_py_min_executed 3 "${PY_RUN[@]}" tests/test_triton_recorder.py
 
 # Harness is hermetic and builds its fixture in a temporary directory.
 run_item "HARNESS tests/test_deterministic_harness.py" \
@@ -373,6 +444,7 @@ run_item "PACKAGE tests/package_structure.py" \
 snapshot_cache >"$TMP/cache_after.txt"
 comm -13 "$TMP/cache_before.txt" "$TMP/cache_after.txt" >"$TMP/cache_added.txt" || true
 
+register_unique_label "CACHE no new __pycache__"
 if [ -s "$TMP/cache_added.txt" ]; then
   NAMES+=("CACHE no new __pycache__")
   CMDS+=("find \"$PKG\" -type d -name __pycache__ -o -type f -path '*/__pycache__/*'")
@@ -391,6 +463,9 @@ fi
 
 SUITE_T1=$(date +%s%3N)
 SUITE_MS=$((SUITE_T1 - SUITE_T0))
+if [ "$SUITE_MS" -lt 0 ]; then
+  SUITE_MS=0
+fi
 
 if [ "$SELECTED_TESTS" -eq 0 ]; then
   echo "没有测试匹配 --only '$ONLY'。" >&2
@@ -401,7 +476,7 @@ npass=0
 nfail=0
 nskip=0
 sum_ms=0
-printf '\n%-72s%-12s%10s\n' "TEST" "RESULT" "TIME(s)"
+printf '\n%-71s %-11s %9s\n' "TEST" "RESULT" "TIME(s)"
 for i in "${!NAMES[@]}"; do
   if [ "${RCS[$i]}" = "SKIP" ]; then
     result="SKIP"
@@ -415,8 +490,8 @@ for i in "${!NAMES[@]}"; do
     nfail=$((nfail + 1))
     sum_ms=$((sum_ms + ${MS[$i]}))
   fi
-  printf '%-72s%-12s%10s\n' "${NAMES[$i]}" "$result" \
-    "$(awk "BEGIN {printf \"%.2f\", ${MS[$i]}/1000}")"
+  printf '%-71s %-11s %9s\n' "${NAMES[$i]}" "$result" \
+    "$(awk -v ms="${MS[$i]}" 'BEGIN{printf "%.2f", ms/1000}')"
 done
 
 if [ "$nfail" -ne 0 ]; then

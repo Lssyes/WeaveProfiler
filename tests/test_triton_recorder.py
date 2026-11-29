@@ -14,22 +14,76 @@ import struct
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 FRONTEND_DIR = ROOT / "recorders" / "triton"
-sys.path.insert(0, str(FRONTEND_DIR))
+if str(FRONTEND_DIR) not in sys.path:
+    sys.path.insert(0, str(FRONTEND_DIR))
 
 try:
     import torch
+
+    _TORCH_MISSING = ""
+except ImportError as exc:
+    torch = None  # type: ignore[assignment]
+    _TORCH_MISSING = f"torch ({exc})"
+
+try:
     import triton
     import triton.language as tl
-    import wp_triton as NV
-    import wp_triton_amd as AMD
-except Exception as exc:  # pragma: no cover - 依赖缺失时明确跳过，不伪造 PASS
-    raise unittest.SkipTest(f"Triton recorder tests require torch/triton: {type(exc).__name__}: {exc}")
+
+    _TRITON_MISSING = ""
+    _USING_TRITON_STUB = False
+except ImportError as exc:
+    _TRITON_MISSING = f"triton ({exc})"
+    _USING_TRITON_STUB = True
+
+    class _ConstexprStub:
+        def __init__(self, value):
+            self.value = value
+
+    class _JitStub:
+        def __init__(self, fn):
+            self.fn = fn
+
+    def _jit_decorator(fn=None, **_kwargs):
+        if fn is None:
+            return lambda real_fn: _JitStub(real_fn)
+        return _JitStub(fn)
+
+    tl = types.ModuleType("triton.language")
+    tl.constexpr = _ConstexprStub
+    tl.core = types.SimpleNamespace(extern=lambda fn: fn)
+    triton = types.ModuleType("triton")
+    triton.jit = _jit_decorator
+    triton.language = tl
+
+import wp_triton as NV  # noqa: E402
+
+if _USING_TRITON_STUB:
+    _prev_triton = sys.modules.get("triton")
+    _prev_tl = sys.modules.get("triton.language")
+    sys.modules["triton"] = triton
+    sys.modules["triton.language"] = tl
+    try:
+        import wp_triton_amd as AMD
+    finally:
+        if _prev_triton is None:
+            sys.modules.pop("triton", None)
+        else:
+            sys.modules["triton"] = _prev_triton
+        if _prev_tl is None:
+            sys.modules.pop("triton.language", None)
+        else:
+            sys.modules["triton.language"] = _prev_tl
+else:
+    import wp_triton_amd as AMD  # noqa: E402
+
+_NV_MISSING_DEPS = [item for item in (_TORCH_MISSING, _TRITON_MISSING) if item]
 
 
 @triton.jit
@@ -98,13 +152,22 @@ def _amd_timer_probe_kernel(time_ptr, tag_ptr, aux_ptr, overflow_ptr, n_out,
 
 
 def _amd_available() -> bool:
-    if not torch.cuda.is_available():
+    if torch is None or _USING_TRITON_STUB or not torch.cuda.is_available():
         return False
     props = torch.cuda.get_device_properties(0)
     return str(getattr(props, "gcnArchName", "")).startswith("gfx")
 
 
+def _amd_skip_reason() -> str:
+    missing = [name for name, miss in (("torch", _TORCH_MISSING), ("triton", _TRITON_MISSING)) if miss]
+    if missing:
+        return f"AMD recorder execution tests require AMD gfx GPU and {', '.join(missing)}"
+    return "AMD gfx GPU required for recorder execution tests"
+
+
 def _ptxas_path() -> Path | None:
+    if _USING_TRITON_STUB or getattr(triton, "__file__", None) is None:
+        return None
     candidate = Path(triton.__file__).resolve().parent / "backends" / "nvidia" / "bin" / "ptxas"
     return candidate if candidate.is_file() else None
 
@@ -147,6 +210,11 @@ class AmdTimerContractTests(unittest.TestCase):
         self.assertEqual(inspect.signature(AMD.FiBuffer).parameters["timer_mode"].default, 0)
 
 
+@unittest.skipUnless(
+    not _NV_MISSING_DEPS,
+    "NvidiaRecordGateTests requires " + ", ".join(_NV_MISSING_DEPS or ("torch", "triton"))
+    + " (executed on H20 via tests/gpu/test_recorder_smoke.py)",
+)
 class NvidiaRecordGateTests(unittest.TestCase):
     def test_dump_preserves_unsigned_timer_words(self):
         buffer = NV.FiBuffer(1, 1, 2, device="cpu")
@@ -259,7 +327,7 @@ class NvidiaRecordGateTests(unittest.TestCase):
                                  f"ptxas rejected {name}:\n{proc.stdout}\n{proc.stderr}")
 
 
-@unittest.skipUnless(_amd_available(), "AMD gfx GPU required for recorder execution tests")
+@unittest.skipUnless(_amd_available(), _amd_skip_reason())
 class AmdRecorderExecutionTests(unittest.TestCase):
     def setUp(self):
         self.device = 0
