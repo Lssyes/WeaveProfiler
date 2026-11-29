@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "code": 1,
+  "problems": [
+    {
+      "check": "records",
+      "what": "async operation load is issued twice as often as it is waited for",
+      "measured": {"issued_per_cta": 64, "waits_per_warp": 32},
+      "where": "probe.json:/async/0/issue/line",
+      "why": "line 41 is inside the loop on lines 40-42, which runs twice per step",
+      "action": "move",
+      "to": {"line": 40},
+      "who": "agent"
+    }
+  ],
+  "next": "change /async/0/issue/line in probe.json and call again"
+}

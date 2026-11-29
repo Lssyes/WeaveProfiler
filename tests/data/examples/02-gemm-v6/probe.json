@@ -1,0 +1,25 @@
+{
+  "kernel": "kernel",
+  "sources": {
+    "matmul-v6.cu": "sha256:3071ce013ff8c37549f47b9b240cc968b0b1770d90fbb5ac69b4730b75193c01"
+  },
+  "phases": [
+    {"name": "wait_stage_free", "file": "matmul-v6.cu", "lines": [201, 201], "role": "producer", "waiting": true},
+    {"name": "issue_loads",     "file": "matmul-v6.cu", "lines": [203, 209], "role": "producer"},
+    {"name": "mma",             "file": "matmul-v6.cu", "lines": [218, 225], "role": "math1"},
+    {"name": "store",           "file": "matmul-v6.cu", "lines": [229, 233], "role": "math1"},
+    {"name": "mma",             "file": "matmul-v6.cu", "lines": [241, 248], "role": "math2"},
+    {"name": "store",           "file": "matmul-v6.cu", "lines": [252, 256], "role": "math2"}
+  ],
+  "async": [
+    {
+      "name": "tile_load",
+      "issue": {"file": "matmul-v6.cu", "line": 203},
+      "wait": [
+        {"file": "matmul-v6.cu", "line": 216},
+        {"file": "matmul-v6.cu", "line": 239}
+      ],
+      "slot": "s"
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "name": "H20",
+  "vendor": "nvidia",
+  "arch": "sm_90a",
+  "sm_count": 78,
+  "warp_size": 32,
+  "main_instructions": ["\\bHGMMA\\b", "\\bQGMMA\\b"],
+  "stack_read": "\\bLDL(\\.|\\s)",
+  "stack_write": "\\bSTL(\\.|\\s)"
+}

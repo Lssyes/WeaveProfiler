@@ -1,0 +1,9 @@
+{
+  "build": [
+    "bash develop.sh"
+  ],
+  "env": {
+    "CUDA_VISIBLE_DEVICES": "0,1,2,3",
+    "MASTER_PORT": "23641"
+  }
+}
