@@ -5,8 +5,11 @@ location of probe.json against the rules of UI 2.4, and writing the
 instrumented copy using the macros of the CUDA C++ recorder.
 Not responsible for: the recorder itself (recorders), building or running.
 
-Not implemented yet: `plan` arrives in rw/02-inject-local (one function) and
-rw/03-inject-scope (across functions and files), `write` in
+    tree   the syntax tree of one file, and how lines map onto it
+    local  where probes go, as far as one function can tell
+
+Not implemented yet: `plan` needs the scope objects and call sites of
+rw/03-inject-scope on top of `local.place`; `write` arrives in
 rw/05-inject-write, `find_binaries` in rw/11-checks-binary.
 """
 
@@ -21,7 +24,7 @@ class CudaCpp:
     suffixes = (".cu", ".cuh", ".cpp", ".cc", ".h", ".hpp")
 
     def plan(self, probe: ProbeSpec, source_dir: Path) -> InjectionPlan:
-        raise NotImplementedError("cuda_cpp.plan arrives in rw/02-inject-local")
+        raise NotImplementedError("cuda_cpp.plan arrives in rw/03-inject-scope")
 
     def write(self, plan: InjectionPlan, copy_dir: Path, constants: RecorderConstants) -> None:
         raise NotImplementedError("cuda_cpp.write arrives in rw/05-inject-write")

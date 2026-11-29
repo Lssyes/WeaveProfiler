@@ -1,0 +1,218 @@
+"""The syntax tree of one C++ source file, and how lines map onto it.
+
+Responsible for: parsing a file without preprocessing it; turning a range of
+lines into bytes; finding the block those bytes lie in and the children of
+that block they touch.
+Not responsible for: any rule about where a probe may go (local).
+
+The tree comes from tree-sitter. It needs no compiler flags, and where it
+cannot read something (a macro in a function header, say) it leaves an
+ERROR node there and reads on (UI 5).
+"""
+
+from bisect import bisect_right
+from dataclasses import dataclass
+
+import tree_sitter
+import tree_sitter_cpp
+from tree_sitter import Node
+
+_PARSER = tree_sitter.Parser(tree_sitter.Language(tree_sitter_cpp.language()))
+
+# Nodes whose children are statements in sequence. A range of lines is legal
+# only if it covers whole children of one such node.
+BLOCKS = frozenset(
+    {
+        "compound_statement",
+        "case_statement",
+        "preproc_if",
+        "preproc_ifdef",
+        "preproc_else",
+        "preproc_elif",
+        "preproc_elifdef",
+    }
+)
+LOOPS = frozenset({"for_statement", "for_range_loop", "while_statement", "do_statement"})
+MACROS = frozenset({"preproc_def", "preproc_function_def"})
+
+
+@dataclass(frozen=True)
+class Source:
+    """One parsed file. Lines are counted from 1, as in probe.json."""
+
+    data: bytes
+    root: Node
+    line_starts: tuple[int, ...]  # byte offset of each line, plus the end of the file
+
+    @property
+    def line_count(self) -> int:
+        return len(self.line_starts) - 1
+
+    def text(self, line: int) -> str:
+        """The source text of one line, without surrounding whitespace."""
+        raw = self.data[self.line_starts[line - 1] : self.line_starts[line]]
+        return raw.decode(errors="replace").strip()
+
+    def span(self, first: int, last: int) -> "Span | None":
+        """The bytes these lines cover, whitespace trimmed; None if they hold no code."""
+        start, end = self.line_starts[first - 1], self.line_starts[last]
+        chunk = self.data[start:end]
+        start += len(chunk) - len(chunk.lstrip())
+        end = start + len(chunk.strip())
+        code_start, code_end = start, end
+        while code_start < code_end:
+            head = self.root.descendant_for_byte_range(code_start, code_start)
+            tail = self.root.descendant_for_byte_range(code_end - 1, code_end - 1)
+            if head.type == "comment":
+                code_start = min(head.end_byte, code_end)
+            elif tail.type == "comment":
+                code_end = max(tail.start_byte, code_start)
+            else:
+                return Span(start, end, code_start, code_end)
+            inner = self.data[code_start:code_end]
+            code_start += len(inner) - len(inner.lstrip())
+            code_end = code_start + len(inner.strip())
+        return None
+
+    def end(self, node: Node) -> int:
+        """Where a node ends. Preprocessor nodes include the newline after them; this does not."""
+        return node.start_byte + len(self.data[node.start_byte : node.end_byte].rstrip())
+
+    def lines(self, node: Node) -> tuple[int, int]:
+        """First and last line of a node."""
+        first = bisect_right(self.line_starts, node.start_byte)
+        return first, bisect_right(self.line_starts, max(node.start_byte, self.end(node) - 1))
+
+    def rest_of_line(self, node: Node) -> str:
+        """What follows a node on the line it ends on."""
+        end = self.end(node)
+        line_end = self.line_starts[bisect_right(self.line_starts, max(node.start_byte, end - 1))]
+        return self.data[end:line_end].decode(errors="replace").strip()
+
+
+@dataclass(frozen=True)
+class Span:
+    """Bytes covered by some lines: [start, end) with the comments at either
+    end, [code_start, code_end) without them."""
+
+    start: int
+    end: int
+    code_start: int
+    code_end: int
+
+
+def parse(data: bytes) -> Source:
+    starts = [0]
+    for line in data.splitlines(keepends=True):
+        starts.append(starts[-1] + len(line))
+    return Source(data, _PARSER.parse(data).root_node, tuple(starts))
+
+
+def block_around(span: Span, source: Source) -> Node:
+    """The innermost block the code of `span` lies in; the file itself if none.
+
+    A comment after the last statement of an `#else` branch belongs, in the
+    tree, to the block around the branch: so the block is chosen by the code
+    alone. A node that the span covers as a whole is not entered: the span
+    selects it, it does not lie inside it.
+    """
+    node = block = source.root
+    while True:
+        inner = [
+            child
+            for child in node.children
+            if child.start_byte <= span.code_start
+            and span.code_end <= child.end_byte
+            and not (span.start <= child.start_byte and source.end(child) <= span.end)
+        ]
+        if not inner:
+            return block
+        node = inner[0]
+        if node.type in BLOCKS:
+            block = node
+
+
+@dataclass(frozen=True)
+class Touch:
+    """A child of a block that overlaps some bytes."""
+
+    node: Node
+    # False for a brace, an `#else`, the condition of an `#if`: children of a
+    # block that are not statements in its sequence.
+    is_statement: bool
+    is_inside: bool  # the child lies wholly within the bytes
+
+    @property
+    def whole(self) -> bool:
+        return self.is_statement and self.is_inside
+
+
+def touched(block: Node, span: Span, source: Source) -> list[Touch]:
+    """Children of `block` that overlap `span`, comments left out."""
+    found = []
+    for index, child in enumerate(block.children):
+        if child.type == "comment":
+            continue
+        if source.end(child) <= span.start or child.start_byte >= span.end:
+            continue
+        is_statement = child.is_named and block.field_name_for_child(index) is None
+        is_inside = span.start <= child.start_byte and source.end(child) <= span.end
+        found.append(Touch(child, is_statement, is_inside))
+    return found
+
+
+_OPENERS = frozenset({"{", "#if", "#ifdef", "#ifndef"})
+_CLOSERS = frozenset({"}", "#endif"})
+_CONDITIONALS = frozenset({b"#if", b"#ifdef", b"#ifndef", b"#elif", b"#else", b"#endif"})
+
+
+def first_error(node: Node) -> Node | None:
+    """The first place under `node` that the parser could not read, if any.
+
+    That is an ERROR node, a token the parser had to make up, or a conditional
+    directive standing on its own: an `#else` or `#endif` whose `#if` the
+    parser did not match is read as an ordinary directive and raises no error.
+    """
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if current.type == "ERROR" or current.is_missing or is_stray_conditional(current):
+            return current
+        stack.extend(reversed(current.children))
+    return None
+
+
+def is_stray_conditional(node: Node) -> bool:
+    if node.type != "preproc_call":
+        return False
+    return node.child_by_field_name("directive").text in _CONDITIONALS
+
+
+def lost_structure(node: Node) -> Node | None:
+    """The first sign under `node` that the parser lost track of braces or of
+    `#if` nesting: after that, which block a line belongs to cannot be trusted.
+
+    An error that keeps its braces balanced (a macro in a function header, an
+    unusual `asm` operand, a missing semicolon) is local and is not reported.
+    """
+    if is_stray_conditional(node):
+        return node
+    stack = [node] if node.has_error else []
+    while stack:
+        current = stack.pop()
+        if current.is_missing and current.type in _OPENERS | _CLOSERS:
+            return current
+        if current.type == "ERROR" and _unbalanced(current):
+            return current
+        stack.extend(child for child in reversed(current.children) if child.has_error)
+    return None
+
+
+def _unbalanced(error: Node) -> bool:
+    """Whether an ERROR node opens more braces or `#if`s than it closes, or fewer."""
+    depth, stack = 0, [error]
+    while stack:
+        current = stack.pop()
+        depth += (current.type in _OPENERS) - (current.type in _CLOSERS)
+        stack.extend(current.children)
+    return depth != 0

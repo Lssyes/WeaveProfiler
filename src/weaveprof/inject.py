@@ -9,7 +9,7 @@ ever read.
 
 The same input always gives the same instrumented text.
 
-Not implemented yet: `plan` arrives in rw/02-inject-local, `write` and `diff`
+Not implemented yet: `plan` arrives in rw/03-inject-scope, `write` and `diff`
 in rw/05-inject-write.
 """
 
@@ -25,7 +25,7 @@ def plan(probe: ProbeSpec, source_dir: Path) -> InjectionPlan:
     Raises Rejected when a location is not legal (UI 2.4); each problem
     names the nearest legal location.
     """
-    raise NotImplementedError("inject.plan arrives in rw/02-inject-local")
+    raise NotImplementedError("inject.plan arrives in rw/03-inject-scope")
 
 
 def write(plan: InjectionPlan, copy_dir: Path, constants: RecorderConstants) -> None:
