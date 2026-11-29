@@ -3,6 +3,8 @@ name = "weaveprof"
 version = "0.1.0"
 description = "In-kernel timelines for GPU kernels: instrument, run, check, draw."
 readme = "README_EN.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = [
     "pydantic>=2.11",  # validates the JSON files the agent writes; error paths become feedback

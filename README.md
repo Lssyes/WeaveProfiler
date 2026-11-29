@@ -54,3 +54,7 @@ uv run ruff check  # 静态检查
 | `weaveprof mcp`、`weaveprof install` | 由 agent 宿主和安装过程调用 |
 
 代码怎么分层见 `src/weaveprof/__init__.py` 开头的说明；每个模块的开头写了它负责什么、不负责什么。
+
+## 许可证
+
+[Apache License 2.0](LICENSE)。

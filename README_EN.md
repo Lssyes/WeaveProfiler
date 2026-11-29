@@ -54,3 +54,7 @@ The `weaveprof` command is the engine's internal entry point; agents do not norm
 | `weaveprof mcp`, `weaveprof install` | called by the agent host and by installation |
 
 For how the code is layered, see the top of `src/weaveprof/__init__.py`; every module starts by saying what it is and is not responsible for.
+
+## License
+
+[Apache License 2.0](LICENSE).
