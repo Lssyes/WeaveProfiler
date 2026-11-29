@@ -65,6 +65,11 @@ class RecorderConstants:
 
     Switching from the counting build to the final build is writing the copy
     again with different constants and rebuilding.
+
+    Known weak spot: slots of a power-of-two size per warp are how the first
+    recorder works, not something every recorder must share. If a second
+    recorder sizes its buffer differently, this becomes that recorder's own
+    data and the rest of the engine only passes it along.
     """
 
     counting: bool  # true: probes only count; nothing is recorded

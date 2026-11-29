@@ -10,13 +10,20 @@ development.
 `profile` prints its result as the last line of standard output and exits
 with the result's code. The other commands only call their function for
 now; what each prints is added by the change that implements the function.
+
+Exit statuses 0 to 3 mean what they mean in a result (UI 3.2) and nothing
+else may produce them by accident: a command line that does not parse exits
+with 64, and any exception that escapes a command is the engine's own
+failure, status 3.
 """
 
 import argparse
 import sys
+import traceback
 from collections.abc import Sequence
 from importlib.metadata import version
 from pathlib import Path
+from typing import NoReturn
 
 from weaveprof import doctor, install, mcp_server, pipeline, seal
 from weaveprof.export import TraceSelection
@@ -28,15 +35,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         return args.run(args)
-    except NotImplementedError as error:
-        print(f"weaveprof: not implemented yet: {error}", file=sys.stderr)
+    except Exception as error:
+        traceback.print_exc()
+        print(f"weaveprof: internal error: {type(error).__name__}: {error}", file=sys.stderr)
         return ExitCode.INTERNAL
 
 
+# Exit status for a command line that does not parse. Outside 0..3 on purpose:
+# argparse's own default, 2, would read as "stop and ask the user".
+USAGE_ERROR = 64
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        self.exit(USAGE_ERROR, f"{self.prog}: error: {message}\n")
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="weaveprof", description="In-kernel timelines for GPU kernels."
-    )
+    parser = _Parser(prog="weaveprof", description="In-kernel timelines for GPU kernels.")
     parser.add_argument("--version", action="version", version=version("weaveprof"))
     commands = parser.add_subparsers(metavar="command", required=True)
 

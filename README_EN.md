@@ -32,7 +32,7 @@ The first command installs the engine into an environment of its own and leaves 
 
 Once installed, ask your agent to use it. For example: "Use WeaveProfiler to show where this kernel spends its time."
 
-The agent reads the source, writes the input files, calls the tool, checks the result, and hands you the figure. Where a decision is yours (for example whether to allow sudo for collecting hardware counters), it stops and asks.
+The agent reads the source, writes the input files, calls the tool, checks the result, and hands you the figure. Where a decision is yours (for example whether you agree to running the collector with sudo to get hardware counters), it stops and asks.
 
 ## Development and troubleshooting
 

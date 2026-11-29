@@ -5,6 +5,10 @@ shape is the same for any number of GPUs: `per_gpu` is a list with one entry
 per GPU.
 Not responsible for: computing any of the numbers (decode, checks).
 
+summary.json is written only when a call got as far as decoding records. A
+call that stops earlier (bad input, a build that fails) leaves feedback.json
+only.
+
 Field names are stable so that two summaries can be compared (Spec 4.1 item 8).
 """
 
@@ -94,7 +98,7 @@ class PhaseSummary(Strict):
     mean_us: float
     p50_us: float
     p99_us: float
-    flags: tuple[str, ...]
+    flags: tuple[dict[str, Any], ...]  # same undecided shape as Summary.flags
 
 
 class InFlight(Strict):

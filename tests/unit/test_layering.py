@@ -1,12 +1,16 @@
-"""The structure rules of the package, checked on the source text.
+"""Two of the three structure rules of Spec 9, checked on the source text.
 
-1. A module imports only from layers below its own.
-2. Capability modules do not import each other.
-3. Capability and orchestration modules name no device, vendor or frontend.
+- Capability modules do not call each other: a module imports only from
+  layers below its own, and capability modules do not import each other.
+- Capability and orchestration modules name no device, vendor or frontend.
+
+The third rule, one implementation per concept, cannot be checked by a
+test; it is a matter for review.
 """
 
 import ast
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -20,14 +24,22 @@ CAPABILITIES = {"inject", "runner", "capture", "decode", "checks", "render", "ex
 ORCHESTRATION = {"pipeline", "doctor"}
 ACCESS = {"cli", "mcp_server", "install", "hooks"}
 
-SPECIFIC_NAMES = re.compile(r"cuda|nvidia|nvcc|nsys|h20|tree.?sitter", re.IGNORECASE)
+# Names of devices, vendors, vendor tools and kernel languages: the ones in
+# use now and the ones on the roadmap (Spec 4.2). Short ones match as words.
+SPECIFIC_NAMES = re.compile(
+    r"cuda|cupti|cuobjdump|nvidia|nvcc|nvdisasm|nsys|h20|b300|sm_90|hgmma|qgmma|tree.?sitter"
+    r"|triton|cutedsl|rocm|rocprof|mi308|\b(amd|hip|ptx|sass)\b",
+    re.IGNORECASE,
+)
 
 
 def _imported(path: Path) -> set[str]:
     """Top-level weaveprof modules that the file at `path` imports."""
     found = set()
     for node in ast.walk(ast.parse(path.read_text())):
-        if isinstance(node, ast.ImportFrom) and node.module:
+        if isinstance(node, ast.ImportFrom):
+            # A relative import would hide the module name from this test.
+            assert node.level == 0, f"relative import in {path}"
             parts = node.module.split(".")
             if parts[0] == "weaveprof":
                 found.update(parts[1:2] or [alias.name for alias in node.names])
@@ -76,4 +88,11 @@ def test_no_device_or_frontend_names_above_the_descriptions(path):
 
 
 def test_helper_library_uses_only_the_standard_library():
-    assert _imported(ROOT / "runonce" / "__init__.py") == set()
+    tree = ast.parse((ROOT / "runonce" / "__init__.py").read_text())
+    modules = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            modules.add(node.module.split(".")[0])
+        elif isinstance(node, ast.Import):
+            modules.update(alias.name.split(".")[0] for alias in node.names)
+    assert modules <= sys.stdlib_module_names

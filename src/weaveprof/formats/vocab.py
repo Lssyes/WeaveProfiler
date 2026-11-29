@@ -46,6 +46,7 @@ class Check(str, Enum):
 class Action(str, Enum):
     """What the engine suggests doing about a problem (UI 4.3)."""
 
+    FIX_INPUT = "fix_input"  # the file itself is malformed
     WIDEN = "widen"
     REMOVE = "remove"
     MOVE = "move"

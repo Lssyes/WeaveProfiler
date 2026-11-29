@@ -10,8 +10,9 @@ anything again, or changing any input.
 No check assumes a kind of kernel: none requires particular phases or a
 particular number of CTAs (Spec 13).
 
-Not implemented yet: output, records and overhead arrive in rw/08-checks;
-structure, occupancy and the flags after the first end-to-end run.
+Not implemented yet: output, records and overhead arrive in rw/10-checks,
+structure and occupancy in rw/11-checks-binary, the flags after the first
+end-to-end run.
 """
 
 from collections.abc import Callable
@@ -58,37 +59,33 @@ def output(evidence: Evidence) -> CheckResult:
     Tells "the call is stateful" apart from "the kernel is not deterministic"
     (UI 1.6).
     """
-    raise NotImplementedError("checks.output arrives in rw/08-checks")
+    raise NotImplementedError("checks.output arrives in rw/10-checks")
 
 
 def records(evidence: Evidence) -> CheckResult:
     """Every begin has an end, no slot is full, every started warp has both anchors,
     and everything declared in probe.json executed at least once."""
-    raise NotImplementedError("checks.records arrives in rw/08-checks")
+    raise NotImplementedError("checks.records arrives in rw/10-checks")
 
 
 def overhead(evidence: Evidence) -> CheckResult:
     """The kernel's steady-state duration changed by less than the limit, in either direction."""
-    raise NotImplementedError("checks.overhead arrives in rw/08-checks")
+    raise NotImplementedError("checks.overhead arrives in rw/10-checks")
 
 
 def structure(evidence: Evidence) -> CheckResult:
     """The main instructions are equal in number before and after."""
-    raise NotImplementedError("checks.structure arrives after the first end-to-end run")
+    raise NotImplementedError("checks.structure arrives in rw/11-checks-binary")
 
 
 def occupancy(evidence: Evidence) -> CheckResult:
     """Each SM still fits as many CTAs as before."""
-    raise NotImplementedError("checks.occupancy arrives after the first end-to-end run")
+    raise NotImplementedError("checks.occupancy arrives in rw/11-checks-binary")
 
 
-CHECKS: tuple[Callable[[Evidence], CheckResult], ...] = (
-    output,
-    records,
-    overhead,
-    structure,
-    occupancy,
-)
+# The blocking checks the pipeline runs, in order. A check is listed here by
+# the change that implements it, and no call may pass before all five are.
+CHECKS: tuple[Callable[[Evidence], CheckResult], ...] = ()
 
 
 def stack_flags(evidence: Evidence) -> tuple[dict[str, Any], ...]:

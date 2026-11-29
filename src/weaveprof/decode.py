@@ -10,7 +10,7 @@ Everything is array arithmetic: one kernel can write more than ten million
 records. Metrics live in one table, name to function; adding a metric is
 adding a function (Spec 9).
 
-Not implemented yet: arrives in rw/07-decode.
+Not implemented yet: arrives in rw/09-decode.
 """
 
 from pathlib import Path
@@ -23,11 +23,11 @@ from weaveprof.model import CaptureData, Timeline
 
 def read_timeline(records: Path, plan: InjectionPlan) -> Timeline:
     """Decode one GPU's records. Unpaired or out-of-order records become problems."""
-    raise NotImplementedError("decode.read_timeline arrives in rw/07-decode")
+    raise NotImplementedError("decode.read_timeline arrives in rw/09-decode")
 
 
 def summarize(
     timeline: Timeline, plan: InjectionPlan, probe: ProbeSpec, capture: CaptureData | None
 ) -> GpuSummary:
     """The per-GPU block of summary.json (UI 4.2)."""
-    raise NotImplementedError("decode.summarize arrives in rw/07-decode")
+    raise NotImplementedError("decode.summarize arrives in rw/09-decode")

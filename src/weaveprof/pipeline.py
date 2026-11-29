@@ -10,7 +10,7 @@ capability module. This is the only module that calls more than one of them.
 The command line and the MCP server both end up here: there is one pipeline
 and one set of checks (UI 3.6).
 
-Not implemented yet: `profile` arrives in rw/09-pipeline, the rest after
+Not implemented yet: `profile` arrives in rw/12-pipeline, the rest after
 the first end-to-end run.
 """
 
@@ -30,8 +30,12 @@ def profile(
     `source_dir` is only read and copied. `input_dir` holds what the agent
     wrote and must be outside `source_dir`. `out_dir` defaults to a new
     directory under the default run directory.
+
+    Never raises: the engine's own failures come back as a result with
+    code 3 and the message in `error`, so that both the command line and an
+    MCP call have something to show (UI 3.2).
     """
-    raise NotImplementedError("pipeline.profile arrives in rw/09-pipeline")
+    raise NotImplementedError("pipeline.profile arrives in rw/12-pipeline")
 
 
 def export_trace(

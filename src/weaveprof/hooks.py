@@ -2,7 +2,8 @@
 
 Responsible for: refusing tool calls that would change what the engine
 relies on: the engine and its configuration, the sealing key, and the source
-directory being profiled.
+directory being profiled; leaving a mark on every call, so that `doctor`
+can tell whether the hooks are in effect in this session (UI 3.3).
 Not responsible for: protecting anything else. The user's own files and
 secrets are not the engine's business (Spec 5.3).
 

@@ -12,8 +12,6 @@ Not implemented yet: arrives after the first end-to-end run.
 from dataclasses import dataclass
 from pathlib import Path
 
-from weaveprof.formats.vocab import HardwareMode
-
 
 @dataclass(frozen=True)
 class VerifyResult:
@@ -21,8 +19,12 @@ class VerifyResult:
     reason: str  # what does not match, when not ok
 
 
-def seal(out_dir: Path, source_dir: Path, hardware: HardwareMode) -> None:
-    """Write seal.json into an artifact directory whose checks all passed."""
+def seal(out_dir: Path, source_dir: Path) -> None:
+    """Write seal.json into an artifact directory whose checks all passed.
+
+    How the call was made is read from the summary and the input copy in
+    `out_dir`; it is not passed in a second time.
+    """
     raise NotImplementedError("seal.seal arrives after the first end-to-end run")
 
 

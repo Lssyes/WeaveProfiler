@@ -9,7 +9,7 @@ any number in the summary (decode).
 Without hardware data the figure shows the software timeline only and says
 why. A curve is never synthesised.
 
-Not implemented yet: arrives in rw/10-render.
+Not implemented yet: arrives in rw/13-render.
 """
 
 from collections.abc import Sequence
@@ -23,4 +23,4 @@ def overview(
     timelines: Sequence[Timeline], capture: CaptureData | None, summary: Summary, path: Path
 ) -> None:
     """Write the figure. Which SM and CTA to enlarge is read from the summary."""
-    raise NotImplementedError("render.overview arrives in rw/10-render")
+    raise NotImplementedError("render.overview arrives in rw/13-render")

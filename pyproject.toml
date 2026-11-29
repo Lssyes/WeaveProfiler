@@ -5,7 +5,7 @@ description = "In-kernel timelines for GPU kernels: instrument, run, check, draw
 readme = "README_EN.md"
 requires-python = ">=3.10"
 dependencies = [
-    "pydantic>=2.6",  # validates the JSON files the agent writes; error paths become feedback
+    "pydantic>=2.11",  # validates the JSON files the agent writes; error paths become feedback
     "numpy>=1.26",    # arrays in the data passed between modules; decoding millions of records
 ]
 

@@ -7,6 +7,7 @@ third refers to DeepGEMM, which is not copied here.
 import copy
 import hashlib
 import json
+import os
 
 import pytest
 
@@ -64,29 +65,26 @@ def _drop(*keys):
     return mutate
 
 
+FIX, ROLE, ADD = Action.FIX_INPUT, Action.SET_ROLE, Action.ADD_SOURCE
 VIOLATIONS = [
-    ("unknown key", _set(["roles"], {"math1": "4-7"}), "probe.json:/roles", Action.NONE),
-    ("no kernel", _drop("kernel"), "probe.json:/kernel", Action.NONE),
-    ("kernel with template", _set(["kernel"], "kernel<int>"), "probe.json:/kernel", Action.NONE),
-    ("negative launch", _set(["launch"], -1), "probe.json:/launch", Action.NONE),
-    ("lines reversed", _set(["phases", 0, "lines"], [9, 3]), "probe.json:/phases/0/lines",
-     Action.NONE),
-    ("line zero", _set(["async", 0, "issue", "line"], 0), "probe.json:/async/0/issue/line",
-     Action.NONE),
-    ("no wait point", _set(["async", 0, "wait"], []), "probe.json:/async/0/wait", Action.NONE),
-    ("short hash", _set(["sources", V6_FILE], "sha256:3071ce"),
-     f"probe.json:/sources/{V6_FILE}", Action.NONE),
+    ("unknown key", _set(["roles"], {"math1": "4-7"}), "/roles", FIX),
+    ("python field name instead of key", _set(["async_ops"], []), "/async_ops", FIX),
+    ("no kernel", _drop("kernel"), "/kernel", FIX),
+    ("kernel with template", _set(["kernel"], "kernel<int>"), "/kernel", FIX),
+    ("negative launch", _set(["launch"], -1), "/launch", FIX),
+    ("lines reversed", _set(["phases", 0, "lines"], [9, 3]), "/phases/0/lines", FIX),
+    ("empty role", _set(["phases", 0, "role"], ""), "/phases/0/role", FIX),
+    ("line zero", _set(["async", 0, "issue", "line"], 0), "/async/0/issue/line", FIX),
+    ("no wait point", _set(["async", 0, "wait"], []), "/async/0/wait", FIX),
+    ("short hash", _set(["sources", V6_FILE], "sha256:3071ce"), f"/sources/{V6_FILE}", FIX),
     ("path leaves source dir", _set(["sources"], {"../x.cu": V6["sources"][V6_FILE]}),
-     "probe.json:/sources", Action.NONE),
-    ("nothing to probe", _drop("phases", "async"), "probe.json:", Action.NONE),
-    ("same name and role twice", _set(["phases", 4, "role"], "math1"), "probe.json:/phases/4",
-     Action.SET_ROLE),
-    ("same async name twice", _set(["async"], V6["async"] * 2), "probe.json:/async/1/name",
-     Action.NONE),
-    ("phase file not in sources", _set(["phases", 0, "file"], "other.cu"),
-     "probe.json:/phases/0/file", Action.ADD_SOURCE),
+     "/sources", FIX),
+    ("nothing to probe", _drop("phases", "async"), "", FIX),
+    ("same async name twice", _set(["async"], V6["async"] * 2), "/async/1/name", FIX),
+    ("same name and role twice", _set(["phases", 4, "role"], "math1"), "/phases/4", ROLE),
+    ("phase file not in sources", _set(["phases", 0, "file"], "other.cu"), "/phases/0/file", ADD),
     ("wait file not in sources", _set(["async", 0, "wait", 1, "file"], "other.cu"),
-     "probe.json:/async/0/wait/1/file", Action.ADD_SOURCE),
+     "/async/0/wait/1/file", ADD),
 ]
 
 
@@ -101,8 +99,9 @@ def test_violation_is_reported_at_its_field(write_input, mutate, where, action):
     with pytest.raises(Rejected) as rejected:
         probe.load(write_input("probe.json", doc))
     problems = rejected.value.problems
-    assert [(p.where, p.action) for p in problems] == [(where, action)]
+    assert [(p.where, p.action) for p in problems] == [(f"probe.json:{where}", action)]
     assert problems[0].check is Check.INPUT and problems[0].who == "agent"
+    assert rejected.value.next == "Fix probe.json and call again."
 
 
 def test_add_source_says_which_file(write_input):
@@ -122,21 +121,34 @@ def test_every_violation_is_reported_at_once(write_input):
     assert len(rejected.value.problems) == 2
 
 
-def test_missing_file_and_malformed_json(tmp_path):
-    with pytest.raises(Rejected) as rejected:
-        probe.load(tmp_path)
-    assert rejected.value.problems[0].what == "probe.json not found"
+def _unreadable(tmp_path, kind):
+    path = tmp_path / "probe.json"
+    if kind == "directory":
+        path.mkdir()
+    elif kind == "no permission":
+        path.write_text("{}")
+        path.chmod(0)
+    elif kind == "not utf-8":
+        path.write_bytes(b"\xff\xfe{")
+    elif kind == "not json":
+        path.write_text("{not json")
 
-    (tmp_path / "probe.json").write_text("{not json")
+
+@pytest.mark.parametrize("kind", ["missing", "directory", "no permission", "not utf-8", "not json"])
+def test_a_file_that_cannot_be_read_is_a_problem_not_a_crash(tmp_path, kind):
+    _unreadable(tmp_path, kind)
+    if kind == "no permission" and os.access(tmp_path / "probe.json", os.R_OK):
+        pytest.skip("running as a user that ignores file permissions")
     with pytest.raises(Rejected) as rejected:
         probe.load(tmp_path)
-    assert rejected.value.problems[0].where == "probe.json:"
+    (problem,) = rejected.value.problems
+    assert (problem.where, problem.action) == ("probe.json:", Action.FIX_INPUT)
 
 
 @pytest.mark.parametrize("example", ["01-gemm-v1", "02-gemm-v6"])
 def test_example_hashes_match_the_kernels_in_the_repository(example):
     spec = probe.load(DATA / "examples" / example)
-    assert probe.source_problems(spec, DATA / "kernels") == []
+    probe.check_sources(spec, DATA / "kernels")
 
 
 def _spec_for(tmp_path, name: str, content: bytes):
@@ -151,21 +163,25 @@ def test_source_hashes_match(tmp_path):
     spec = _spec_for(tmp_path, "sub/k.cu", b"void k() {}\n")
     (tmp_path / "sub").mkdir()
     (tmp_path / "sub" / "k.cu").write_bytes(b"void k() {}\n")
-    assert probe.source_problems(spec, tmp_path) == []
+    probe.check_sources(spec, tmp_path)
 
 
-def test_source_changed_reports_facts_only(tmp_path):
+def test_source_changed_reports_facts_and_suggests_no_repair(tmp_path):
     spec = _spec_for(tmp_path, "sub/k.cu", b"void k() {}\n")
     (tmp_path / "sub").mkdir()
     (tmp_path / "sub" / "k.cu").write_bytes(b"void k() { }\n")
-    (problem,) = probe.source_problems(spec, tmp_path)
+    with pytest.raises(Rejected) as rejected:
+        probe.check_sources(spec, tmp_path)
+    (problem,) = rejected.value.problems
     assert problem.where == "probe.json:/sources/sub~1k.cu"
-    assert problem.action is Action.NONE and problem.to is None
+    assert problem.action is Action.NONE and problem.to is None and problem.why is None
     assert problem.measured["expected"] == spec.sources["sub/k.cu"]
     assert problem.measured["actual"] != problem.measured["expected"]
+    assert rejected.value.next.startswith("Do not edit the hashes")
 
 
 def test_source_missing(tmp_path):
     spec = _spec_for(tmp_path, "k.cu", b"")
-    (problem,) = probe.source_problems(spec, tmp_path)
-    assert "not found" in problem.what
+    with pytest.raises(Rejected) as rejected:
+        probe.check_sources(spec, tmp_path)
+    assert "not found" in rejected.value.problems[0].what

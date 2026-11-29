@@ -1,4 +1,4 @@
-"""File formats: every JSON file the engine reads or writes, and the record layout.
+"""File formats: every JSON file the engine reads or writes.
 
 Responsible for: shapes, validation, reading and writing.
 Not responsible for: whether the values match the kernel source (inject) or
@@ -10,5 +10,6 @@ any measurement.
     feedback  feedback.json written by the engine: what went wrong (UI 4.3)
     result    the one-line result of a profile call (UI 3.2)
     summary   summary.json  written by the engine: the numbers (UI 4.2)
-    records   binary layout of one probe record
+
+The binary layout of probe records joins this package with the recorder.
 """

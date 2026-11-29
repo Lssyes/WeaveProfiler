@@ -1,4 +1,11 @@
-"""The command line: every command of UI 3.6 parses; none pretends to work yet."""
+"""The command line: every command of UI 3.6 parses; none pretends to work yet.
+
+Statuses 0 to 3 are the result codes of UI 3.2, so nothing else may exit
+with 1 or 2: a bad command line exits with 64, a crash with 3.
+"""
+
+import subprocess
+import sys
 
 import pytest
 
@@ -33,7 +40,19 @@ def test_command_says_it_is_not_implemented(argv, capsys):
     assert cli.main(argv) == ExitCode.INTERNAL
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "not implemented yet" in captured.err
+    last = captured.err.strip().splitlines()[-1]
+    assert last.startswith("weaveprof: internal error: NotImplementedError: ")
+    assert " arrives " in last
+
+
+def test_any_crash_is_status_3_with_the_message_last(monkeypatch, capsys):
+    def crash():
+        raise RuntimeError("disk on fire")
+
+    monkeypatch.setattr(cli.doctor, "doctor", crash)
+    assert cli.main(["doctor"]) == ExitCode.INTERNAL
+    last = capsys.readouterr().err.strip().splitlines()[-1]
+    assert last == "weaveprof: internal error: RuntimeError: disk on fire"
 
 
 @pytest.mark.parametrize(
@@ -48,7 +67,19 @@ def test_command_says_it_is_not_implemented(argv, capsys):
     ],
     ids=["no-hardware", "bad-hardware", "trace-nothing", "trace-both", "bad-agent", "empty"],
 )
-def test_bad_arguments_are_usage_errors(argv):
+def test_bad_arguments_exit_outside_the_result_codes(argv, capsys):
     with pytest.raises(SystemExit) as exit_:
         cli.main(argv)
-    assert exit_.value.code == 2
+    assert exit_.value.code == cli.USAGE_ERROR == 64
+    assert exit_.value.code not in set(ExitCode)
+    assert "usage: weaveprof" in capsys.readouterr().err
+
+
+def test_the_real_process_exits_with_these_statuses():
+    def status(*argv):
+        code = "import sys; from weaveprof.cli import main; sys.exit(main())"
+        return subprocess.run([sys.executable, "-c", code, *argv], capture_output=True).returncode
+
+    assert status("--help") == 0
+    assert status("doctor") == 3
+    assert status("profile", "src") == 64

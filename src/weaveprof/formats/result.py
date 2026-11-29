@@ -15,11 +15,12 @@ class ProfileResult(Strict):
     code: ExitCode
     who: Who | None  # whose move it is; None when the call passed
     host: str  # with `out`: which machine and directory hold the artifacts
-    out: str
+    out: str | None  # None when the call failed before the directory existed
     failed: tuple[Check, ...]  # blocking checks that did not pass
     flagged: int  # phases marked but not blocked (Spec 4.4)
     read: str | None  # the file to read next
     files: dict[str, int]  # every file produced by this call, in bytes
+    error: str | None = None  # the engine's own error message, when `code` is 3
 
     def line(self) -> str:
         """The single-line JSON form."""

@@ -38,4 +38,4 @@ def for_sources(files: Iterable[str]) -> Frontend:
         action=Action.NONE,
         who="user",
     )
-    raise Rejected([problem])
+    raise Rejected([problem], next="Ask the user: this kernel language is not supported.")

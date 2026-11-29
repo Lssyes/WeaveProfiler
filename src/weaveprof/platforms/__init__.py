@@ -15,10 +15,17 @@ VENDORS: tuple[Vendor, ...] = (Nvidia(),)
 
 def load(name: str) -> Platform:
     """The description stored in `<name>.json` next to this file."""
-    text = resources.files(__package__).joinpath(f"{name}.json").read_text(encoding="utf-8")
-    return Platform.model_validate_json(text)
+    file = resources.files(__package__).joinpath(f"{name}.json")
+    if not file.is_file():
+        raise ValueError(f"no device description named {name!r}")
+    return Platform.model_validate_json(file.read_text(encoding="utf-8"), by_name=False)
 
 
 def vendor_of(platform: Platform) -> Vendor:
     """The vendor implementation this device uses."""
-    return {vendor.name: vendor for vendor in VENDORS}[platform.vendor]
+    vendors = {vendor.name: vendor for vendor in VENDORS}
+    if platform.vendor not in vendors:
+        raise ValueError(
+            f"device {platform.name!r} names vendor {platform.vendor!r}; known: {sorted(vendors)}"
+        )
+    return vendors[platform.vendor]

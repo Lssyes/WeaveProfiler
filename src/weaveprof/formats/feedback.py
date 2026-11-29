@@ -2,7 +2,7 @@
 
 Responsible for: the shape of one problem; the exception every step raises
 when it cannot continue; reading an agent-written JSON file so that each
-schema violation becomes a problem pointing at the offending field.
+violation becomes a problem pointing at the offending field.
 Not responsible for: deciding that something is a problem (the step that
 measured it does), or writing the artifact directory (pipeline).
 """
@@ -26,7 +26,7 @@ class Problem(Strict):
     what: str  # one sentence stating the fact
     measured: dict[str, Any] = {}  # the numbers behind `what`
     where: str | None = None  # "<file>:<JSON pointer>", e.g. "probe.json:/phases/3/lines"
-    why: str | None = None  # only when the engine is certain of the cause
+    why: str | None = None  # the cause, only when the engine is certain of it
     action: Action
     to: dict[str, Any] | None = None  # the suggested new value, when there is one
     who: Who
@@ -42,11 +42,16 @@ class Feedback(Strict):
 
 
 class Rejected(Exception):
-    """Raised by a step that cannot continue; carries the problems to report."""
+    """Raised by a step that cannot continue.
 
-    def __init__(self, problems: Sequence[Problem]) -> None:
+    Carries the problems and the `next` sentence of feedback.json: the step
+    that found the problems is the one that knows what to do about them.
+    """
+
+    def __init__(self, problems: Sequence[Problem], next: str) -> None:
         super().__init__("; ".join(problem.what for problem in problems))
         self.problems = tuple(problems)
+        self.next = next
 
 
 def pointer(*parts: str | int) -> str:
@@ -58,22 +63,24 @@ def pointer(*parts: str | int) -> str:
 def read_input(model: type[Model], path: Path) -> Model:
     """Load one JSON file written by the agent; raise Rejected on any violation.
 
-    A missing file, malformed JSON, an unknown key and a wrong type are all
-    reported the same way: one problem each, with `where` naming the field.
+    A file that cannot be read, malformed JSON, an unknown key and a wrong
+    type are all reported the same way: one problem each, with `where`
+    naming the field. Only the keys of the file format are accepted, not the
+    Python names of the fields behind them.
     """
+    name = path.name
     try:
-        text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        raise Rejected([_input_problem(f"{path.name} not found", f"{path.name}:")]) from None
-    try:
-        return model.model_validate_json(text)
+        data = path.read_bytes()
+        return model.model_validate_json(data, by_name=False)
+    except OSError as error:
+        problems = [_input_problem(f"cannot read {name}: {error.strerror}", f"{name}:")]
     except ValidationError as error:
         problems = [
-            _input_problem(item["msg"], f"{path.name}:{pointer(*item['loc'])}")
+            _input_problem(item["msg"], f"{name}:{pointer(*item['loc'])}")
             for item in error.errors()
         ]
-        raise Rejected(problems) from None
+    raise Rejected(problems, next=f"Fix {name} and call again.")
 
 
 def _input_problem(what: str, where: str) -> Problem:
-    return Problem(check=Check.INPUT, what=what, where=where, action=Action.NONE, who="agent")
+    return Problem(check=Check.INPUT, what=what, where=where, action=Action.FIX_INPUT, who="agent")

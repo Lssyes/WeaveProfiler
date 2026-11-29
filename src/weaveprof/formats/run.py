@@ -26,13 +26,15 @@ class Tolerance(Strict):
 class RunSpec(Strict):
     """The whole of run.json."""
 
-    # Commands run in order at the root of the copy. They must be repeatable:
-    # the engine builds the instrumented copy more than once (UI 1.5).
+    # Each item is one shell command line, run in order at the root of the
+    # copy. They must be repeatable: the engine builds the instrumented copy
+    # more than once (UI 1.5).
     build: tuple[str, ...] = ()
-    # The program under test. Starting several processes is its own business.
+    # The program under test, as an argument list (one item per argument, no
+    # shell). Starting several processes is its own business.
     run: tuple[str, ...] = Field(default=("python", "run_once.py"), min_length=1)
-    # Placed unchanged outside every run, outside the collector as well. A GPU
-    # lock or a job-submission command goes here.
+    # An argument list placed unchanged in front of every run, outside the
+    # collector as well. A GPU lock or a job-submission command goes here.
     wrap: tuple[str, ...] = ()
     # Environment variables to set on top of the allow-list.
     env: dict[str, str] = {}

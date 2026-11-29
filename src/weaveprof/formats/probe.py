@@ -1,7 +1,8 @@
 """probe.json: which kernel to profile and where to put probes (UI 2).
 
 Responsible for: the shape of probe.json; the rules that can be checked from
-the file alone; comparing the declared source hashes with the files on disk.
+the file alone; comparing the declared source hashes with the files on disk
+(Spec 5.2).
 Not responsible for: whether a line range is a whole statement, or anything
 else that needs the source text (inject and the frontend do that); repairing
 anything.
@@ -45,7 +46,7 @@ class Phase(Strict):
     name: Name
     file: Name
     lines: tuple[int, int]  # first and last line, both included
-    role: str | None = None  # a label for the group of warps that run it
+    role: Name | None = None  # a label for the group of warps that run it
     waiting: bool = False  # true when the phase does nothing but wait
 
     @field_validator("lines")
@@ -97,15 +98,16 @@ def load(input_dir: Path) -> ProbeSpec:
     spec = read_input(ProbeSpec, input_dir / FILE_NAME)
     problems = _rule_problems(spec)
     if problems:
-        raise Rejected(problems)
+        raise Rejected(problems, next=f"Fix {FILE_NAME} and call again.")
     return spec
 
 
-def source_problems(spec: ProbeSpec, source_dir: Path) -> list[Problem]:
-    """Compare each declared hash with the file on disk (Spec 5 item 4).
+def check_sources(spec: ProbeSpec, source_dir: Path) -> None:
+    """Compare each declared hash with the file on disk; raise Rejected if any differs.
 
-    Facts only. The two copies of the source differing is usually a version
-    mismatch between machines, so no repair is suggested (UI 4.3).
+    The problems state facts only (Spec 5.2). The two copies of the source
+    differing is usually a version mismatch between machines, so no repair
+    is suggested and `next` says what not to do (UI 4.3).
     """
     problems = []
     for name, expected in spec.sources.items():
@@ -120,18 +122,27 @@ def source_problems(spec: ProbeSpec, source_dir: Path) -> list[Problem]:
                     f"source file {name} differs from the hash in {FILE_NAME}",
                     ("sources", name),
                     measured={"file": name, "expected": expected, "actual": actual},
-                    why="Do not edit the hash or this source; find out why the two are not "
-                    "the same copy.",
                 )
             )
-    return problems
+    if problems:
+        raise Rejected(
+            problems,
+            next=f"Do not edit the hashes in {FILE_NAME} or the source. Find out why the "
+            "source here is not the copy the line numbers were read from.",
+        )
 
 
 def _rule_problems(spec: ProbeSpec) -> list[Problem]:
     """The rules that involve more than one field."""
     problems = []
     if not spec.phases and not spec.async_ops:
-        problems.append(_problem("nothing to probe: no phases and no async operations", ()))
+        problems.append(
+            _problem(
+                "nothing to probe: no phases and no async operations",
+                (),
+                action=Action.FIX_INPUT,
+            )
+        )
     problems += _duplicate_problems(spec)
     used = [(("phases", i, "file"), phase.file) for i, phase in enumerate(spec.phases)]
     for i, op in enumerate(spec.async_ops):
@@ -168,7 +179,11 @@ def _duplicate_problems(spec: ProbeSpec) -> list[Problem]:
     for i, op in enumerate(spec.async_ops):
         if op.name in seen_ops:
             problems.append(
-                _problem(f"two async operations are both named {op.name!r}", ("async", i, "name"))
+                _problem(
+                    f"two async operations are both named {op.name!r}",
+                    ("async", i, "name"),
+                    action=Action.FIX_INPUT,
+                )
             )
         seen_ops.add(op.name)
     return problems
@@ -180,7 +195,6 @@ def _problem(
     *,
     action: Action = Action.NONE,
     measured: dict | None = None,
-    why: str | None = None,
     to: dict | None = None,
 ) -> Problem:
     return Problem(
@@ -188,7 +202,6 @@ def _problem(
         what=what,
         measured=measured or {},
         where=f"{FILE_NAME}:{pointer(*where)}",
-        why=why,
         action=action,
         to=to,
         who="agent",
