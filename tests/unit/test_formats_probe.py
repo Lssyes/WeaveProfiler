@@ -1,4 +1,8 @@
-"""probe.json: the three examples load, and every rule rejects its violation."""
+"""probe.json: the three examples load, and every rule rejects its violation.
+
+tests/data/kernels holds the source the first two examples refer to. The
+third refers to DeepGEMM, which is not copied here.
+"""
 
 import copy
 import hashlib
@@ -127,6 +131,12 @@ def test_missing_file_and_malformed_json(tmp_path):
     with pytest.raises(Rejected) as rejected:
         probe.load(tmp_path)
     assert rejected.value.problems[0].where == "probe.json:"
+
+
+@pytest.mark.parametrize("example", ["01-gemm-v1", "02-gemm-v6"])
+def test_example_hashes_match_the_kernels_in_the_repository(example):
+    spec = probe.load(DATA / "examples" / example)
+    assert probe.source_problems(spec, DATA / "kernels") == []
 
 
 def _spec_for(tmp_path, name: str, content: bytes):
