@@ -43,6 +43,8 @@ class ProbeSite:
     # Usually one. Several when declarations share a place: two async
     # operations waited for on one line, or a wait that is also a phase.
     # They share the probe and its record (UI 2.5).
+    # "After line 9" and "before line 10" are two sites in the same gap; in
+    # the instrumented text the first comes first.
     marks: tuple[Mark, ...]
     slot: str | None  # source expression recorded with it, for async operations
     loops: tuple[tuple[int, int], ...]  # line ranges of the enclosing loops, innermost first

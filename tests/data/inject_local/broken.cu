@@ -23,3 +23,14 @@ void macro_else(int n) {
 void untouched(int n) {
     helper(7);                         // later_function
 }
+
+void buried(int n) {
+    helper(8);                         // buried_first
+    if (n) {
+        while (n) {
+#else
+            n--;
+        }
+    }
+    helper(9);                         // buried_last
+}

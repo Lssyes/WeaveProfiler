@@ -28,7 +28,7 @@ from weaveprof.formats.feedback import Problem, Rejected
 from weaveprof.formats.probe import FILE_NAME, ProbeSpec
 from weaveprof.formats.vocab import Action, Check
 from weaveprof.frontends.base import ProbeSite, ScopeSite
-from weaveprof.frontends.cuda_cpp.local import Illegal, Spot, check, line_before, point
+from weaveprof.frontends.cuda_cpp.local import Illegal, Spot, check, point
 from weaveprof.frontends.cuda_cpp.tree import BLOCKS, Source
 
 _CONDITIONALS = ("preproc_if", "preproc_ifdef")
@@ -268,9 +268,17 @@ def _own_statement(call: Node, source: Source) -> Spot:
         raise Illegal("shares its line with other code")
     try:
         check(spot, must_leave_at_end=True)
+        _can_insert(source, source.lifted(spot.lines[0]), spot.lines[1] + 1)
     except Illegal as illegal:
         raise Illegal(f"cannot be wrapped: {illegal.what}") from None
     return spot
+
+
+def _can_insert(source: Source, *lines: int) -> None:
+    for line in lines:
+        reason = source.cannot_insert_before(line)
+        if reason is not None:
+            raise Illegal(f"nothing can be put in front of line {line}: {reason}")
 
 
 def _scope(
@@ -281,9 +289,7 @@ def _scope(
 ) -> ScopeSite:
     source = function.source
     spots = list(dict.fromkeys(spot for _, spot in wrapped[function]))
-    call_sites = tuple(
-        (line_before(spot.statements[0], source), spot.lines[1]) for spot in spots
-    )
+    call_sites = tuple((source.lifted(spot.lines[0]), spot.lines[1]) for spot in spots)
     needs = [site.line for site in sites if function.holds(site)] + [a for a, _ in call_sites]
     called_from = sum(
         name == function.name for calls in wrapped.values() for name, _ in dict.fromkeys(calls)
@@ -328,7 +334,8 @@ def _scope_line(function: _Function, needs: list[int]) -> int:
                 "the first statement that needs the scope object shares its line with other code",
                 line=line,
             )
-        return line_before(first, source)
+        _can_insert(source, source.lifted(line))
+        return source.lifted(line)
 
 
 def _statements(block: Node) -> list[Node]:

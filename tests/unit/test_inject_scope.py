@@ -22,7 +22,7 @@ HASH = "sha256:" + "0" * 64
 
 def line(file: str, tag: str) -> int:
     name, offset = re.match(r"(\w+?)([+-]\d+)?$", tag).groups()
-    lines = (CASES / file).read_text().splitlines()
+    lines = (CASES / file).read_text().split("\n")
     (found,) = [i for i, text in enumerate(lines, 1) if re.search(rf"//\s*{name}\s*$", text)]
     return found + int(offset or 0)
 

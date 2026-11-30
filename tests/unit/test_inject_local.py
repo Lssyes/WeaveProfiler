@@ -16,7 +16,7 @@ from weaveprof.formats.probe import ProbeSpec
 from weaveprof.formats.vocab import Action
 from weaveprof.frontends.base import SiteKind
 from weaveprof.frontends.cuda_cpp import local
-from weaveprof.frontends.cuda_cpp.tree import parse_files
+from weaveprof.frontends.cuda_cpp.tree import parse, parse_files
 
 CASES = DATA / "inject_local"
 HASH = "sha256:" + "0" * 64
@@ -24,7 +24,7 @@ HASH = "sha256:" + "0" * 64
 
 def line(file: str, tag: str) -> int:
     name, offset = re.match(r"(\w+?)([+-]\d+)?$", tag).groups()
-    lines = (CASES / file).read_text().splitlines()
+    lines = (CASES / file).read_text().split("\n")
     (found,) = [i for i, text in enumerate(lines, 1) if re.search(rf"//\s*{name}\s*$", text)]
     return found + int(offset or 0)
 
@@ -88,7 +88,9 @@ LEGAL = [
      "after_macro_header", []),
     ("macros.cu", "after_two_macros", "after_two_macros", "after_two_macros",
      "after_two_macros", []),
-    ("macros.cu", "after_no_semicolon", "after_no_semicolon", "after_no_semicolon",
+    # The macro call without a semicolon above it may be a prefix of the
+    # statement (a pragma, an `if`): the probe goes above it, as with #pragma.
+    ("macros.cu", "after_no_semicolon", "after_no_semicolon", "no_semicolon",
      "after_no_semicolon", []),
     ("macros.cu", "after_odd_asm", "after_odd_asm", "after_odd_asm", "after_odd_asm", []),
     ("macros.cu", "macro_loop_body", "macro_loop_body", "macro_loop_body", "macro_loop_body", []),
@@ -103,6 +105,22 @@ LEGAL = [
     ("lambdas.cu", "in_loop_call", "in_loop_call", "in_loop_call", "in_loop_call",
      [("loop_begin", "loop_end")]),
     ("broken.cu", "later_function", "later_function", "later_function", "later_function", []),
+    # A macro name on a line of its own belongs to the statement below it, like #pragma.
+    ("edges.cu", "bare_for_begin", "bare_for_end", "bare_for_begin-1", "bare_for_end", []),
+    ("edges.cu", "bare_for_body", "bare_for_body", "bare_for_body", "bare_for_body",
+     [("bare_for_begin", "bare_for_end")]),
+    ("edges.cu", "p_decl", "bare_for_end", "p_decl", "bare_for_end", []),
+    ("edges.cu", "after_if_macro", "after_if_macro", "after_if_macro-1", "after_if_macro", []),
+    ("edges.cu", "call_for_begin", "call_for_end", "call_for_begin-1", "call_for_end", []),
+    ("edges.cu", "pragma_for_begin", "pragma_for_end", "pragma_for_begin-1", "pragma_for_end", []),
+    ("edges.cu", "far_prefix_for", "far_prefix_for", "far_prefix_for-3", "far_prefix_for", []),
+    ("edges.cu", "plain_between", "plain_between", "plain_between", "plain_between", []),
+    ("edges.cu", "call_local_method", "call_local_method", "call_local_method",
+     "call_local_method", []),
+    ("edges.cu", "in_macro_loop", "in_macro_loop", "in_macro_loop", "in_macro_loop",
+     [("real_loop_begin", "real_loop_end")]),
+    ("jumps.cu", "in_before", "in_goto", "in_before", "in_goto", []),
+    ("jumps.cu", "in_case_body", "in_case_body", "in_case_body", "in_case_body", []),
 ]
 
 # file, first, last, part of the message, the suggested range (or None)
@@ -124,7 +142,7 @@ REFUSED = [
      ("slow_first", "deep_endif")),
     ("preproc.cu", "if_line", "if_line", "not whole statements", ("if_line", "endif_line")),
     ("macros.cu", "macro_body", "macro_body", "inside a macro definition", None),
-    ("macros.cu", "no_semicolon", "no_semicolon", "cannot read part of these lines", None),
+    ("macros.cu", "no_semicolon", "no_semicolon", "belong to the statement below", None),
     ("macros.cu", "odd_asm", "odd_asm", "cannot read part of these lines", None),
     ("macros.cu", "first", "last", "cannot read part of these lines", None),
     ("macros.cu", "macro_loop_begin", "macro_loop_end", "jumps out", None),
@@ -135,7 +153,7 @@ REFUSED = [
     ("jumps.cu", "final_return", "final_return", "jumps out", None),
     ("jumps.cu", "after_label", "after_label", "not whole statements",
      ("label_line", "after_label")),
-    ("jumps.cu", "case_one", "case_one", "jumps out", None),
+    ("jumps.cu", "case_one", "case_one", "a case label is jumped to", None),
     ("lambdas.cu", "value_body", "value_body", "does not capture by reference", None),
     ("lambdas.cu", "named_body", "named_body", "does not capture by reference", None),
     ("lambdas.cu", "none_body", "none_body", "does not capture by reference", None),
@@ -146,6 +164,26 @@ REFUSED = [
     ("broken.cu", "stray_else", "stray_else", "cannot read part of these lines", None),
     ("broken.cu", "before_macro_else", "before_macro_else", "lost track", None),
     ("broken.cu", "after_macro_else", "after_macro_else", "lost track", None),
+    ("broken.cu", "buried_first", "buried_first", "lost track", None),
+    ("broken.cu", "buried_last", "buried_last", "lost track", None),
+    # A range cannot end in a line that belongs to the statement after it.
+    ("edges.cu", "p_decl", "bare_for_begin-1", "belongs to the statement after",
+     ("p_decl", "p_decl")),
+    ("edges.cu", "before_pragma", "pragma_for_begin-1", "belongs to the statement after",
+     ("before_pragma", "before_pragma")),
+    ("edges.cu", "after_if_macro", "call_for_begin-1", "belongs to the statement after",
+     ("after_if_macro", "after_if_macro")),
+    ("edges.cu", "bare_for_begin-1", "bare_for_begin-1", "belong to the statement below", None),
+    # A probe line cannot be inserted inside a comment or after a backslash.
+    ("edges.cu", "after_comment_tail", "after_comment_tail", "middle of a comment", None),
+    ("edges.cu", "after_comment_end-2", "after_comment_end-2", "middle of a comment", None),
+    ("edges.cu", "after_backslash", "after_backslash", "ends in a backslash", None),
+    ("edges.cu", "after_backslash-1", "after_backslash-1", "ends in a backslash", None),
+    ("edges.cu", "in_local_method", "in_local_method", "member function of a local class", None),
+    # Nothing may jump into a range past the probe in front of it.
+    ("jumps.cu", "in_before", "in_after", "jumps into them", None),
+    ("jumps.cu", "in_label", "in_after", "jumps into them", None),
+    ("jumps.cu", "in_case", "in_case_body", "a case label is jumped to", None),
 ]
 
 
@@ -160,8 +198,11 @@ def test_legal_phase(case):
         SiteKind.PHASE_END,
     ]
     assert begin.marks[0].ref == end.marks[0].ref == "/phases/0"
-    source = (CASES / file).read_text().splitlines()
-    assert begin.marks[0].text == source[line(file, first) - 1].strip()
+    # The echoed text is that of the first and last statement, not of a
+    # comment line the declared range may begin with.
+    first_statement = "last" if first == "comment_only" else first
+    source = (CASES / file).read_text().split("\n")
+    assert begin.marks[0].text == source[line(file, first_statement) - 1].strip()
     assert end.marks[0].text == source[line(file, last) - 1].strip()
     expected = tuple((line(file, a), line(file, b)) for a, b in loops)
     assert begin.loops == end.loops == expected
@@ -203,7 +244,7 @@ POINTS = [
     ("plain.cu", "two_on_line", "something follows the statement", None),
     ("plain.cu", "comment_only", "contains no code", None),
     ("plain.cu", "comment_only+1", "contains no code", None),
-    ("plain.cu", "for_begin-1", "preprocessor directive", None),
+    ("plain.cu", "for_begin-1", "belongs to the statement below it", None),
     ("plain.cu", "toplevel", "not inside a function body", None),
     ("preproc.cu", "if_line", "no statement starts on this line", None),
     ("preproc.cu", "else_line", "no statement starts on this line", None),
@@ -211,6 +252,9 @@ POINTS = [
     ("lambdas.cu", "value_body", "does not capture by reference", None),
     ("jumps.cu", "return_line", "jumps out", None),
     ("broken.cu", "shared_body", "lost track", None),
+    ("edges.cu", "bare_for_begin-1", "belongs to the statement below it", None),
+    ("edges.cu", "after_comment_tail", "middle of a comment", None),
+    ("jumps.cu", "in_label", "is a label", None),
 ]
 
 
@@ -218,11 +262,59 @@ POINTS = [
 def test_refused_wait_point(case):
     file, tag, message, suggestion = case
     good = {"plain.cu": "decl", "preproc.cu": "before_if", "macros.cu": "after_two_macros",
-            "lambdas.cu": "ref_body", "jumps.cu": "call_lambda", "broken.cu": "later_function"}
+            "lambdas.cu": "ref_body", "jumps.cu": "call_lambda", "broken.cu": "later_function",
+            "edges.cu": "p_decl"}
     (problem,) = problems(file, ops=[(good[file], [tag], None)])
     assert message in problem.what
     assert problem.where == "probe.json:/async/0/wait/0/line"
     assert problem.to == (suggestion and {"line": line(file, suggestion)})
+
+
+def test_jump_into_a_range_is_reported_with_the_line_of_the_goto():
+    (problem,) = problems("jumps.cu", phases=[("in_before", "in_after")])
+    assert problem.measured["line"] == line("jumps.cu", "in_goto")
+
+
+def test_wait_point_below_a_macro_name_gets_its_probe_above_the_macro():
+    _, wait_begin, wait_end = place("edges.cu", ops=[("p_decl", ["bare_for_begin"], None)])
+    assert (wait_begin.line, wait_begin.before) == (line("edges.cu", "bare_for_begin-1"), True)
+    assert (wait_end.line, wait_end.before) == (line("edges.cu", "bare_for_end"), False)
+
+
+ODD_BYTES = (
+    b"void helper(int);\n"  # 1
+    b"void f(int n) {\n"  # 2
+    b"    helper(0);\r    helper(1);\n"  # 3: a carriage return alone is not a line end
+    b"    helper(2);\x0c\n"  # 4: nor is a form feed
+    b"    helper(3); // \xe4\xb8\xad\xe6\x96\x87\r\n"  # 5: UTF-8 comment, CRLF
+    b"    helper(4); // \xd6\xd0\xce\xc4\n"  # 6: a comment that is not UTF-8
+    b"    helper(5);\n"  # 7
+    b"}"  # 8: no line feed at the end of the file
+)
+
+
+def test_lines_are_counted_as_grep_and_sed_count_them(tmp_path):
+    (tmp_path / "odd.cu").write_bytes(ODD_BYTES)
+    assert parse(ODD_BYTES).line_count == ODD_BYTES.count(b"\n") + 1 == 8
+    declared = ProbeSpec.model_validate(
+        {
+            "kernel": "f",
+            "sources": {"odd.cu": HASH},
+            "phases": [
+                {"name": f"p{n}", "file": "odd.cu", "lines": [n, n]} for n in (3, 4, 5, 6, 7)
+            ],
+        }
+    )
+    sites = local.place(declared, parse_files(declared.sources, tmp_path))
+    assert [(site.line, site.before) for site in sites] == [
+        (n, before) for n in (3, 4, 5, 6, 7) for before in (True, False)
+    ]
+    texts = [site.marks[0].text for site in sites if site.before]
+    assert texts[0] == "helper(0);\r    helper(1);"
+    assert texts[1] == "helper(2);"
+    assert texts[2] == "helper(3); // \u4e2d\u6587"
+    assert texts[3].startswith("helper(4); // ") and "\ufffd" in texts[3]
+    assert texts[4] == "helper(5);"
 
 
 def test_an_issue_point_may_be_a_statement_that_returns():
