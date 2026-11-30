@@ -3,7 +3,7 @@
   "sources": {
     "matmul-v1.cu": "sha256:fbb74fccca755555c86cfafeea29d890117182d73de21dbfea92aaef33fc279d"
   },
-  "phases": [
+  "regions": [
     {"name": "load_a", "file": "matmul-v1.cu", "lines": [96, 101]},
     {"name": "load_b", "file": "matmul-v1.cu", "lines": [104, 109]},
     {"name": "sync",   "file": "matmul-v1.cu", "lines": [111, 113], "waiting": true},

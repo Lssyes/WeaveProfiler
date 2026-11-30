@@ -3,15 +3,14 @@
   "code": 1,
   "problems": [
     {
-      "check": "records",
-      "what": "async operation load is issued twice as often as it is waited for",
-      "measured": {"issued_per_cta": 64, "waits_per_warp": 32},
-      "where": "probe.json:/async/0/issue/line",
-      "why": "line 41 is inside the loop on lines 40-42, which runs twice per step",
-      "action": "move",
-      "to": {"line": 40},
+      "check": "input",
+      "what": "other.cu is used here but is not listed in sources",
+      "measured": {},
+      "where": "probe.json:/regions/0/file",
+      "action": "add_source",
+      "to": {"file": "other.cu"},
       "who": "agent"
     }
   ],
-  "next": "change /async/0/issue/line in probe.json and call again"
+  "next": "Fix probe.json and call again."
 }

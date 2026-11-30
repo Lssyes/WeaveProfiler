@@ -1,9 +1,10 @@
 """Device descriptions and the choice of frontend."""
 
+import json
+
 import pytest
 
 from weaveprof import frontends, platforms
-from weaveprof.formats import probe
 from weaveprof.formats.feedback import Rejected
 
 
@@ -22,10 +23,15 @@ def test_unknown_device_and_vendor_say_what_is_wrong():
 
 
 def test_examples_use_the_cuda_cpp_frontend(example_dir):
-    spec = probe.load(example_dir)
-    frontend = frontends.for_sources(spec.sources)
+    sources = json.loads((example_dir / "probe.json").read_text())["sources"]
+    frontend = frontends.for_sources(sources)
     assert frontend.name == "cuda_cpp"
     assert frontends.get("cuda_cpp") is frontend
+
+
+def test_headers_of_every_usual_spelling_are_c_or_cpp():
+    names = ["k.cu", "a.cuh", "b.inl", "c.hxx", "d.cxx", "e.c", "f.ipp", "g.hh", "h.tpp"]
+    assert frontends.for_sources(names).name == "cuda_cpp"
 
 
 def test_unsupported_language_is_for_the_user_to_decide():

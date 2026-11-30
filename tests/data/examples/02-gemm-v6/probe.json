@@ -3,7 +3,7 @@
   "sources": {
     "matmul-v6.cu": "sha256:3071ce013ff8c37549f47b9b240cc968b0b1770d90fbb5ac69b4730b75193c01"
   },
-  "phases": [
+  "regions": [
     {"name": "wait_stage_free", "file": "matmul-v6.cu", "lines": [201, 201], "role": "producer", "waiting": true},
     {"name": "issue_loads",     "file": "matmul-v6.cu", "lines": [203, 209], "role": "producer"},
     {"name": "mma",             "file": "matmul-v6.cu", "lines": [218, 225], "role": "math1"},

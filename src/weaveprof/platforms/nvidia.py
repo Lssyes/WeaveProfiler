@@ -6,8 +6,7 @@ export, and deleting the raw collection afterwards (Spec 4.1 item 4).
 Not responsible for: deciding whether to elevate (the caller passes the
 mode), or choosing GPUs: it reads them from the environment of the run.
 
-Not implemented yet: trace-only collection arrives in rw/08-launch, hardware
-counters in rw/14-hardware.
+Not implemented yet.
 """
 
 from collections.abc import Mapping
@@ -24,10 +23,10 @@ class Nvidia:
     def collector_command(
         self, mode: HardwareMode, trace_only: bool, env: Mapping[str, str], raw_dir: Path
     ) -> list[str]:
-        raise NotImplementedError("nvidia.collector_command arrives in rw/08-launch")
+        raise NotImplementedError("nvidia.collector_command is not implemented yet")
 
     def read(self, raw_dir: Path, platform: Platform) -> CaptureData:
-        raise NotImplementedError("nvidia.read arrives in rw/08-launch")
+        raise NotImplementedError("nvidia.read is not implemented yet")
 
     def available(self, mode: HardwareMode) -> tuple[bool, str]:
-        raise NotImplementedError("nvidia.available arrives in rw/14-hardware")
+        raise NotImplementedError("nvidia.available is not implemented yet")

@@ -22,9 +22,7 @@ class Platform(Strict):
     """One device.
 
     A field is added by the change that first reads it, together with its
-    value for every device file. Still to come: the SM count, how the main
-    instructions and stack accesses look in disassembly, resource limits,
-    and how hardware counters convert to utilisation.
+    value for every device file.
     """
 
     name: str
