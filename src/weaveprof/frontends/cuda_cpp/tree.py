@@ -10,8 +10,9 @@ cannot read something (a macro in a function header, say) it leaves an
 ERROR node there and reads on (UI 5).
 """
 
+import re
 from bisect import bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import tree_sitter
 import tree_sitter_cpp
@@ -35,14 +36,27 @@ BLOCKS = frozenset(
 LOOPS = frozenset({"for_statement", "for_range_loop", "while_statement", "do_statement"})
 MACROS = frozenset({"preproc_def", "preproc_function_def"})
 
+# A line that holds nothing but `#pragma ...`, or nothing but a macro name in
+# capitals, with or without arguments, and no semicolon. Such a line is taken
+# to belong to the statement below it, as `#pragma unroll` does, and as a macro
+# that expands to a pragma, an `if (...)` or a `for (...)` does.
+_PRAGMA_LINE = re.compile(rb"[ \t]*#[ \t]*pragma\b")
+_MACRO_LINE = re.compile(
+    rb"[ \t]*([A-Z][A-Z0-9_]+[ \t]*(?:\((?:[^()]|\([^()]*\))*\))?)[ \t]*(?://.*)?\r?"
+)
+
 
 @dataclass(frozen=True)
 class Source:
-    """One parsed file. Lines are counted from 1, as in probe.json."""
+    """One parsed file. Lines are counted from 1 and end at a line feed only,
+    the way `grep -n` and `sed -n` count them."""
 
-    data: bytes
+    data: bytes  # the file as the parser saw it: macro names on their own blanked out
+    raw: bytes  # the file as it is, of the same length; only for echoing a line
     root: Node
     line_starts: tuple[int, ...]  # byte offset of each line, plus the end of the file
+    prefixes: frozenset[int]  # lines that belong to the statement below them
+    memo: dict = field(default_factory=dict, compare=False)
 
     @property
     def line_count(self) -> int:
@@ -50,8 +64,30 @@ class Source:
 
     def text(self, line: int) -> str:
         """The source text of one line, without surrounding whitespace."""
-        raw = self.data[self.line_starts[line - 1] : self.line_starts[line]]
+        raw = self.raw[self.line_starts[line - 1] : self.line_starts[line]]
         return raw.decode(errors="replace").strip()
+
+    def lifted(self, line: int) -> int:
+        """The line that something placed in front of the statement on `line`
+        goes before: above the prefix lines that belong to that statement."""
+        above = line - 1
+        while above >= 1 and (above in self.prefixes or self.span(above, above) is None):
+            if above in self.prefixes:
+                line = above
+            above -= 1
+        return line
+
+    def cannot_insert_before(self, line: int) -> str | None:
+        """Why a new line cannot be put in front of `line`, if it cannot."""
+        byte = self.line_starts[line - 1]
+        if byte == 0 or byte >= len(self.data):
+            return None
+        if self.data[self.line_starts[line - 2] : byte].rstrip().endswith(b"\\"):
+            return "the line above ends in a backslash"
+        node = self.root.descendant_for_byte_range(byte - 1, byte)
+        if node.child_count == 0 and node.start_byte < byte < node.end_byte:
+            return "that is in the middle of a comment or a string"
+        return None
 
     def span(self, first: int, last: int) -> "Span | None":
         """The bytes these lines cover, whitespace trimmed; None if they hold no code."""
@@ -101,11 +137,24 @@ class Span:
     code_end: int
 
 
-def parse(data: bytes) -> Source:
-    starts = [0]
-    for line in data.splitlines(keepends=True):
-        starts.append(starts[-1] + len(line))
-    return Source(data, _PARSER.parse(data).root_node, tuple(starts))
+def parse(raw: bytes) -> Source:
+    """Parse one file. Macro names that stand on a line of their own are
+    hidden from the parser: it would read `UNROLL` followed by a `for` as one
+    broken declaration and lose the loop."""
+    lines = raw.split(b"\n")
+    if lines[-1] == b"":
+        lines.pop()
+    data, starts, prefixes = bytearray(raw), [0], set()
+    for number, line in enumerate(lines, start=1):
+        macro = _MACRO_LINE.fullmatch(line)
+        if macro:
+            begin, end = (starts[-1] + offset for offset in macro.span(1))
+            data[begin:end] = b" " * (end - begin)
+        if macro or _PRAGMA_LINE.match(line):
+            prefixes.add(number)
+        starts.append(min(starts[-1] + len(line) + 1, len(raw)))
+    root = _PARSER.parse(bytes(data)).root_node
+    return Source(bytes(data), raw, root, tuple(starts), frozenset(prefixes))
 
 
 def block_around(span: Span, source: Source) -> Node:
@@ -114,7 +163,14 @@ def block_around(span: Span, source: Source) -> Node:
     A comment after the last statement of an `#else` branch belongs, in the
     tree, to the block around the branch: so the block is chosen by the code
     alone. A node that the span covers as a whole is not entered: the span
-    selects it, it does not lie inside it.
+    selects it, it does not lie inside it. For example, with
+
+        for (...) {      line 10
+            work();      line 11
+        }                line 12
+
+    lines 10 to 12 select the `for`: its body starts on line 10 too, but after
+    the word `for`, so it does not contain them. Line 11 lies in the body.
     """
     node = block = source.root
     while True:
@@ -186,6 +242,20 @@ def is_stray_conditional(node: Node) -> bool:
     if node.type != "preproc_call":
         return False
     return node.child_by_field_name("directive").text in _CONDITIONALS
+
+
+def stray_conditional(node: Node, source: Source) -> Node | None:
+    """The first conditional directive anywhere under `node` that stands on
+    its own. Remembered per node: every probe in a function asks again."""
+    key = ("stray", node.id)
+    if key not in source.memo:
+        stack, found = [node], None
+        while stack and found is None:
+            current = stack.pop()
+            found = current if is_stray_conditional(current) else None
+            stack.extend(reversed(current.children))
+        source.memo[key] = found
+    return source.memo[key]
 
 
 def lost_structure(node: Node) -> Node | None:
