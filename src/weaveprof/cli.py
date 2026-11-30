@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import NoReturn
 
 from weaveprof import doctor, install, mcp_server, pipeline, seal
-from weaveprof.export import TraceSelection
+from weaveprof.export import Selection
 from weaveprof.formats.vocab import ExitCode, HardwareMode
 
 
@@ -116,8 +116,8 @@ def _verify(args: argparse.Namespace) -> int:
 
 
 def _trace(args: argparse.Namespace) -> int:
-    selection = TraceSelection(sms=args.sm, ctas=args.cta)
-    pipeline.export_trace(args.out_dir, args.gpu, selection, args.out)
+    shown = Selection(sms=args.sm, ctas=args.cta)
+    pipeline.export_trace(args.out_dir, args.gpu, shown, args.out)
     return ExitCode.PASS
 
 

@@ -10,8 +10,7 @@ Not responsible for: preparing the environment, asking anyone, or
 remembering what anyone agreed to (Spec 5.3). It has no function that
 writes configuration.
 
-Not implemented yet: arrives after the first end-to-end run. The shape of
-the report is fixed then.
+Not implemented yet.
 """
 
 from typing import Any
@@ -19,4 +18,4 @@ from typing import Any
 
 def doctor() -> dict[str, Any]:
     """Collect the facts listed above. Facts only: no advice, no decisions."""
-    raise NotImplementedError("doctor.doctor arrives after the first end-to-end run")
+    raise NotImplementedError("doctor.doctor is not implemented yet")

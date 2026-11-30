@@ -16,8 +16,7 @@ its environment, and only then asks the vendor for the collector command
 If hardware data was asked for and cannot be collected, that is an error.
 There is no silent downgrade and no synthetic curve.
 
-Not implemented yet: the launcher and trace-only collection arrive in
-rw/08-launch, hardware counters in rw/14-hardware.
+Not implemented yet.
 """
 
 from collections.abc import Sequence
@@ -33,21 +32,21 @@ def command_prefix(
     platform: Platform, mode: HardwareMode, trace_only: bool, raw_dir: Path
 ) -> list[str]:
     """The command to put in front of the tested program: it starts `launch`."""
-    raise NotImplementedError("capture.command_prefix arrives in rw/08-launch")
+    raise NotImplementedError("capture.command_prefix is not implemented yet")
 
 
 def launch(
     platform: Platform, mode: HardwareMode, trace_only: bool, raw_dir: Path, command: Sequence[str]
 ) -> NoReturn:
     """Inside the run: start the vendor's collector around `command` and become it."""
-    raise NotImplementedError("capture.launch arrives in rw/08-launch")
+    raise NotImplementedError("capture.launch is not implemented yet")
 
 
 def read(platform: Platform, raw_dir: Path) -> CaptureData:
     """Extract kernel windows and hardware data, then delete the raw collection."""
-    raise NotImplementedError("capture.read arrives in rw/08-launch")
+    raise NotImplementedError("capture.read is not implemented yet")
 
 
 def available(platform: Platform, mode: HardwareMode) -> tuple[bool, str]:
     """Whether `mode` works on this machine right now, and if not, why (UI 3.4)."""
-    raise NotImplementedError("capture.available arrives in rw/14-hardware")
+    raise NotImplementedError("capture.available is not implemented yet")

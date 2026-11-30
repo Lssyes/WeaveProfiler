@@ -27,24 +27,24 @@ def line(file: str, tag: str) -> int:
     return found + int(offset or 0)
 
 
-def plan(kernel: str, files: list[str], phases: list[tuple[str, str]]):
-    """Plan with one single-line phase per (file, tag)."""
+def plan(kernel: str, files: list[str], regions: list[tuple[str, str]]):
+    """Plan with one single-line region per (file, tag)."""
     spec = ProbeSpec.model_validate(
         {
             "kernel": kernel,
             "sources": {file: HASH for file in files},
-            "phases": [
+            "regions": [
                 {"name": f"p{i}", "file": file, "lines": [line(file, tag)] * 2}
-                for i, (file, tag) in enumerate(phases)
+                for i, (file, tag) in enumerate(regions)
             ],
         }
     )
     return inject.plan(spec, CASES)
 
 
-def problems(kernel: str, files: list[str], phases: list[tuple[str, str]]):
+def problems(kernel: str, files: list[str], regions: list[tuple[str, str]]):
     with pytest.raises(Rejected) as rejected:
-        plan(kernel, files, phases)
+        plan(kernel, files, regions)
     return rejected.value.problems
 
 
@@ -91,7 +91,7 @@ def test_chain_broken_by_a_file_missing_from_sources_asks_for_the_file():
     (problem,) = problems("k_chain", ["chain.cu", "chain_leaf.cuh"],
                           [("chain_leaf.cuh", "leaf_work")])
     assert "no chain of calls" in problem.what and "leaf" in problem.what
-    assert (problem.where, problem.action) == ("probe.json:/phases/0", Action.ADD_SOURCE)
+    assert (problem.where, problem.action) == ("probe.json:/regions/0", Action.ADD_SOURCE)
 
 
 def test_calls_that_are_statements_of_their_own_are_wrapped():
@@ -116,7 +116,7 @@ def test_calls_inside_larger_statements_are_refused_one_by_one():
     assert [problem.measured["line"] for problem in found] == [line(f, tag) for tag, _ in expected]
     for problem, (_, message) in zip(found, expected, strict=True):
         assert message in problem.what and "ready" in problem.what
-        assert (problem.where, problem.action) == ("probe.json:/phases/0", Action.MOVE)
+        assert (problem.where, problem.action) == ("probe.json:/regions/0", Action.MOVE)
 
 
 def test_probe_inside_a_statement_that_calls_a_probed_function_is_refused():
@@ -126,14 +126,14 @@ def test_probe_inside_a_statement_that_calls_a_probed_function_is_refused():
     assert kernel.call_sites == at(f, "call_begin..call_end")
     (problem,) = problems("k_lambda_arg", [f], [(f, "run_work"), (f, "inside_lambda")])
     assert "inside a statement that calls run_with" in problem.what
-    assert (problem.where, problem.action) == ("probe.json:/phases/1", Action.MOVE)
+    assert (problem.where, problem.action) == ("probe.json:/regions/1", Action.MOVE)
     assert problem.measured["line"] == line(f, "call_begin")
 
 
 def test_functions_are_found_by_name_whatever_the_spelling_of_the_call():
     f = "names.cu"
-    phases = [(f, "tstage_work"), (f, "nstage_work"), (f, "over_int_work"), (f, "mstage_work")]
-    tstage, nstage, over, mstage, kernel = plan("k_names", [f], phases).scopes
+    regions = [(f, "tstage_work"), (f, "nstage_work"), (f, "over_int_work"), (f, "mstage_work")]
+    tstage, nstage, over, mstage, kernel = plan("k_names", [f], regions).scopes
     assert shape(tstage, f) == ("tstage", line(f, "tstage_work"), False, (), 2)
     assert shape(nstage, f) == ("nstage", line(f, "nstage_work"), False, (), 1)
     # Both overloads are called by the same name, so both calls are wrapped;
@@ -150,7 +150,7 @@ def test_function_reached_only_through_a_pointer_or_a_macro_is_refused(tag):
     f = "hidden.cu"
     (problem,) = problems("k_hidden", [f], [(f, tag)])
     assert "no chain of calls" in problem.what
-    assert (problem.where, problem.action) == ("probe.json:/phases/0", Action.ADD_SOURCE)
+    assert (problem.where, problem.action) == ("probe.json:/regions/0", Action.ADD_SOURCE)
 
 
 def test_a_pointer_call_next_to_a_visible_one_is_not_seen():
@@ -195,8 +195,8 @@ def test_kernel_that_is_not_in_the_sources_is_an_input_error():
 
 def test_scope_goes_inside_an_if_branch_that_holds_everything_else_before_the_if():
     f = "wrapped.cu"
-    phases = [(f, "one_work"), (f, "two_fast_work"), (f, "two_slow_work")]
-    one, two, kernel = plan("k_wrapped", [f], phases).scopes
+    regions = [(f, "one_work"), (f, "two_fast_work"), (f, "two_slow_work")]
+    one, two, kernel = plan("k_wrapped", [f], regions).scopes
     assert shape(one, f) == ("one_branch", line(f, "one_first_with_probe"), False, (), 1)
     assert shape(two, f) == ("two_branches", line(f, "two_if"), False, (), 1)
     calls = at(f, "call_one_branch", "call_two_branches")
@@ -215,7 +215,7 @@ def test_scope_that_would_land_on_the_line_of_the_function_brace_is_refused():
     (problem,) = problems("k_tight", [f], [(f, "tight_work")])
     assert "shares its line" in problem.what and "k_tight" in problem.what
     assert problem.measured["line"] == line(f, "tight_head")
-    assert (problem.where, problem.action) == ("probe.json:/phases/0", Action.MOVE)
+    assert (problem.where, problem.action) == ("probe.json:/regions/0", Action.MOVE)
 
 
 @pytest.mark.parametrize(
@@ -223,7 +223,7 @@ def test_scope_that_would_land_on_the_line_of_the_function_brace_is_refused():
     [("01-gemm-v1", "wgmma_bf16_gemm", 94), ("02-gemm-v6", "kernel", 172)],
 )
 def test_gemm_examples_need_one_scope_in_the_kernel(example, function, scope_line):
-    declared = probe_format.load(DATA / "examples" / example)
+    declared = probe_format.load(DATA / "examples" / example, DATA / "kernels")
     (scope,) = inject.plan(declared, DATA / "kernels").scopes
     assert (scope.function, scope.line, scope.is_kernel_entry) == (function, scope_line, True)
     assert scope.call_sites == () and scope.called_from == 0
@@ -237,8 +237,8 @@ def test_megamoe_example_matches_the_hand_instrumented_prototype():
     hand. The scope lines are later than the prototype's (199 and 79): the
     rule puts a scope before the first statement that needs it.
     """
-    declared = probe_format.load(DATA / "examples" / "03-megamoe")
     checkout = Path(os.environ["WEAVEPROF_DEEPGEMM_DIR"])
+    declared = probe_format.load(DATA / "examples" / "03-megamoe", checkout)
     core, kernel, barrier = inject.plan(declared, checkout).scopes
     moe = "deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh"
     assert shape(core, moe) == (

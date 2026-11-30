@@ -11,7 +11,7 @@ The work is done by a small C library so that a C++ program can call the
 same code later; this module is the thin Python layer over it. It imports
 nothing but the standard library: it runs inside the user's environment.
 
-Not implemented yet: arrives in rw/06-runonce.
+Not implemented yet.
 """
 
 from collections.abc import Callable, Mapping
@@ -25,4 +25,4 @@ def run(call: Callable[[], None], outputs: Mapping[str, Any]) -> None:
     no timing, no GPU selection of its own, and the same result every time
     (UI 1.2). `outputs` maps a name to each device array `call` writes.
     """
-    raise NotImplementedError("runonce.run arrives in rw/06-runonce")
+    raise NotImplementedError("runonce.run is not implemented yet")

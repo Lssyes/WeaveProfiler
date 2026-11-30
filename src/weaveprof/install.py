@@ -9,7 +9,7 @@ install`), elevating privileges, or touching shell start-up files.
 One adapter per host; adding a host is adding an adapter here and in hooks
 (Spec 9).
 
-Not implemented yet: arrives after the first end-to-end run.
+Not implemented yet.
 """
 
 from enum import Enum
@@ -23,4 +23,4 @@ class Agent(str, Enum):
 
 def install(agent: Agent, system: bool) -> None:
     """Register skill, MCP server and hooks for `agent`."""
-    raise NotImplementedError("install.install arrives after the first end-to-end run")
+    raise NotImplementedError("install.install is not implemented yet")

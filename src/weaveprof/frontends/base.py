@@ -1,10 +1,9 @@
 """What a frontend is: one way of writing kernels (Spec 9).
 
-Responsible for: the interface every frontend implements and the data it
-exchanges with the rest of the engine: the injection plan and the recorder
-constants.
+Responsible for: the interface every frontend implements, and naming the
+data it exchanges with the rest of the engine.
 Not responsible for: any particular language (one module per frontend), or
-what a record looks like (recorders, formats.records).
+what a record looks like (recorders).
 """
 
 from dataclasses import dataclass
@@ -16,8 +15,8 @@ from weaveprof.formats.probe import ProbeSpec
 
 
 class SiteKind(str, Enum):
-    PHASE_BEGIN = "phase_begin"
-    PHASE_END = "phase_end"
+    REGION_BEGIN = "region_begin"
+    REGION_END = "region_end"
     ISSUE = "issue"
     WAIT_BEGIN = "wait_begin"
     WAIT_END = "wait_end"
@@ -28,7 +27,7 @@ class Mark:
     """What a record from a probe site means for one declaration of probe.json."""
 
     kind: SiteKind
-    ref: str  # JSON pointer into probe.json, e.g. "/phases/3" or "/async/0/wait/1"
+    ref: str  # JSON pointer into probe.json, e.g. "/regions/3" or "/async/0/wait/1"
     text: str  # the source line the declaration points at, echoed in the summary
 
 
@@ -41,7 +40,7 @@ class ProbeSite:
     line: int
     before: bool  # inserted before `line`, otherwise after it
     # Usually one. Several when declarations share a place: two async
-    # operations waited for on one line, or a wait that is also a phase.
+    # operations waited for on one line, or a wait that is also a region.
     # They share the probe and its record (UI 2.5).
     # "After line 9" and "before line 10" are two sites in the same gap; in
     # the instrumented text the first comes first.
@@ -80,18 +79,7 @@ class RecorderConstants:
 
     Switching from the counting build to the final build is writing the copy
     again with different constants and rebuilding.
-
-    Known weak spot: slots of a power-of-two size per warp are how the first
-    recorder works, not something every recorder must share. If a second
-    recorder sizes its buffer differently, this becomes that recorder's own
-    data and the rest of the engine only passes it along.
     """
-
-    counting: bool  # true: probes only count; nothing is recorded
-    slot_log2: int  # each warp's slot holds 2 ** slot_log2 records
-    n_slots: int
-    warps_per_cta: int
-    launch: int  # only this launch records, counted from 0
 
 
 class Frontend(Protocol):

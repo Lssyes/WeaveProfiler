@@ -20,7 +20,7 @@ import weaveprof
 ROOT = Path(weaveprof.__file__).parent
 
 DESCRIPTIONS = {"formats", "model", "frontends", "platforms"}
-CAPABILITIES = {"inject", "runner", "capture", "decode", "checks", "render", "export", "seal"}
+CAPABILITIES = {"inject", "runner", "capture", "decode", "checks", "export", "seal"}
 ORCHESTRATION = {"pipeline", "doctor"}
 ACCESS = {"cli", "mcp_server", "install", "hooks"}
 
@@ -72,7 +72,8 @@ def test_descriptions_import_only_descriptions(path):
 
 @pytest.mark.parametrize("path", _files(CAPABILITIES), ids=lambda p: p.stem)
 def test_capabilities_do_not_import_each_other(path):
-    assert _imported(path) <= DESCRIPTIONS
+    own_package = path.relative_to(ROOT).parts[0]
+    assert _imported(path) - {own_package} <= DESCRIPTIONS
 
 
 @pytest.mark.parametrize("path", _files(ORCHESTRATION), ids=lambda p: p.stem)

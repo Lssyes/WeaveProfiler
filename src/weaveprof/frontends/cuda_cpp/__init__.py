@@ -9,8 +9,7 @@ Not responsible for: the recorder itself (recorders), building or running.
     local  where probes go, as far as one function can tell
     scope  what probes need between functions: scope objects and call sites
 
-Not implemented yet: `write` arrives in rw/05-inject-write, `find_binaries`
-in rw/11-checks-binary.
+Not implemented yet: `write` and `find_binaries`.
 """
 
 from pathlib import Path
@@ -23,7 +22,9 @@ from weaveprof.frontends.cuda_cpp.tree import parse_files
 
 class CudaCpp:
     name = "cuda_cpp"
-    suffixes = (".cu", ".cuh", ".cpp", ".cc", ".h", ".hpp")
+    # Any C or C++ source or header: kernels pull in headers of every spelling.
+    suffixes = (".cu", ".cuh", ".c", ".cc", ".cpp", ".cxx")
+    suffixes += (".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".tpp")
 
     def plan(self, probe: ProbeSpec, source_dir: Path) -> InjectionPlan:
         sources = parse_files(probe.sources, source_dir)
@@ -31,11 +32,11 @@ class CudaCpp:
         return InjectionPlan(self.name, sites, scope.scopes(probe, sources, sites))
 
     def write(self, plan: InjectionPlan, copy_dir: Path, constants: RecorderConstants) -> None:
-        raise NotImplementedError("cuda_cpp.write arrives in rw/05-inject-write")
+        raise NotImplementedError("cuda_cpp.write is not implemented yet")
 
     def run_env(self, constants: RecorderConstants) -> dict[str, str]:
         """Nothing: the recorder is compiled into the copy."""
         return {}
 
     def find_binaries(self, copy_dir: Path, home_dir: Path, kernel: str) -> list[Path]:
-        raise NotImplementedError("cuda_cpp.find_binaries arrives in rw/11-checks-binary")
+        raise NotImplementedError("cuda_cpp.find_binaries is not implemented yet")

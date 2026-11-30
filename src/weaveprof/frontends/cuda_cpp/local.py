@@ -1,9 +1,9 @@
 """Where probes go, as far as one function can tell (UI 2.4, rules 1 to 8 and 10).
 
 Responsible for: checking each location of probe.json against the syntax
-tree: a phase covers whole statements of one block; an issue or wait point
+tree: a region covers whole statements of one block; an issue or wait point
 is the statement that starts on its line; the code can be read by the
-parser; a phase that is entered is also left; phases nest but do not cross.
+parser; a region that is entered is also left; regions nest but do not cross.
 For each legal location, the probe sites it needs.
 Not responsible for: anything between functions: the kernel entry, scope
 objects, call sites (scope); writing the instrumented text (write).
@@ -111,31 +111,31 @@ def place(probe: ProbeSpec, sources: dict[str, Source]) -> tuple[ProbeSite, ...]
     Rejected listing every location that breaks a rule.
     """
     sites = _Sites()
-    problems = _place_phases(probe, sources, sites) + _place_async(probe, sources, sites)
+    problems = _place_regions(probe, sources, sites) + _place_async(probe, sources, sites)
     if problems:
         raise Rejected(problems, next="Move the listed locations in probe.json and call again.")
     return sites.numbered()
 
 
-def _place_phases(probe: ProbeSpec, sources: dict[str, Source], sites: _Sites) -> list[Problem]:
+def _place_regions(probe: ProbeSpec, sources: dict[str, Source], sites: _Sites) -> list[Problem]:
     problems = []
     placed: list[tuple[str, tuple[int, int]]] = []
-    for index, phase in enumerate(probe.phases):
-        source, (first, last) = sources[phase.file], phase.lines
-        ref = pointer("phases", index)
+    for index, region in enumerate(probe.regions):
+        source, (first, last) = sources[region.file], region.lines
+        ref = pointer("regions", index)
         try:
             spot = _range(source, first, last)
             check(spot, must_leave_at_end=True)
             for file, other in placed:
-                if file == phase.file and _cross(other, spot.lines):
-                    raise Illegal("this phase and another one cross", other=list(other))
-            begin = Mark(SiteKind.PHASE_BEGIN, ref, source.text(spot.lines[0]))
-            end = Mark(SiteKind.PHASE_END, ref, source.text(spot.lines[1]))
-            sites.add(phase.file, spot, True, begin, None)
-            sites.add(phase.file, spot, False, end, None)
-            placed.append((phase.file, spot.lines))
+                if file == region.file and _cross(other, spot.lines):
+                    raise Illegal("this region and another one cross", other=list(other))
+            begin = Mark(SiteKind.REGION_BEGIN, ref, source.text(spot.lines[0]))
+            end = Mark(SiteKind.REGION_END, ref, source.text(spot.lines[1]))
+            sites.add(region.file, spot, True, begin, None)
+            sites.add(region.file, spot, False, end, None)
+            placed.append((region.file, spot.lines))
         except Illegal as illegal:
-            problems.append(illegal.problem(f"{ref}/lines", f"{phase.file}:{first}-{last}"))
+            problems.append(illegal.problem(f"{ref}/lines", f"{region.file}:{first}-{last}"))
     return problems
 
 

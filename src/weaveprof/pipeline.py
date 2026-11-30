@@ -2,7 +2,7 @@
 
 Responsible for: the order of steps: load the input, plan the injection,
 build the original and the instrumented copy, run each the planned number of
-times, decode, check, summarise, draw, export, seal; turning the problems any
+times, decode, check, summarise, export, seal; turning the problems any
 step raises into feedback.json and the result line; the artifact directory.
 Not responsible for: how any step is done. Every step is one call into a
 capability module. This is the only module that calls more than one of them.
@@ -10,15 +10,13 @@ capability module. This is the only module that calls more than one of them.
 The command line and the MCP server both end up here: there is one pipeline
 and one set of checks (UI 3.6).
 
-Not implemented yet: `profile` arrives in rw/12-pipeline, the rest after
-the first end-to-end run.
+Not implemented yet.
 """
 
 from pathlib import Path
 
-from weaveprof.export import TraceSelection
+from weaveprof.export import Selection
 from weaveprof.formats.result import ProfileResult
-from weaveprof.formats.summary import TraceCover
 from weaveprof.formats.vocab import HardwareMode
 
 
@@ -35,14 +33,14 @@ def profile(
     code 3 and the message in `error`, so that both the command line and an
     MCP call have something to show (UI 3.2).
     """
-    raise NotImplementedError("pipeline.profile arrives in rw/12-pipeline")
+    raise NotImplementedError("pipeline.profile is not implemented yet")
 
 
 def export_trace(
-    out_dir: Path, gpu: int, selection: TraceSelection, path: Path | None
-) -> tuple[Path, TraceCover]:
+    out_dir: Path, gpu: int, shown: Selection, path: Path | None
+) -> Path:
     """Export a Perfetto trace again from the records kept in `out_dir` (UI 4.5)."""
-    raise NotImplementedError("pipeline.export_trace arrives after the first end-to-end run")
+    raise NotImplementedError("pipeline.export_trace is not implemented yet")
 
 
 def clean() -> int:
@@ -50,4 +48,4 @@ def clean() -> int:
 
     The engine never deletes passed artifacts on its own.
     """
-    raise NotImplementedError("pipeline.clean arrives after the first end-to-end run")
+    raise NotImplementedError("pipeline.clean is not implemented yet")

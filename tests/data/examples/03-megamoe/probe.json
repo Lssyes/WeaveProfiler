@@ -4,7 +4,7 @@
     "deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh": "sha256:8dc6b617a200fbffb2cf8d6b9da142048a175f9b9f19135d758959b6d59b8f40",
     "deep_gemm/include/deep_gemm/comm/barrier.cuh": "sha256:115b9ee877fa9803dee8a7e0a2b9d0fe133be6cfff38a8bd5ac6d252f6ac3eca"
   },
-  "phases": [
+  "regions": [
     {"name": "count_and_scatter", "file": "deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh", "lines": [570, 591]},
     {"name": "grid_sync",         "file": "deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh", "lines": [593, 598],   "waiting": true},
     {"name": "wait_other_gpus",   "file": "deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh", "lines": [616, 622],   "waiting": true},

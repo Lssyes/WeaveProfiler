@@ -9,7 +9,7 @@ ever read.
 
 The same input always gives the same instrumented text.
 
-Not implemented yet: `write` and `diff` arrive in rw/05-inject-write.
+Not implemented yet: `write` and `diff`.
 """
 
 from pathlib import Path
@@ -34,9 +34,9 @@ def write(plan: InjectionPlan, copy_dir: Path, constants: RecorderConstants) -> 
     Called once for the counting build and again, with the measured
     constants, for the final build (UI 1.5).
     """
-    raise NotImplementedError("inject.write arrives in rw/05-inject-write")
+    raise NotImplementedError("inject.write is not implemented yet")
 
 
 def diff(source_dir: Path, copy_dir: Path, plan: InjectionPlan) -> str:
     """Unified diff of every instrumented file against its original (injected.diff)."""
-    raise NotImplementedError("inject.diff arrives in rw/05-inject-write")
+    raise NotImplementedError("inject.diff is not implemented yet")

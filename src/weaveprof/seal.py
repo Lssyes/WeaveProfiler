@@ -6,7 +6,7 @@ artifacts to the inputs, the source hashes and how the call was made
 Not responsible for: where the key lives (install decides), or keeping
 anyone away from it (hooks).
 
-Not implemented yet: arrives after the first end-to-end run.
+Not implemented yet.
 """
 
 from dataclasses import dataclass
@@ -15,8 +15,7 @@ from pathlib import Path
 
 @dataclass(frozen=True)
 class VerifyResult:
-    ok: bool
-    reason: str  # what does not match, when not ok
+    """Whether the artifacts still match their seal, and if not, what differs."""
 
 
 def seal(out_dir: Path, source_dir: Path) -> None:
@@ -25,9 +24,9 @@ def seal(out_dir: Path, source_dir: Path) -> None:
     How the call was made is read from the summary and the input copy in
     `out_dir`; it is not passed in a second time.
     """
-    raise NotImplementedError("seal.seal arrives after the first end-to-end run")
+    raise NotImplementedError("seal.seal is not implemented yet")
 
 
 def verify(out_dir: Path) -> VerifyResult:
     """Check that the artifacts still match their seal."""
-    raise NotImplementedError("seal.verify arrives after the first end-to-end run")
+    raise NotImplementedError("seal.verify is not implemented yet")

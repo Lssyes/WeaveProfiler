@@ -29,14 +29,14 @@ def line(file: str, tag: str) -> int:
     return found + int(offset or 0)
 
 
-def spec(file: str, phases=(), ops=()) -> ProbeSpec:
+def spec(file: str, regions=(), ops=()) -> ProbeSpec:
     return ProbeSpec.model_validate(
         {
             "kernel": "k",
             "sources": {file: HASH},
-            "phases": [
+            "regions": [
                 {"name": f"p{i}", "file": file, "lines": [line(file, a), line(file, b)]}
-                for i, (a, b) in enumerate(phases)
+                for i, (a, b) in enumerate(regions)
             ],
             "async": [
                 {
@@ -188,16 +188,16 @@ REFUSED = [
 
 
 @pytest.mark.parametrize("case", LEGAL, ids=lambda c: f"{c[0]}:{c[1]}..{c[2]}")
-def test_legal_phase(case):
+def test_legal_region(case):
     file, first, last, before, after, loops = case
-    begin, end = place(file, phases=[(first, last)])
+    begin, end = place(file, regions=[(first, last)])
     assert (begin.id, begin.line, begin.before) == (1, line(file, before), True)
     assert (end.id, end.line, end.before) == (2, line(file, after), False)
     assert [mark.kind for mark in begin.marks + end.marks] == [
-        SiteKind.PHASE_BEGIN,
-        SiteKind.PHASE_END,
+        SiteKind.REGION_BEGIN,
+        SiteKind.REGION_END,
     ]
-    assert begin.marks[0].ref == end.marks[0].ref == "/phases/0"
+    assert begin.marks[0].ref == end.marks[0].ref == "/regions/0"
     # The echoed text is that of the first and last statement, not of a
     # comment line the declared range may begin with.
     first_statement = "last" if first == "comment_only" else first
@@ -209,17 +209,17 @@ def test_legal_phase(case):
 
 
 @pytest.mark.parametrize("case", REFUSED, ids=lambda c: f"{c[0]}:{c[1]}..{c[2]}")
-def test_refused_phase(case):
+def test_refused_region(case):
     file, first, last, message, suggestion = case
-    (problem,) = problems(file, phases=[(first, last)])
+    (problem,) = problems(file, regions=[(first, last)])
     assert message in problem.what
-    assert (problem.where, problem.action) == ("probe.json:/phases/0/lines", Action.MOVE)
+    assert (problem.where, problem.action) == ("probe.json:/regions/0/lines", Action.MOVE)
     expected = suggestion and {"lines": [line(file, suggestion[0]), line(file, suggestion[1])]}
     assert problem.to == expected
 
 
 def test_jump_is_reported_with_its_line():
-    (problem,) = problems("jumps.cu", phases=[("continue_line", "loop_work")])
+    (problem,) = problems("jumps.cu", regions=[("continue_line", "loop_work")])
     assert problem.measured["line"] == line("jumps.cu", "continue_line")
     assert problem.measured["statement"].startswith("if (i == 1) continue;")
 
@@ -271,7 +271,7 @@ def test_refused_wait_point(case):
 
 
 def test_jump_into_a_range_is_reported_with_the_line_of_the_goto():
-    (problem,) = problems("jumps.cu", phases=[("in_before", "in_after")])
+    (problem,) = problems("jumps.cu", regions=[("in_before", "in_after")])
     assert problem.measured["line"] == line("jumps.cu", "in_goto")
 
 
@@ -300,7 +300,7 @@ def test_lines_are_counted_as_grep_and_sed_count_them(tmp_path):
         {
             "kernel": "f",
             "sources": {"odd.cu": HASH},
-            "phases": [
+            "regions": [
                 {"name": f"p{n}", "file": "odd.cu", "lines": [n, n]} for n in (3, 4, 5, 6, 7)
             ],
         }
@@ -325,14 +325,14 @@ def test_an_issue_point_may_be_a_statement_that_returns():
 def test_declarations_that_share_a_place_share_the_probe():
     sites = place(
         "plain.cu",
-        phases=[("call", "call")],
+        regions=[("call", "call")],
         ops=[("decl", ["call"], "acc"), ("add", ["call"], "acc")],
     )
     by_place = {(site.line, site.before): site for site in sites}
     assert len(sites) == 4  # around `call`, before `decl`, before `add`
     around = [by_place[(line("plain.cu", "call"), before)] for before in (True, False)]
     assert [[mark.ref for mark in site.marks] for site in around] == [
-        ["/phases/0", "/async/0/wait/0", "/async/1/wait/0"]
+        ["/regions/0", "/async/0/wait/0", "/async/1/wait/0"]
     ] * 2
     assert [site.slot for site in around] == ["acc", "acc"]
     assert [site.id for site in sites] == [1, 2, 3, 4]
@@ -344,32 +344,32 @@ def test_shared_probe_cannot_record_two_different_slots():
     assert problem.measured == {"slots": ["acc", "n"]}
 
 
-def test_phases_nest_but_do_not_cross():
-    nested = place("plain.cu", phases=[("while_begin", "while_end"), ("inner_begin", "inner_end")])
+def test_regions_nest_but_do_not_cross():
+    nested = place("plain.cu", regions=[("while_begin", "while_end"), ("inner_begin", "inner_end")])
     assert len(nested) == 4
-    apart = place("plain.cu", phases=[("decl", "call"), ("add", "add")])
+    apart = place("plain.cu", regions=[("decl", "call"), ("add", "add")])
     assert len(apart) == 4
-    (problem,) = problems("plain.cu", phases=[("decl", "call"), ("call", "add")])
-    assert "cross" in problem.what and problem.where == "probe.json:/phases/1/lines"
+    (problem,) = problems("plain.cu", regions=[("decl", "call"), ("call", "add")])
+    assert "cross" in problem.what and problem.where == "probe.json:/regions/1/lines"
     assert problem.measured == {"other": [line("plain.cu", "decl"), line("plain.cu", "call")]}
 
 
 def test_every_bad_location_is_reported_in_one_go():
     found = problems(
         "plain.cu",
-        phases=[("unbraced", "unbraced"), ("decl", "add"), ("toplevel", "toplevel")],
+        regions=[("unbraced", "unbraced"), ("decl", "add"), ("toplevel", "toplevel")],
         ops=[("split_end", ["two_on_line"], None)],
     )
     assert [problem.where for problem in found] == [
-        "probe.json:/phases/0/lines",
-        "probe.json:/phases/2/lines",
+        "probe.json:/regions/0/lines",
+        "probe.json:/regions/2/lines",
         "probe.json:/async/0/issue/line",
         "probe.json:/async/0/wait/0/line",
     ]
 
 
 def test_same_input_gives_the_same_sites():
-    what = {"phases": [("decl", "add"), ("body_first", "body_last")],
+    what = {"regions": [("decl", "add"), ("body_first", "body_last")],
             "ops": [("call", ["split_begin", "last"], "acc")]}
     assert place("plain.cu", **what) == place("plain.cu", **what)
 
@@ -378,11 +378,11 @@ def test_same_input_gives_the_same_sites():
 def test_every_location_of_the_gemm_examples_is_legal(example):
     from weaveprof.formats import probe
 
-    declared = probe.load(DATA / "examples" / example)
+    declared = probe.load(DATA / "examples" / example, DATA / "kernels")
     sites = local.place(declared, parse_files(declared.sources, DATA / "kernels"))
     marks = [mark for site in sites for mark in site.marks]
     waits = sum(len(op.wait) for op in declared.async_ops)
-    assert len(marks) == 2 * len(declared.phases) + len(declared.async_ops) + 2 * waits
+    assert len(marks) == 2 * len(declared.regions) + len(declared.async_ops) + 2 * waits
     assert all(Path(site.file).suffix == ".cu" for site in sites)
 
 
@@ -391,11 +391,10 @@ def test_every_location_of_the_megamoe_example_is_legal():
     """Run with WEAVEPROF_DEEPGEMM_DIR pointing at DeepGEMM commit 7292e7b."""
     from weaveprof.formats import probe
 
-    declared = probe.load(DATA / "examples" / "03-megamoe")
     checkout = Path(os.environ["WEAVEPROF_DEEPGEMM_DIR"])
-    probe.check_sources(declared, checkout)
+    declared = probe.load(DATA / "examples" / "03-megamoe", checkout)
     sites = local.place(declared, parse_files(declared.sources, checkout))
-    # 11 phases, 2 issue points, and one wait line shared by both operations.
+    # 11 regions, 2 issue points, and one wait line shared by both operations.
     assert len(sites) == 11 * 2 + 2 + 2
     shared = [site for site in sites if len(site.marks) == 2]
     assert [(site.line, site.before, site.slot) for site in shared] == [
