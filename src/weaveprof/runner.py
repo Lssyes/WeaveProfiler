@@ -8,7 +8,7 @@ Not responsible for: choosing GPUs, queueing or locking. Those belong to the
 caller and arrive through `wrap` and `env` (Spec 5.3). What a run measures
 is decided by the plan it is given (pipeline).
 
-Not implemented yet: arrives in rw/07-runner.
+Not implemented yet.
 """
 
 from pathlib import Path
@@ -23,12 +23,12 @@ def make_copy(source_dir: Path, input_dir: Path, work_dir: Path, name: str) -> P
     Raises Rejected when an input file has the same name as a source file,
     or when `input_dir` is inside `source_dir` (UI 3.1).
     """
-    raise NotImplementedError("runner.make_copy arrives in rw/07-runner")
+    raise NotImplementedError("runner.make_copy is not implemented yet")
 
 
 def build(copy_dir: Path, spec: RunSpec, log: Path) -> int:
     """Run the `build` commands in order; return the first non-zero exit status, else 0."""
-    raise NotImplementedError("runner.build arrives in rw/07-runner")
+    raise NotImplementedError("runner.build is not implemented yet")
 
 
 def run(
@@ -46,4 +46,4 @@ def run(
     collector in `command_prefix` starts (UI 1.4). The timeout counts from
     the moment the tested process starts, not from when `wrap` was started.
     """
-    raise NotImplementedError("runner.run arrives in rw/07-runner")
+    raise NotImplementedError("runner.run is not implemented yet")

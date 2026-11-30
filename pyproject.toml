@@ -8,7 +8,6 @@ license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = [
     "pydantic>=2.11",  # validates the JSON files the agent writes; error paths become feedback
-    "numpy>=1.26",    # arrays in the data passed between modules; decoding millions of records
 ]
 
 [project.scripts]

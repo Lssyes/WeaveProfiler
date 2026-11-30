@@ -10,7 +10,7 @@ capability modules do not import each other:
 
     access         cli, mcp_server, install, hooks
     orchestration  pipeline, doctor
-    capabilities   inject, runner, capture, decode, checks, render, export, seal
+    capabilities   inject, runner, capture, decode, checks, export, seal
     descriptions   formats, model, frontends, platforms
     in-kernel      recorders, runonce
 

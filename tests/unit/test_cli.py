@@ -42,7 +42,7 @@ def test_command_says_it_is_not_implemented(argv, capsys):
     assert captured.out == ""
     last = captured.err.strip().splitlines()[-1]
     assert last.startswith("weaveprof: internal error: NotImplementedError: ")
-    assert " arrives " in last
+    assert last.endswith(" is not implemented yet")
 
 
 def test_any_crash_is_status_3_with_the_message_last(monkeypatch, capsys):
