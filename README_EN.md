@@ -55,6 +55,8 @@ The `weaveprof` command is the engine's internal entry point; agents do not norm
 
 For how the code is layered, see the top of `src/weaveprof/__init__.py`; every module starts by saying what it is and is not responsible for.
 
+The design documents are under `docs/` (in Chinese): `spec.md` is the design spec, `ui.md` defines the interfaces (the three input files, the `profile` call, the artifact directory, the feedback). "Spec N" and "UI N" in the code mean section N of these two files.
+
 ## License
 
 [Apache License 2.0](LICENSE).
