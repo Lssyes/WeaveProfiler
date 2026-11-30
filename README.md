@@ -55,6 +55,8 @@ uv run ruff check  # 静态检查
 
 代码怎么分层见 `src/weaveprof/__init__.py` 开头的说明；每个模块的开头写了它负责什么、不负责什么。
 
+设计文档在 `docs/` 下：`spec.md` 是设计规格，`ui.md` 是接口定义（三个输入文件、`profile` 的调用、产物目录、反馈）。代码里的 "Spec N"、"UI N" 指的就是这两份文件的第 N 节。
+
 ## 许可证
 
 [Apache License 2.0](LICENSE)。

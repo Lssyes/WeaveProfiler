@@ -14,6 +14,7 @@ capability modules do not import each other:
     descriptions   formats, model, frontends, platforms
     in-kernel      recorders, runonce
 
-Docstrings cite the design documents as "Spec N" (rewrite spec v0.4) and
-"UI N" (the approved definition of the four user interfaces).
+Docstrings cite the design documents by section: "Spec N" is section N of
+docs/spec.md (the design spec), "UI N" is section N of docs/ui.md (the
+definition of the four user interfaces).
 """
