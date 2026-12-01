@@ -1,10 +1,11 @@
 """What probes need between functions (UI 2.4, rules 9 and 11 to 14).
 
-Responsible for: finding the kernel by name; finding the chain of functions
-that leads from it to every probe, by the names of the calls, across the
-files of `sources` and through functions that hold no probe themselves; for
-each function on that chain, where its scope object goes and which
-statements that call the next function are to be wrapped.
+Responsible for: finding the kernel by name, or the function `entry` names;
+finding the chain of functions that leads from it to every probe, by the
+names of the calls, across the files of `sources` and through functions
+that hold no probe themselves; for each function on that chain, where its
+scope object goes and which statements that call the next function are to
+be wrapped.
 Not responsible for: where a probe may go inside a function (local);
 writing anything (write).
 
@@ -28,7 +29,7 @@ from dataclasses import dataclass
 from tree_sitter import Node
 
 from weaveprof.formats.feedback import Problem, Rejected
-from weaveprof.formats.probe import FILE_NAME, ProbeSpec
+from weaveprof.formats.probe import FILE_NAME, FileLine, ProbeSpec
 from weaveprof.formats.vocab import Action, Check
 from weaveprof.frontends.base import ProbeSite, ScopeSite
 from weaveprof.frontends.cuda_cpp.local import Illegal, Spot, check, point
@@ -62,7 +63,7 @@ def scopes(
 ) -> tuple[ScopeSite, ...]:
     """The scope object and the wrapped calls of every function between the
     kernel and a probe, in the order of the sources. Raises Rejected."""
-    functions = _functions(sources)
+    functions = _functions(sources, probe.entry)
     by_name: dict[str, list[_Function]] = {}
     for function in functions:
         by_name.setdefault(function.name, []).append(function)
@@ -71,7 +72,10 @@ def scopes(
         names = [name for name, _ in function.calls] + [name for name, _ in function.hidden]
         return [callee for name in names for callee in by_name[name]]
 
-    entry = _entry(probe.kernel, by_name.get(probe.kernel, []))
+    if probe.entry is None:
+        entry = _entry(probe.kernel, by_name.get(probe.kernel, []))
+    else:
+        entry = _entry_at(probe.entry, functions)
     probed = [function for function in functions if any(map(function.holds, sites))]
     from_entry = _closure([entry], callees)
     # A function leads to a probe if it holds one or calls a function that does.
@@ -88,7 +92,7 @@ def scopes(
     def blame_callee(name: str) -> str:
         return blame(next(function for function in chain if function.name == name))
 
-    problems = _chain_problems(probe.kernel, sites, probed, chain, callees, blame)
+    problems = _chain_problems(entry.name, sites, probed, chain, callees, blame)
     wanted = {function.name for function in chain}
     wrapped = {f: _wrapped(f, wanted, blame_callee, problems) for f in chain}
     problems += _probes_inside_calls(sites, wrapped)
@@ -105,10 +109,12 @@ def scopes(
     return tuple(found)
 
 
-def _functions(sources: dict[str, Source]) -> list[_Function]:
+def _functions(sources: dict[str, Source], entry: FileLine | None) -> list[_Function]:
     """Every named function with a body, in the order of the sources. What is
     nested in another function is not one: a macro followed by a braced block
-    reads as a definition."""
+    reads as a definition. A function with no plain name, such as operator(),
+    is one only if it holds the line `entry` names: nothing can call it by
+    name, but it can be where recording opens."""
     found: list[tuple[str, str, Source, Node]] = []
     for file, source in sources.items():
         stack = [source.root]
@@ -117,7 +123,11 @@ def _functions(sources: dict[str, Source]) -> list[_Function]:
             if node.type != "function_definition":
                 stack.extend(reversed(node.children))
                 continue
-            name = _name(node.child_by_field_name("declarator"))
+            declarator = node.child_by_field_name("declarator")
+            name = _name(declarator)
+            if name is None and entry is not None and entry.file == file:
+                first, last = source.lines(node)
+                name = _spelled(declarator) if first <= entry.line <= last else None
             body = node.child_by_field_name("body")
             if name is not None and body is not None and body.type == "compound_statement":
                 found.append((name, file, source, node))
@@ -146,6 +156,13 @@ def _name(node: Node | None) -> str | None:
         else:
             node = node.child_by_field_name("declarator")
     return None
+
+
+def _spelled(declarator: Node) -> str:
+    """How a function with no plain name is spelled: `operator()`."""
+    while declarator.child_by_field_name("declarator") is not None:
+        declarator = declarator.child_by_field_name("declarator")
+    return declarator.text.decode()
 
 
 def _calls(function: Node, defined: set[str]) -> tuple[tuple[str, Node], ...]:
@@ -182,7 +199,10 @@ def _entry(kernel: str, candidates: list[_Function]) -> _Function:
         return candidates[0]
     where = f"{FILE_NAME}:/kernel"
     if not candidates:
-        what = f"no function named {kernel} is defined in the sources"
+        what = (
+            f"no function named {kernel} is defined in the sources; if the kernel runs its "
+            "body from elsewhere (a class's operator(), say), name that function with entry"
+        )
         problem = Problem(
             check=Check.INPUT, what=what, where=where, action=Action.FIX_INPUT, who="agent"
         )
@@ -198,25 +218,47 @@ def _entry(kernel: str, candidates: list[_Function]) -> _Function:
     raise Rejected([problem], next="Ask the user which definition is the kernel to profile.")
 
 
+def _entry_at(entry: FileLine, functions: list[_Function]) -> _Function:
+    """The function `entry` names: the innermost one whose definition holds the line."""
+    holding = [
+        f for f in functions if f.file == entry.file and f.lines[0] <= entry.line <= f.lines[1]
+    ]
+    if holding:
+        return max(holding, key=lambda f: f.lines[0])
+    problem = Problem(
+        check=Check.INPUT,
+        what=f"{entry.file}:{entry.line} is not inside the definition of a function",
+        where=f"{FILE_NAME}:/entry/line",
+        action=Action.FIX_INPUT,
+        who="agent",
+    )
+    advice = f"Point entry in {FILE_NAME} at a line of the function where recording opens."
+    raise Rejected([problem], next=advice)
+
+
 def _chain_problems(
-    kernel: str,
+    entry: str,
     sites: tuple[ProbeSite, ...],
     probed: list[_Function],
     chain: list[_Function],
     callees: Callable[[_Function], list[_Function]],
     blame: Callable[[_Function], str],
 ) -> list[Problem]:
-    """Probes outside any named function, probes the kernel does not reach
+    """Probes outside any named function, probes the entry does not reach
     (rule 12), and recursion on the way (rule 14)."""
     problems = []
     for site in sites:
         if not any(function.holds(site) for function in probed):
-            what = f"{site.file}:{site.line}: this probe is not in a function with a plain name"
+            what = (
+                f"{site.file}:{site.line}: this probe is not in a function with a plain name; "
+                "if recording should open in that function (a class's operator() that the "
+                "kernel runs, say), name it with entry"
+            )
             problems.append(_problem(what, site.marks[0].ref, Action.MOVE))
     for function in probed:
         if function not in chain:
             what = (
-                f"no chain of calls from {kernel} to {function.name} was found in the sources; "
+                f"no chain of calls from {entry} to {function.name} was found in the sources; "
                 "if it passes through another file, list that file in sources"
             )
             problems.append(_problem(what, blame(function), Action.ADD_SOURCE))

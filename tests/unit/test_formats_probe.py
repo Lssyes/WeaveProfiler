@@ -90,6 +90,10 @@ VIOLATIONS = [
      ADD),
     ("wait file not in sources", _set(["async", 0, "wait", 1, "file"], "other.cu"),
      "/async/0/wait/1/file", ADD),
+    ("entry file not in sources", _set(["entry"], {"file": "other.cu", "line": 3}), "/entry/file",
+     ADD),
+    ("entry line zero", _set(["entry"], {"file": V6_FILE, "line": 0}), "/entry/line", FIX),
+    ("entry without a line", _set(["entry"], {"file": V6_FILE}), "/entry/line", FIX),
 ]
 
 
