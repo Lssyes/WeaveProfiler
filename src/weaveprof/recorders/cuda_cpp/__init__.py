@@ -33,5 +33,9 @@ def text(
             f"#define WP_SEGMENT_BYTES {16 << segment_log2}",
             f"#define WP_WARPS_PER_CTA {warps_per_cta}u",
         ]
-    header = resources.files(__package__).joinpath(HEADER).read_text(encoding="utf-8")
-    return "\n".join(lines) + "\n" + header
+    return "\n".join(lines) + "\n" + header()
+
+
+def header() -> str:
+    """The recorder itself: the same text in every build, after the constants."""
+    return resources.files(__package__).joinpath(HEADER).read_text(encoding="utf-8")

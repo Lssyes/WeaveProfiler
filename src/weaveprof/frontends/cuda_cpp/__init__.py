@@ -45,6 +45,10 @@ class CudaCpp:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
 
+    def pasted_header(self) -> str:
+        """The recorder, after its constants."""
+        return recorder.header()
+
     def run_env(self, constants: RecorderConstants) -> dict[str, str]:
         """Nothing: the recorder is compiled into the copy."""
         return {}

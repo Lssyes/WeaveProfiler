@@ -11,6 +11,7 @@ The same input always gives the same instrumented text.
 """
 
 import difflib
+import hashlib
 from pathlib import Path
 
 from weaveprof import frontends
@@ -38,12 +39,30 @@ def write(plan: InjectionPlan, copy_dir: Path, constants: RecorderConstants) -> 
 
 
 def diff(source_dir: Path, copy_dir: Path, plan: InjectionPlan) -> str:
-    """Unified diff of every instrumented file against its original (injected.diff)."""
+    """Unified diff of every instrumented file against its original (injected.diff).
+
+    The text the frontend pastes into every file unchanged (the recorder,
+    some 300 lines) is shown as one line naming its length and hash: it says
+    nothing about this run that one line does not, and repeated in every file
+    it would bury the lines that do. So this diff is for reading, not for
+    applying. The constants of the build stay visible.
+    """
+    pasted = frontends.get(plan.frontend).pasted_header().rstrip("\n")
+    stand_in = ""
+    if pasted:
+        digest = hashlib.sha256(pasted.encode()).hexdigest()[:16]
+        lines = pasted.count("\n") + 1
+        stand_in = (
+            f"// [the recorder: {lines} lines, sha256 {digest}; "
+            "one line in this diff, all in the copy]"
+        )
     parts = []
     for name in sorted(plan.originals):
         old = (source_dir / name).read_text(errors="replace").splitlines(keepends=True)
-        new = (copy_dir / name).read_text(errors="replace").splitlines(keepends=True)
-        parts += _unified(old, new, name)
+        text = (copy_dir / name).read_text(errors="replace")
+        if pasted:
+            text = text.replace(pasted, stand_in, 1)
+        parts += _unified(old, text.splitlines(keepends=True), name)
     return "".join(parts)
 
 

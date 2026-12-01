@@ -238,3 +238,14 @@ def test_a_line_as_common_as_a_brace_is_not_taken_for_junk():
     new = ["}\n"] * 150 + ["x\n", "+\n"] + ["}\n"] * 150
     changed = [row for row in inject._unified(old, new, "f") if row[:1] in ("+", "-")]
     assert changed == ["--- a/f\n", "+++ b/f\n", "++\n"]
+
+
+def test_diff_shows_the_recorder_as_one_line_and_keeps_the_constants(tmp_path):
+    plan = meet_plan()
+    written(tmp_path, plan)
+    text = inject.diff(CASES, tmp_path, plan)
+    added = [row for row in text.split("\n") if row.startswith("+") and not row.startswith("+++")]
+    assert sum("// [the recorder:" in row for row in added) == 1
+    assert "+#define WP_NSEGMENTS 8u" in added and "+#define WP_SEGMENT_LOG2 4" in added
+    assert not any("WP_RECORDER_CUH" in row for row in added)
+    assert len(added) == 6 + 1 + 13  # constants, the recorder, what goes into the code
