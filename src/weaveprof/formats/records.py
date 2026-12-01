@@ -9,7 +9,7 @@ The layout is the recorder's: the constants here mirror those in its header,
 and a test compares the two.
 
     slot s           starts at byte s * 16 * 2**slot_log2; one per warp
-      record 0       the header: four u32: state, count, launches, lost
+      record 0       the header: four u32: state and flags, count, launches, lost
       record 1..     16 bytes each: u64 clock, u32 tag, u32 aux
     after the slots  eight u32: grid x y z, block x y z, two unused
 """
@@ -24,6 +24,8 @@ RECORD = np.dtype([("clock", "<u8"), ("tag", "<u4"), ("aux", "<u4")])
 
 STATE_OPEN = 1  # the profiled launch was still running
 STATE_CLOSED = 2  # it returned; `count` is final
+FLAG_UNWRAPPED = 4  # in the state word: a function with probes was entered by a call not wrapped
+HANDED = 0x8000_0000  # in the count word: the cursor was left in the header, not held
 
 TAG_END = 0x8000_0000  # set by the injector in the id of a probe that ends something
 TAG_OPEN = 0x4000_0000  # entry anchor: clock is the global timer in ns, aux the SM
@@ -42,7 +44,8 @@ def buffer_bytes(slot_log2: int, n_slots: int) -> int:
 class Buffer:
     """One GPU's buffer after a run, by slot."""
 
-    state: np.ndarray  # per slot
+    state: np.ndarray  # per slot: STATE_OPEN, STATE_CLOSED, or 0 if never opened
+    unwrapped: np.ndarray  # per slot: a call to a function with probes was not wrapped
     count: np.ndarray  # per slot: records in the slot, the header included
     launches: np.ndarray  # per slot: launches of the kernel this warp saw
     lost: np.ndarray  # per slot: records that did not fit
@@ -59,8 +62,9 @@ def split(raw: bytes, slot_log2: int, n_slots: int) -> Buffer:
     headers = slots.reshape(n_slots, -1)[:, :16].copy().view("<u4")
     info = np.frombuffer(raw, dtype="<u4", count=_INFO_WORDS, offset=size - 4 * _INFO_WORDS)
     return Buffer(
-        state=headers[:, 0],
-        count=headers[:, 1],
+        state=headers[:, 0] & (STATE_OPEN | STATE_CLOSED),
+        unwrapped=(headers[:, 0] & FLAG_UNWRAPPED) != 0,
+        count=headers[:, 1] & ~np.uint32(HANDED),
         launches=headers[:, 2],
         lost=headers[:, 3],
         records=slots.view(RECORD).reshape(n_slots, 1 << slot_log2),

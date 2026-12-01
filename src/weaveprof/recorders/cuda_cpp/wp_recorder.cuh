@@ -31,6 +31,13 @@
 //   kernel opens it: other kernels that run the same instrumented code find
 //   the slot not open and get the inert cursor, with which a probe does nothing.
 //
+//   A call the injector did not wrap is caught here. Saving the cursor marks
+//   it as handed over; taking it clears the mark. A function that is entered
+//   and finds the cursor not handed over was called without the save: its
+//   caller still holds the cursor in a register and will write over whatever
+//   this function records. Nothing in the records would show it, so the slot
+//   is flagged instead, and the engine refuses the run.
+//
 // The constants, defined by the injector before this text:
 //
 //   WP_NSLOTS          number of slots the host mapped
@@ -58,8 +65,12 @@
 #define WP_LOST_WORD 0x60000000000c   // WP_BASE + 12: the `lost` word of slot 0
 #define WP_INERT 0xffffffffu          // the cursor of a thread that does not record
 
-#define WP_STATE_OPEN 1u              // header word 0 while the profiled launch runs
-#define WP_STATE_CLOSED 2u            // ... and after it has returned
+// Header word 0: the state of the slot.
+#define WP_STATE_OPEN 1u              // the profiled launch is running
+#define WP_STATE_CLOSED 2u            // it has returned
+#define WP_FLAG_UNWRAPPED 4u          // stays set: some call was not wrapped (see above)
+// Header word 1: the index of the next record, and whether the cursor was handed over.
+#define WP_HANDED 0x80000000u
 
 // Tags of the records the recorder writes on its own. A probe's tag is its id.
 #define WP_TAG_OPEN 0x40000000u       // entry anchor: time is the global timer, aux the SM
@@ -109,17 +120,23 @@ __device__ __forceinline__ uint32_t* header(uint32_t slot) {
     return reinterpret_cast<uint32_t*>(WP_BASE + (static_cast<uint64_t>(slot) << WP_HEADER_SHIFT_));
 }
 
-// The cursor to go on with: where the slot header says, if the slot is open.
-__device__ __forceinline__ uint32_t load() {
+// Take the cursor over from the slot header, if the slot is open. If it was
+// not handed over, flag the slot: a call to this function was not wrapped.
+__device__ __forceinline__ uint32_t take() {
     const uint32_t slot = lane0_slot();
     if (slot == WP_INERT) return WP_INERT;
-    const uint32_t* h = header(slot);
-    return h[0] == WP_STATE_OPEN ? WP_CURSOR_(slot, h[1]) : WP_INERT;
+    uint32_t* h = header(slot);
+    const uint32_t state = h[0];
+    if ((state & WP_STATE_OPEN) == 0u) return WP_INERT;
+    const uint32_t word = h[1];
+    if ((word & WP_HANDED) == 0u) h[0] = state | WP_FLAG_UNWRAPPED;
+    h[1] = word & ~WP_HANDED;
+    return WP_CURSOR_(slot, word & ~WP_HANDED);
 }
 
-// Leave the cursor in the slot header for whoever records next.
-__device__ __forceinline__ void store(uint32_t cur) {
-    if (cur != WP_INERT) header(WP_SLOT_OF_(cur))[1] = WP_INDEX_(cur);
+// Hand the cursor over in the slot header, for whoever records next.
+__device__ __forceinline__ void hand_over(uint32_t cur) {
+    if (cur != WP_INERT) header(WP_SLOT_OF_(cur))[1] = WP_INDEX_(cur) | WP_HANDED;
 }
 
 // Two records that tie the cycle counter of this warp to wall time and say
@@ -148,10 +165,10 @@ __device__ __forceinline__ uint32_t anchor(uint32_t cur, uint32_t tag) {
 // entry, hand it back on every way out.
 struct Scope {
     uint32_t cur;
-    __device__ __forceinline__ Scope() : cur(load()) {}
-    __device__ __forceinline__ ~Scope() { store(cur); }
-    __device__ __forceinline__ void out() const { store(cur); }
-    __device__ __forceinline__ void in() { cur = load(); }
+    __device__ __forceinline__ Scope() : cur(take()) {}
+    __device__ __forceinline__ ~Scope() { hand_over(cur); }
+    __device__ __forceinline__ void out() const { hand_over(cur); }
+    __device__ __forceinline__ void in() { cur = take(); }
 };
 
 // In the entry function of the profiled kernel: open the slot on entry, if
@@ -174,7 +191,7 @@ struct KernelScope {
         }
         h[3] = 0;
         cur = anchor(WP_CURSOR_(slot, 1), WP_TAG_OPEN);
-        h[1] = WP_INDEX_(cur);
+        h[1] = WP_INDEX_(cur);   // held by this function: not handed over
         h[0] = WP_STATE_OPEN;
     }
     __device__ __forceinline__ ~KernelScope() {
@@ -183,10 +200,10 @@ struct KernelScope {
         if (WP_HAS_ROOM_(cur, 2)) cur = anchor(cur, WP_TAG_CLOSE);
         else h[3] += 2;   // the slot is full: the exit anchor is lost too
         h[1] = WP_INDEX_(cur);
-        h[0] = WP_STATE_CLOSED;
+        h[0] = WP_STATE_CLOSED | (h[0] & WP_FLAG_UNWRAPPED);
     }
-    __device__ __forceinline__ void out() const { store(cur); }
-    __device__ __forceinline__ void in() { cur = load(); }
+    __device__ __forceinline__ void out() const { hand_over(cur); }
+    __device__ __forceinline__ void in() { cur = take(); }
 };
 
 }  // namespace wp
