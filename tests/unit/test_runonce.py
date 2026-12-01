@@ -1,9 +1,16 @@
 """The run-once helper without a GPU: its order of work against a stand-in for
-the C core, how it describes outputs, and how it fails. The C core itself is
-compiled and run on a GPU machine (PR 06's description)."""
+the C core, how it describes outputs, and how it fails. The C core runs on a
+GPU machine (PR 06's description); here it is only built against stand-in
+headers (tests/data/runonce) to see how it fails when the driver lacks a
+function."""
 
 import json
+import os
 import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -266,3 +273,35 @@ class _NoDefault:
         if parts and str(parts[0]).startswith("/usr/local/cuda"):
             return self.path("/nonexistent-cuda")
         return self.path(*parts)
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="needs a C compiler")
+def test_a_driver_without_a_function_is_reported_not_a_crash(tmp_path):
+    """The C core against stand-in headers and a fake libcuda.so.1 that lacks
+    cuCtxGetCurrent: opening it twice reports the missing function both times.
+    Before the fix the core called into the library it had just closed."""
+    data = Path(__file__).parent.parent / "data" / "runonce"
+    library = "-shared" if sys.platform != "darwin" else "-dynamiclib"
+    subprocess.run(
+        ["cc", library, "-fPIC", "-o", str(tmp_path / "libcuda.so.1"), str(data / "fake_driver.c")],
+        check=True,
+    )
+    program = tmp_path / "try_open"
+    subprocess.run(
+        [
+            "cc",
+            "-std=gnu99",
+            f"-I{data}",
+            "-o",
+            str(program),
+            str(data / "try_open.c"),
+            str(runonce._SOURCE),
+        ]
+        + (["-ldl"] if sys.platform != "darwin" else []),
+        check=True,
+    )
+    env = os.environ | {"LD_LIBRARY_PATH": str(tmp_path), "DYLD_LIBRARY_PATH": str(tmp_path)}
+    done = subprocess.run([str(program)], env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.count("libcuda.so.1 has no cuCtxGetCurrent") == 2
+    assert "cuGetErrorName" not in done.stderr
