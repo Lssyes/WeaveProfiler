@@ -1,0 +1,274 @@
+"""Decoding records made by hand in the recorder's layout (formats.records)."""
+
+import numpy as np
+import pytest
+
+from weaveprof import decode
+from weaveprof.formats import records
+from weaveprof.formats.probe import ProbeSpec
+from weaveprof.frontends.base import InjectionPlan, Mark, ProbeSite, ScopeSite, SiteKind
+
+END = 0x8000_0000
+K = 6  # 64 records a segment
+# Probe ids: region A 1/2, region B 3/4, region C 5/6 (inside B), issue 7, wait 8/9.
+A, A_, B, B_, C, C_, ISSUE, WAIT, WAIT_ = 1, 2 | END, 3, 4 | END, 5, 6 | END, 7, 8, 9 | END
+
+
+def site(id_, line, before, *marks):
+    return ProbeSite(
+        id_, "k.cu", line, before, tuple(Mark(k, r, f"text {line}") for k, r in marks), None, ()
+    )
+
+
+PLAN = InjectionPlan(
+    "cuda_cpp",
+    (
+        site(1, 10, True, (SiteKind.REGION_BEGIN, "/regions/0")),
+        site(2, 12, False, (SiteKind.REGION_END, "/regions/0")),
+        site(3, 20, True, (SiteKind.REGION_BEGIN, "/regions/1")),
+        site(4, 30, False, (SiteKind.REGION_END, "/regions/1")),
+        site(5, 22, True, (SiteKind.REGION_BEGIN, "/regions/2")),
+        site(6, 24, False, (SiteKind.REGION_END, "/regions/2")),
+        site(7, 14, True, (SiteKind.ISSUE, "/async/0/issue")),
+        site(8, 26, True, (SiteKind.WAIT_BEGIN, "/async/0/wait/0")),
+        site(9, 26, False, (SiteKind.WAIT_END, "/async/0/wait/0")),
+    ),
+    (ScopeSite("k", "k.cu", 9, True, (), (5, 40), 0),),
+    {},
+)
+PROBE = ProbeSpec.model_validate(
+    {
+        "kernel": "k",
+        "sources": {"k.cu": "sha256:" + "0" * 64},
+        "regions": [
+            {"name": "load", "file": "k.cu", "lines": [10, 12], "role": "producer"},
+            {"name": "math", "file": "k.cu", "lines": [20, 30], "role": "consumer"},
+            {"name": "wait_data", "file": "k.cu", "lines": [22, 24], "waiting": True},
+        ],
+        "async": [
+            {
+                "name": "tile",
+                "issue": {"file": "k.cu", "line": 14},
+                "wait": [{"file": "k.cu", "line": 26}],
+                "slot": "s",
+            }
+        ],
+    }
+)
+
+
+def make(segments: dict, n_segments: int = 4, size_log2: int = K) -> records.Buffer:
+    """segments: segment -> dict(t0 (ns), c0 (cycles), rate (ns per cycle), sm,
+    records [(cycles, tag, aux)], end (cycles), closed)."""
+    raw = np.zeros(records.buffer_bytes(size_log2, n_segments), np.uint8)
+    body = raw[: n_segments * 16 << size_log2]
+    rows = body.view(records.RECORD).reshape(n_segments, 1 << size_log2)
+    header = body.view("<u4").reshape(n_segments, -1)
+    for segment, d in segments.items():
+        rec, t0, c0, rate = rows[segment], d.get("t0", 1000), d.get("c0", 100), d.get("rate", 2.0)
+        rec[1] = (t0, records.TAG_OPEN, d.get("sm", 0))
+        rec[2] = (c0, records.TAG_CLOCK, 0)
+        i = 3
+        for cycles, tag, aux in d["records"]:
+            rec[i] = (cycles, tag, aux)
+            i += 1
+        closed = d.get("closed", True)
+        if closed:
+            rec[i] = (int(t0 + (d["end"] - c0) * rate), records.TAG_CLOSE, d.get("sm", 0))
+            rec[i + 1] = (d["end"], records.TAG_CLOCK, 0)
+            i += 2
+        header[segment, :4] = [records.STATE_CLOSED if closed else records.STATE_OPEN, i, 1, 0]
+    return records.split(raw.tobytes(), size_log2, n_segments)
+
+
+def two_warps():
+    """Warp 0 (producer) loads twice and issues; warp 1 (consumer) does math
+    with a wait inside it, and waits on the issues. One CTA of 2 warps."""
+    return make(
+        {
+            0: {
+                "records": [
+                    (110, A, 0),
+                    (120, ISSUE, 0),
+                    (130, A_, 0),
+                    (140, A, 0),
+                    (145, ISSUE, 1),
+                    (160, A_, 0),
+                ],
+                "end": 200,
+            },
+            1: {
+                "records": [
+                    (105, B, 0),
+                    (125, C, 0),
+                    (126, WAIT, 0),
+                    (135, WAIT_, 0),
+                    (150, C_, 0),
+                    (151, WAIT, 1),
+                    (155, WAIT_, 1),
+                    (170, B_, 0),
+                ],
+                "end": 200,
+                "c0": 100,
+                "t0": 1000,
+            },
+        }
+    )
+
+
+def test_times_are_nanoseconds_on_each_warps_own_line():
+    t = decode.timeline_of(two_warps(), 2, PLAN)
+    a = t.spans["/regions/0"]
+    assert list(a["start"]) == [20.0, 80.0] and list(a["end"]) == [60.0, 120.0]  # (c - 100) * 2 ns
+    assert list(t.warps["start"]) == [0.0, 0.0] and list(t.warps["end"]) == [200.0, 200.0]
+    assert t.out_of_order == 0 and set(t.unpaired.values()) == {0}
+
+
+def test_a_region_inside_another_knows_its_parent():
+    t = decode.timeline_of(two_warps(), 2, PLAN)
+    (b,) = t.spans["/regions/1"]
+    (c,) = t.spans["/regions/2"]
+    assert b["parent"] == -1 and t.nested[c["parent"]]["ref"] == t.refs.index("/regions/1")
+
+
+def test_summary_of_regions_groups_and_waits():
+    t = decode.timeline_of(two_warps(), 2, PLAN)
+    s = decode.summarize(t, PLAN, PROBE, None)
+    assert s["kernel_window_us"] == [0.0, 0.2]
+    groups = {g["name"]: g for g in s["groups"]}
+    assert groups["producer"]["warps"] == "0" and groups["producer"]["covered_pct"] == 40.0
+    consumer = next(g for n, g in groups.items() if "consumer" in n)
+    assert consumer["covered_pct"] == 65.0  # math 130 of 200 ns
+    load, math, wait = s["phases"]
+    assert (load["count"], load["total_pct"], load["mean_us"]) == (2, 40.0, 0.04)
+    assert math["total_pct"] == 65.0 and math["self_pct"] == 40.0  # minus wait_data's 50 ns
+    assert wait["waiting"] and wait["count_by_warp"] == {"1": 1}
+    assert load["first_line"] == "10: text 10" and load["call_sites"] == 1
+    (op,) = s["async"]
+    assert op["issued"] == 2 and op["issued_by"] == "producer"
+    (consumer_waits,) = op["consumers"]
+    assert consumer_waits["waits"] == 2 and consumer_waits["unpaired"] == 0
+    assert consumer_waits["exposed_wait"]["mean_us"] == 0.013  # (18 + 8) ns / 2
+
+
+def test_a_begin_without_its_end_is_counted_not_paired():
+    buffer = make(
+        {0: {"records": [(110, A, 0), (120, A, 0), (130, A_, 0), (140, A_, 0)], "end": 200}}
+    )
+    t = decode.timeline_of(buffer, 2, PLAN)
+    assert len(t.spans["/regions/0"]) == 1 and t.unpaired["/regions/0"] == 2
+
+
+def test_records_going_back_in_time_are_counted():
+    buffer = make({0: {"records": [(110, A, 0), (105, A_, 0)], "end": 200}})
+    assert decode.timeline_of(buffer, 2, PLAN).out_of_order == 1
+
+
+def test_a_warp_without_its_exit_anchor_uses_the_others_rate():
+    buffer = make(
+        {
+            0: {"records": [(110, A, 0), (120, A_, 0)], "end": 200, "rate": 3.0},
+            1: {"records": [(110, A, 0), (130, A_, 0)], "closed": False},
+        }
+    )
+    t = decode.timeline_of(buffer, 2, PLAN)
+    late = t.spans["/regions/0"][t.spans["/regions/0"]["segment"] == 1]
+    assert late["end"][0] - late["start"][0] == 60.0 and not t.warps["closed"][1]
+
+
+def test_waits_pair_with_issues_of_their_slot_in_their_cta():
+    buffer = make(
+        {
+            0: {"records": [(110, ISSUE, 0), (111, ISSUE, 1)], "end": 200},
+            1: {
+                "records": [
+                    (120, WAIT, 0),
+                    (121, WAIT_, 0),
+                    (122, WAIT, 1),
+                    (123, WAIT_, 1),
+                    (124, WAIT, 1),
+                    (125, WAIT_, 1),
+                ],
+                "end": 200,
+            },  # a second wait on slot 1
+        }
+    )
+    s = decode.summarize(decode.timeline_of(buffer, 2, PLAN), PLAN, PROBE, None)
+    (consumer,) = s["async"][0]["consumers"]
+    assert consumer["waits"] == 3 and consumer["unpaired"] == 1
+    assert consumer["in_flight"] == {"mean": 1.0, "max": 2}  # 2-0, 2-1, 2-2
+
+
+def test_two_regions_that_share_a_begin_nest_the_longer_outside():
+    plan = InjectionPlan(
+        "cuda_cpp",
+        (
+            site(
+                1,
+                10,
+                True,
+                (SiteKind.REGION_BEGIN, "/regions/0"),
+                (SiteKind.REGION_BEGIN, "/regions/1"),
+            ),
+            site(2, 12, False, (SiteKind.REGION_END, "/regions/1")),
+            site(3, 20, False, (SiteKind.REGION_END, "/regions/0")),
+        ),
+        (),
+        {},
+    )
+    buffer = make({0: {"records": [(110, 1, 0), (120, 2 | END, 0), (150, 3 | END, 0)], "end": 200}})
+    t = decode.timeline_of(buffer, 1, plan)
+    (outer,), (inner,) = t.spans["/regions/0"], t.spans["/regions/1"]
+    assert outer["parent"] == -1 and t.nested[inner["parent"]]["ref"] == t.refs.index("/regions/0")
+
+
+def test_sms_report_how_busy_and_how_many_ctas_at_once():
+    buffer = make(
+        {
+            0: {"records": [], "end": 150, "sm": 3},
+            2: {
+                "records": [],
+                "end": 200,
+                "c0": 100,
+                "t0": 1050,
+                "sm": 3,
+            },  # CTA 1, same SM, overlapping
+            4: {"records": [], "end": 120, "sm": 5},
+        },
+        n_segments=6,
+    )
+    s = decode.summarize(decode.timeline_of(buffer, 2, PLAN), PLAN, PROBE, None)
+    assert s["sm"]["ctas_per_sm"] == {"min": 1, "max": 2}
+    assert s["sm"]["busy_pct"]["max"] == 100.0
+
+
+def test_warp_lists_are_written_as_ranges():
+    assert decode._warp_list([0, 1, 2, 5, 7, 8]) == "0-2,5,7-8"
+
+
+def test_read_timeline_reads_a_file(tmp_path):
+    from weaveprof.frontends.base import RecorderConstants
+
+    raw = np.zeros(records.buffer_bytes(K, 4), np.uint8)
+    path = tmp_path / "records.bin"
+    path.write_bytes(raw.tobytes())
+    constants = RecorderConstants(False, 4, 0, K, 2)
+    t = decode.read_timeline(path, constants, PLAN)
+    assert len(t.warps) == 0 and decode.summarize(t, PLAN, PROBE, None)["kernel_window_us"] == [
+        0.0,
+        0.0,
+    ]
+
+
+@pytest.mark.parametrize("ref", ["/regions/0", "/regions/1", "/regions/2", "/async/0/wait/0"])
+def test_every_declaration_has_its_spans(ref):
+    assert ref in decode.timeline_of(two_warps(), 2, PLAN).spans
+
+
+def test_a_wait_inside_a_waiting_region_is_not_counted_twice():
+    """Warp 1: math 105-170, wait_data 125-150 (waiting) holding a wait 126-135,
+    and a second wait 151-155 outside it: waiting = 50 + 8 ns of 200."""
+    s = decode.summarize(decode.timeline_of(two_warps(), 2, PLAN), PLAN, PROBE, None)
+    consumer = next(g for g in s["groups"] if "consumer" in g["name"])
+    assert consumer["waiting_pct"] == 29.0
+    assert all(type(g["covered_pct"]) is float for g in s["groups"])
