@@ -27,24 +27,25 @@ def line(file: str, tag: str) -> int:
     return found + int(offset or 0)
 
 
-def plan(kernel: str, files: list[str], regions: list[tuple[str, str]]):
-    """Plan with one single-line region per (file, tag)."""
-    spec = ProbeSpec.model_validate(
-        {
-            "kernel": kernel,
-            "sources": {file: HASH for file in files},
-            "regions": [
-                {"name": f"p{i}", "file": file, "lines": [line(file, tag)] * 2}
-                for i, (file, tag) in enumerate(regions)
-            ],
-        }
-    )
+def plan(kernel: str, files: list[str], regions: list[tuple[str, str]], entry=None):
+    """Plan with one single-line region per (file, tag); `entry` is (file, tag) or None."""
+    document = {
+        "kernel": kernel,
+        "sources": {file: HASH for file in files},
+        "regions": [
+            {"name": f"p{i}", "file": file, "lines": [line(file, tag)] * 2}
+            for i, (file, tag) in enumerate(regions)
+        ],
+    }
+    if entry is not None:
+        document["entry"] = {"file": entry[0], "line": line(*entry)}
+    spec = ProbeSpec.model_validate(document)
     return inject.plan(spec, CASES)
 
 
-def problems(kernel: str, files: list[str], regions: list[tuple[str, str]]):
+def problems(kernel: str, files: list[str], regions: list[tuple[str, str]], entry=None):
     with pytest.raises(Rejected) as rejected:
-        plan(kernel, files, regions)
+        plan(kernel, files, regions, entry)
     return rejected.value.problems
 
 
@@ -314,3 +315,56 @@ def test_lambda_that_records_but_is_called_by_the_caller_itself_is_fine():
     _, kernel = plan("k_named_called_here", [f], [(f, "run_work"), (f, "in_local_body")]).scopes
     assert kernel.call_sites == at(f, "pass_empty")
 
+
+
+
+@pytest.mark.parametrize("tag", ["op_head", "op_work"])
+def test_entry_names_an_operator_that_the_launched_kernel_runs(tag):
+    """Any line of its definition names it. The launched function is left alone."""
+    f = "entry.cu"
+    result = plan("device_kernel", [f], [(f, "op_work"), (f, "leaf_work")], entry=(f, tag))
+    leaf, op = result.scopes
+    assert shape(op, f) == ("operator()", line(f, "op_first"), True, at(f, "op_calls_leaf"), 0)
+    assert shape(leaf, f) == ("leaf", line(f, "leaf_work"), False, (), 1)  # called once
+
+
+def test_entry_with_a_plain_name_need_not_be_the_kernel():
+    f = "entry.cu"
+    result = plan("runs_named", [f], [(f, "leaf_work")], entry=(f, "named_head"))
+    leaf, named = result.scopes
+    calls = at(f, "named_calls_leaf")
+    assert shape(named, f)[:4] == ("named_entry", line(f, "named_first"), True, calls)
+
+
+def test_without_entry_a_probe_in_an_operator_is_refused_with_a_hint():
+    f = "entry.cu"
+    found, again = problems("device_kernel", [f], [(f, "op_work")])  # its begin and its end
+    assert found.what == again.what
+    assert "not in a function with a plain name" in found.what and "entry" in found.what
+
+
+@pytest.mark.parametrize("tag", ["not_a_function", "launch_runs_op-6"])
+def test_entry_outside_any_function_is_refused(tag):
+    f = "entry.cu"
+    (found,) = problems("device_kernel", [f], [(f, "op_work")], entry=(f, tag))
+    assert found.where == "probe.json:/entry/line" and found.action is Action.FIX_INPUT
+    assert "not inside the definition of a function" in found.what
+
+
+def test_probe_the_entry_does_not_reach_is_refused_naming_the_entry():
+    f = "entry.cu"
+    found, again = problems("runs_named", [f], [(f, "op_work")], entry=(f, "named_head"))
+    assert found.what == again.what
+    assert "not in a function with a plain name" in found.what
+
+
+def test_probe_in_another_function_the_entry_does_not_reach():
+    f = "entry.cu"
+    (found,) = problems("device_kernel", [f], [(f, "named_first")], entry=(f, "op_head"))
+    assert found.what.startswith("no chain of calls from operator() to named_entry")
+
+
+def test_launched_kernel_not_in_the_sources_hints_at_entry():
+    f = "entry.cu"
+    (found,) = problems("not_defined_here", [f], [(f, "op_work")])
+    assert "no function named not_defined_here" in found.what and "entry" in found.what

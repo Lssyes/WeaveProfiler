@@ -95,6 +95,11 @@ class ProbeSpec(Strict):
 
     # Function name of the kernel, without template arguments or namespace.
     kernel: Annotated[str, StringConstraints(pattern=r"^[A-Za-z_]\w*$")]
+    # Where recording opens, when it is not the launched function itself: a
+    # class's operator() run by a generic kernel (CUTLASS 3), say. Any line
+    # of that function's definition. The function must run once per launch
+    # on every thread, as the body of a kernel does.
+    entry: FileLine | None = None
     # Which launch to profile, counted from 0, when `call` launches the
     # kernel more than once (Spec 8 item 5).
     launch: int | None = Field(default=None, ge=0)
@@ -166,6 +171,8 @@ def _rule_problems(document: dict) -> list[Problem]:
     if not isinstance(sources, dict):
         return problems
     used = [(("regions", i, "file"), region.get("file")) for i, region in regions]
+    if isinstance(document.get("entry"), dict):
+        used.append((("entry", "file"), document["entry"].get("file")))
     for i, op in ops:
         if isinstance(op.get("issue"), dict):
             used.append((("async", i, "issue", "file"), op["issue"].get("file")))
