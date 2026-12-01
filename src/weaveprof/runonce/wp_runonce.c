@@ -12,12 +12,16 @@
  * this file needs a C compiler and cuda.h, nothing else. Every function
  * returns 0, or a CUresult with a sentence about it in wp_error().
  *
- * Why the buffer reservation asks for 1 GiB alignment: the address passed to
- * cuMemAddressReserve is only a hint. Measured on H20 (driver of CUDA 13.3),
- * with or without torch holding memory: a reservation of 8 MiB or less with
- * alignment 0 or 2 MiB was put somewhere else; 32 MiB and more landed on the
- * hint; with 1 GiB alignment every size from 2 MiB to 4 GiB did. The fixed
- * address is a multiple of 1 GiB, so asking for that alignment costs nothing. */
+ * Why the buffer's address range is reserved in whole GiB, 1 GiB aligned: the
+ * address passed to cuMemAddressReserve is only a hint. Measured on H20 (driver
+ * of CUDA 13.3): a reservation of 8 MiB or less with alignment 0 or 2 MiB was
+ * put somewhere else, and 32 MiB and more landed on the hint (with torch 2.15).
+ * With 1 GiB alignment a 2 MiB reservation still landed elsewhere in 12 of 40
+ * processes holding torch 2.12's tensors, although nothing was mapped near the
+ * hint; reserving 1 GiB landed on it in 20 of 20, as did 2 MiB without torch.
+ * So the range reserved is a whole number of GiB, and only the buffer's own size
+ * is backed by memory and mapped: the rest is address space, which costs
+ * nothing. The fixed address is a multiple of 1 GiB. */
 
 #include <cuda.h>
 #include <cudaProfiler.h> /* cuProfilerStart, cuProfilerStop */
@@ -36,7 +40,8 @@
 static char g_error[512];
 static void* g_driver;
 static CUdeviceptr g_buffer;
-static size_t g_size;
+static size_t g_size;    /* backed by memory and mapped */
+static size_t g_span;    /* reserved: g_size rounded up to whole GiB */
 static CUmemGenericAllocationHandle g_handle;
 
 #define WP_FUNCTIONS(X)                                                                      \
@@ -138,27 +143,29 @@ int wp_map(unsigned long long bytes) {
     WP_CHECK(p_cuMemGetAllocationGranularity(&granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM),
              "cannot ask for the allocation granularity");
     size_t size = (size_t)((bytes + granularity - 1) / granularity * granularity);
+    size_t span = (size_t)((size + WP_ALIGN - 1) / WP_ALIGN * WP_ALIGN);
     CUdeviceptr got = 0;
-    CUresult r = p_cuMemAddressReserve(&got, size, WP_ALIGN, (CUdeviceptr)WP_BASE, 0);
+    CUresult r = p_cuMemAddressReserve(&got, span, WP_ALIGN, (CUdeviceptr)WP_BASE, 0);
     if (r != CUDA_SUCCESS)
         return fail(r, "cannot reserve %llu bytes of device addresses for the record buffer",
-                    (unsigned long long)size);
+                    (unsigned long long)span);
     if (got != (CUdeviceptr)WP_BASE) {
-        p_cuMemAddressFree(got, size);
+        p_cuMemAddressFree(got, span);
         return fail(CUDA_ERROR_INVALID_VALUE,
                     "the record buffer must be at device address 0x%llx, but %llu bytes could not be "
                     "reserved there (the driver offered 0x%llx): something else in this process "
                     "already uses that address range",
-                    WP_BASE, (unsigned long long)size, (unsigned long long)got);
+                    WP_BASE, (unsigned long long)span, (unsigned long long)got);
     }
     r = p_cuMemCreate(&g_handle, size, &prop, 0);
     if (r != CUDA_SUCCESS) {
-        p_cuMemAddressFree(got, size);
+        p_cuMemAddressFree(got, span);
         return fail(r, "cannot allocate %llu bytes of device memory for the record buffer",
                     (unsigned long long)size);
     }
     g_buffer = got;
     g_size = size;
+    g_span = span;
     WP_CHECK(p_cuMemMap(g_buffer, g_size, 0, g_handle, 0), "cannot map the record buffer");
     CUmemAccessDesc access;
     memset(&access, 0, sizeof access);
@@ -202,8 +209,9 @@ int wp_unmap(void) {
     if (!g_buffer) return 0;
     WP_CHECK(p_cuMemUnmap(g_buffer, g_size), "cannot unmap the record buffer");
     WP_CHECK(p_cuMemRelease(g_handle), "cannot release the record buffer");
-    WP_CHECK(p_cuMemAddressFree(g_buffer, g_size), "cannot free the record buffer's address range");
+    WP_CHECK(p_cuMemAddressFree(g_buffer, g_span), "cannot free the record buffer's address range");
     g_buffer = 0;
     g_size = 0;
+    g_span = 0;
     return 0;
 }
