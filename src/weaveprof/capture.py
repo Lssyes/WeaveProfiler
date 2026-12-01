@@ -87,6 +87,15 @@ def launch(
     os.execvp(collector[0], [*collector, *command])
 
 
+def raw_files(out_dir: Path) -> list[Path]:
+    """The raw collection's files, to search for secrets before `read` deletes them. A
+    collector's report can hold other processes' environments (the trace tool does,
+    on a machine shared with them): it never leaves the run's directory, and what is found in it is
+    reported by name only."""
+    raw_dir = out_dir / RAW_DIR
+    return sorted(p for p in raw_dir.rglob("*") if p.is_file()) if raw_dir.exists() else []
+
+
 def read(platform: Platform, out_dir: Path) -> CaptureData:
     """Extract kernel windows and hardware data, then delete the raw collection, also
     when reading fails."""

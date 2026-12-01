@@ -21,6 +21,8 @@ H20 = load("h20")
 FAKE_NSYS = """#!/bin/sh
 printf '%s\\n' "$@" > "$(dirname "$0")/nsys_args.txt"
 [ "$1" = export ] && exit 1  # an export that fails
+for a in "$@"; do case "$a" in --output=*) out="${a#--output=}";; esac; done
+env > "$out.nsys-rep"  # like nsys: the report holds environments
 shift  # profile
 while [ $# -gt 0 ] && [ "${1#--}" != "$1" ]; do shift; done
 exec "$@"
@@ -142,3 +144,52 @@ def test_hardware_counters_are_refused_until_they_exist(tmp_path):
 def test_the_trace_is_available_when_nsys_is(fake_nsys):
     ok, why = capture.available(H20, HardwareMode.OFF)
     assert ok and str(fake_nsys) in why
+
+
+def test_a_secret_in_the_collectors_report_is_found_by_name_and_the_report_deleted(
+    tmp_path, fake_nsys, monkeypatch
+):
+    """Review-18: nsys's report holds environments (on H20 even other processes'). The
+    report stays in the run's out_dir, the search for secrets over the raw files names
+    what it holds, and read() deletes it even when reading fails. Nothing of it but
+    kernel facts would go further."""
+    monkeypatch.setenv("WP_CANARY_TOKEN", "FAKE-canary-value-not-a-real-secret")
+    source, inputs = tmp_path / "src", tmp_path / "in"
+    source.mkdir()
+    inputs.mkdir()
+    (inputs / "probe.json").write_text("{}")
+    (inputs / "run.json").write_text("{}")
+    copy = runner.make_copy(source, inputs, tmp_path / "work", "orig")
+    out_dir = tmp_path / "r1"
+    spec = RunSpec(
+        run=[sys.executable, "-c", "pass"],
+        env={"WP_PASS_ALONG": "FAKE-canary-value-not-a-real-secret"},
+    )
+    prefix = capture.command_prefix(H20, HardwareMode.OFF, True, out_dir)
+    out = runner.run(copy, spec, RunPlan(calls=1), prefix, {}, out_dir)
+    assert out.exit_code == 0 and "WP_CANARY_TOKEN" in out.leaked
+    report = capture.raw_files(out_dir)
+    assert [p.name for p in report] == ["collect.nsys-rep", capture.LAUNCH_FILE]
+    assert "WP_CANARY_TOKEN" in runner.leaked(report, os.environ)
+    with pytest.raises(subprocess.CalledProcessError):
+        capture.read(H20, out_dir)
+    assert capture.raw_files(out_dir) == [] and not (out_dir / capture.RAW_DIR).exists()
+
+
+def test_capture_data_carries_kernel_facts_only():
+    """No text from the report but kernel names: source and visible devices are the
+    engine's and the launcher's own."""
+    import dataclasses
+
+    from weaveprof.model import CaptureData
+
+    assert [f.name for f in dataclasses.fields(CaptureData)] == [
+        "source",
+        "visible_devices",
+        "kernels",
+        "names",
+        "mangled",
+    ]
+    from weaveprof.platforms.nvidia import KERNEL
+
+    assert KERNEL.names == ("pid", "device", "start", "end", "name")
