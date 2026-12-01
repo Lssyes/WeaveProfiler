@@ -75,6 +75,12 @@ class Tensor:
         return n
 
 
+@pytest.fixture(autouse=True)
+def one_run_per_test(monkeypatch):
+    """wp.run runs once per process; each test is a process of its own here."""
+    monkeypatch.setattr(runonce, "_ran", False)
+
+
 @pytest.fixture
 def planned(tmp_path, monkeypatch):
     """Write a plan, point the helper at it, and give it a fake core."""
@@ -212,3 +218,51 @@ def test_compiling_without_a_compiler_says_what_is_missing(tmp_path, monkeypatch
     with pytest.raises(RunOnceError, match="no C compiler"):
         runonce.build(tmp_path / "lib")
     assert not (tmp_path / "lib").exists()
+
+
+@pytest.mark.parametrize("name", ["../C", "a/b", ".hidden", "", "C D", "x\\y"])
+def test_an_output_name_that_cannot_be_a_file_name_is_refused(planned, tmp_path, name):
+    core = planned()
+    with pytest.raises(RunOnceError, match="cannot be file names"):
+        runonce.run(lambda: None, outputs={name: Tensor(0x10, [1])})
+    assert core.done == [] and not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("name", ["C", "y_out", "attn-0", "v1.2", "_x"])
+def test_ordinary_output_names_are_file_names(planned, tmp_path, name):
+    planned(calls=4, save_outputs=[4])
+    runonce.run(lambda: None, outputs={name: Tensor(0x10, [1])})
+    directory, result = result_of(tmp_path)
+    assert (directory / f"{name}.4.bin").is_file() and result["outputs"]["4"][name]["file"]
+
+
+def test_a_second_wp_run_in_one_process_is_refused(planned):
+    planned(calls=1)
+    runonce.run(lambda: None, outputs={})
+    with pytest.raises(RunOnceError, match="second time"):
+        runonce.run(lambda: None, outputs={})
+
+
+def test_the_include_directory_needs_both_headers(tmp_path, monkeypatch):
+    conda = tmp_path / "conda" / "targets" / "x86_64-linux" / "include"
+    conda.mkdir(parents=True)
+    (conda / "cuda.h").write_text("")
+    monkeypatch.setenv("CUDA_HOME", str(tmp_path / "conda"))
+    monkeypatch.delenv("CUDA_PATH", raising=False)
+    monkeypatch.setattr(runonce.shutil, "which", lambda name: None)
+    monkeypatch.setattr(runonce, "Path", _NoDefault(runonce.Path))
+    assert runonce._cuda_include() is None
+    (conda / "cudaProfiler.h").write_text("")
+    assert runonce._cuda_include() == conda
+
+
+class _NoDefault:
+    """Path, except that /usr/local/cuda does not exist: the test looks only at CUDA_HOME."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def __call__(self, *parts):
+        if parts and str(parts[0]).startswith("/usr/local/cuda"):
+            return self.path("/nonexistent-cuda")
+        return self.path(*parts)
