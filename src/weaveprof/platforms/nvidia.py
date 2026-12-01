@@ -71,9 +71,8 @@ class Nvidia:
                 check=True,
                 capture_output=True,
             )
-        kernels, names = _kernels(database)
-        shutil.rmtree(raw_dir)  # the raw collection is not kept (Spec 4.1 item 4)
-        return CaptureData("nsys cuda trace", visible_devices, kernels, names)
+        kernels, names, mangled = _kernels(database)
+        return CaptureData("nsys cuda trace", visible_devices, kernels, names, mangled)
 
     def available(self, mode: HardwareMode) -> tuple[bool, str]:
         if mode != HardwareMode.OFF:
@@ -89,21 +88,26 @@ def _nsys() -> str:
     return found
 
 
-def _kernels(database: Path) -> tuple[np.ndarray, tuple[str, ...]]:
+def _kernels(database: Path) -> tuple[np.ndarray, tuple[str, ...], tuple[str, ...]]:
     """Every kernel launch the trace holds, with its name, from nsys's SQLite export.
+    Names are told apart by their mangled form (what a compiled file's symbols are, for
+    finding the instance that holds the probes); each also has its demangled form.
     The global pid is nsys's: the process id is in bits 24 and up."""
     with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as db:
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "CUPTI_ACTIVITY_KIND_KERNEL" not in tables:
-            return np.zeros(0, KERNEL), ()
+            return np.zeros(0, KERNEL), (), ()
         rows = db.execute(
-            "SELECT k.globalPid, k.deviceId, k.start, k.end, s.value"
-            " FROM CUPTI_ACTIVITY_KIND_KERNEL AS k JOIN StringIds AS s ON s.id = k.demangledName"
+            "SELECT k.globalPid, k.deviceId, k.start, k.end, m.value, d.value"
+            " FROM CUPTI_ACTIVITY_KIND_KERNEL AS k"
+            " JOIN StringIds AS m ON m.id = k.mangledName"
+            " JOIN StringIds AS d ON d.id = k.demangledName"
             " ORDER BY k.start"
         ).fetchall()
-    names = tuple(dict.fromkeys(row[4] for row in rows))
-    index = {name: i for i, name in enumerate(names)}
+    demangled = dict(zip((row[4] for row in rows), (row[5] for row in rows), strict=True))
+    mangled = tuple(demangled)  # in order of first start
+    index = {name: i for i, name in enumerate(mangled)}
     kernels = np.zeros(len(rows), KERNEL)
-    for i, (gpid, device, start, end, name) in enumerate(rows):
+    for i, (gpid, device, start, end, name, _) in enumerate(rows):
         kernels[i] = ((gpid >> 24) & 0xFFFFFF, device, start, end, index[name])
-    return kernels, names
+    return kernels, tuple(demangled[m] for m in mangled), mangled

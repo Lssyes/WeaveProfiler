@@ -26,6 +26,7 @@ There is no silent downgrade and no synthetic curve.
 
 import json
 import os
+import shutil
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -38,13 +39,17 @@ from weaveprof.platforms import vendor_of
 from weaveprof.platforms.base import Platform
 
 LAUNCH_FILE = "launch.json"  # in the raw directory: what the launcher saw inside the run
+RAW_DIR = "raw"  # inside the run's out_dir: the runner's search for secrets sees the report
 _ENGINE_ROOT = str(Path(weaveprof.__file__).resolve().parent.parent)
 
 
 def command_prefix(
-    platform: Platform, mode: HardwareMode, trace_only: bool, raw_dir: Path
+    platform: Platform, mode: HardwareMode, trace_only: bool, out_dir: Path
 ) -> list[str]:
-    """The command to put in front of the tested program: it starts `launch`."""
+    """The command to put in front of the tested program: it starts `launch`. The raw
+    collection goes in the run's `out_dir` (RAW_DIR), so that the runner's search for
+    secrets in what a run left covers the collector's report too, before `read`
+    deletes it."""
     starter = (
         f"import sys; sys.path.insert(0, {_ENGINE_ROOT!r}); "
         "from weaveprof import capture; capture._main()"
@@ -61,7 +66,7 @@ def command_prefix(
         mode.value,
         *flags,
         "--raw",
-        str(raw_dir),
+        str(out_dir / RAW_DIR),
         "--",
     ]
 
@@ -82,10 +87,34 @@ def launch(
     os.execvp(collector[0], [*collector, *command])
 
 
-def read(platform: Platform, raw_dir: Path) -> CaptureData:
-    """Extract kernel windows and hardware data, then delete the raw collection."""
-    seen = json.loads((raw_dir / LAUNCH_FILE).read_text())
-    return vendor_of(platform).read(raw_dir, platform, seen.get("visible_devices"))
+def read(platform: Platform, out_dir: Path) -> CaptureData:
+    """Extract kernel windows and hardware data, then delete the raw collection, also
+    when reading fails."""
+    raw_dir = out_dir / RAW_DIR
+    try:
+        seen = json.loads((raw_dir / LAUNCH_FILE).read_text())
+        return vendor_of(platform).read(raw_dir, platform, seen.get("visible_devices"))
+    finally:
+        shutil.rmtree(raw_dir, ignore_errors=True)
+
+
+def match_processes(data: CaptureData, processes: Sequence[dict]) -> dict[int, dict]:
+    """Which card each traced process used, by its process id: the trace numbers devices
+    as each process saw them, the helper's result.json says which card that was (UUID,
+    bus). No visible-devices variable is parsed. A process is expected on one device
+    (UI 1.8 item 2): `one_device` says whether the trace agrees."""
+    by_pid = {int(p["pid"]): p for p in processes if "pid" in p}
+    found = {}
+    for pid in sorted(set(data.kernels["pid"].tolist())):
+        mine = data.kernels[data.kernels["pid"] == pid]
+        devices = sorted(set(mine["device"].tolist()))
+        found[pid] = {
+            "device": by_pid.get(pid, {}).get("device"),  # None: no result.json from this pid
+            "trace_devices": devices,
+            "one_device": len(devices) == 1,
+            "kernels": len(mine),
+        }
+    return found
 
 
 def available(platform: Platform, mode: HardwareMode) -> tuple[bool, str]:

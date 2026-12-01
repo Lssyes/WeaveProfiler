@@ -14,7 +14,9 @@ environment variable WEAVEPROF_RUNONCE (the runner, PR 07, does that):
     calls          how many times to call `call`
     save_outputs   after which calls (counted from 1) to save the outputs
     record_call    after which call to save the record buffer; none: never
-    mark_call      around which call to set the collector's markers; none: never
+    mark_calls     [first, last]: the collector's markers go before call `first` and
+                   after call `last` (the record run: one call; the timed runs: all
+                   timed calls); none: no markers
     buffer_bytes   size of the record buffer; none for the original build.
                    It is cleared before every call: the recorder counts
                    launches from the last clear
@@ -104,15 +106,15 @@ def run(call: Callable[[], None], outputs: Mapping[str, Any]) -> None:
 def _one_call(call, outputs, plan, core, out: Path, number: int, result: dict) -> None:
     if plan.get("buffer_bytes"):
         core.zero()
-    marked = number == plan.get("mark_call")
+    first, last = plan.get("mark_calls") or (None, None)
     core.sync(f"before call {number}")
-    if marked:
+    if number == first:
         core.mark(True)
     start = time.perf_counter_ns()
     call()
     core.sync(f"in call {number} (or did `call` switch to another GPU?)")
     took = time.perf_counter_ns() - start
-    if marked:
+    if number == last:
         core.mark(False)
     result["call_us"].append(round(took / 1e3, 1))
     if number in plan.get("save_outputs", ()):

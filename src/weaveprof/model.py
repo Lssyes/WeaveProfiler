@@ -24,7 +24,8 @@ class RunPlan:
     calls: int  # how many times `call` is called
     save_outputs: tuple[int, ...] = ()  # after which calls the outputs are saved, counted from 1
     record_call: int | None = None  # after which call the record buffer is saved
-    mark_call: int | None = None  # around which call the collector's markers go
+    # The collector's markers: before call `first` and after call `last` (counted from 1).
+    mark_calls: tuple[int, int] | None = None
     buffer_bytes: int | None = None  # size of the record buffer; None for the original build
 
 
@@ -58,9 +59,11 @@ class CaptureData:
     source: str  # what collected them, as the vendor names it
     visible_devices: str | None  # the vendor's visible-devices variable, seen inside the run
     # One row per kernel launch: pid, device (as the process numbered it), start and
-    # end (ns on the collector's clock, shared by all processes), name (index into names).
+    # end (ns on the collector's clock, shared by all processes), name (index into names
+    # and mangled).
     kernels: Any
-    names: tuple[str, ...]
+    names: tuple[str, ...]  # demangled, for people
+    mangled: tuple[str, ...]  # the same kernels' mangled names: what a compiled file's symbols are
 
 
 @dataclass(frozen=True)

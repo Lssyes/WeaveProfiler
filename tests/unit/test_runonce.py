@@ -132,7 +132,7 @@ def test_the_original_build_calls_and_saves_without_a_buffer(planned, tmp_path):
 def test_the_instrumented_build_clears_before_every_call_and_keeps_one(planned, tmp_path):
     """The recorder counts launches from the last clear: clear before each call.
     The markers go around the chosen call only, inside the waits."""
-    core = planned(calls=5, buffer_bytes=64, record_call=4, mark_call=4)
+    core = planned(calls=5, buffer_bytes=64, record_call=4, mark_calls=[4, 4])
     runonce.run(lambda: core.done.append("call"), outputs={})
     assert core.done[:3] == ["open", "sync", "map 64"]
     fourth = core.done.index("mark start") - 2
@@ -151,6 +151,17 @@ def test_the_instrumented_build_clears_before_every_call_and_keeps_one(planned, 
     assert (directory / "records.bin").read_bytes() == bytes(range(64))
     assert result["records"] == {"file": "records.bin", "after_call": 4, "bytes": 64}
     assert result["buffer_at"] == hex(records.BASE)
+
+
+def test_the_markers_can_go_around_a_range_of_calls(planned):
+    """The timed runs trace every timed call (UI 1.5, 1.7): one start before the first,
+    one stop after the last, each inside the waits around its call."""
+    core = planned(calls=5, mark_calls=[2, 4])
+    runonce.run(lambda: core.done.append("call"), outputs={})
+    steps = [s for s in core.done if s in ("call", "mark start", "mark stop")]
+    assert steps == ["call", "mark start", "call", "call", "call", "mark stop", "call"]
+    start, stop = core.done.index("mark start"), core.done.index("mark stop")
+    assert core.done[start - 1] == "sync" and core.done[stop - 1] == "sync"
 
 
 def test_an_error_left_before_wp_run_points_at_rule_3(planned, tmp_path):

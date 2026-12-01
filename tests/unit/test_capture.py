@@ -3,6 +3,7 @@
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
@@ -19,6 +20,7 @@ H20 = load("h20")
 # Stands in for nsys: writes its arguments down, skips its own options, runs the program.
 FAKE_NSYS = """#!/bin/sh
 printf '%s\\n' "$@" > "$(dirname "$0")/nsys_args.txt"
+[ "$1" = export ] && exit 1  # an export that fails
 shift  # profile
 while [ $# -gt 0 ] && [ "${1#--}" != "$1" ]; do shift; done
 exec "$@"
@@ -36,10 +38,11 @@ def fake_nsys(tmp_path, monkeypatch):
 
 
 def test_the_launcher_is_the_engines_python_in_isolated_mode():
-    prefix = capture.command_prefix(H20, HardwareMode.OFF, True, Path("/tmp/raw"))
+    prefix = capture.command_prefix(H20, HardwareMode.OFF, True, Path("/tmp/run1"))
     assert prefix[:3] == [sys.executable, "-I", "-c"] and prefix[-1] == "--"
     assert json.loads(prefix[prefix.index("--platform") + 1]) == {"name": "H20", "vendor": "nvidia"}
-    assert "--trace-only" in prefix and prefix[prefix.index("--raw") + 1] == "/tmp/raw"
+    # the raw collection is in the run's out_dir, where the search for secrets looks
+    assert "--trace-only" in prefix and prefix[prefix.index("--raw") + 1] == "/tmp/run1/raw"
 
 
 def test_the_launcher_reads_the_devices_inside_the_run_after_wrap(tmp_path, fake_nsys):
@@ -53,14 +56,15 @@ def test_the_launcher_reads_the_devices_inside_the_run_after_wrap(tmp_path, fake
     (inputs / "probe.json").write_text("{}")
     (inputs / "run.json").write_text("{}")
     copy = runner.make_copy(source, inputs, tmp_path / "work", "orig")
-    raw = tmp_path / "raw"
+    out_dir = tmp_path / "r1"
+    raw = out_dir / capture.RAW_DIR
     spec = RunSpec(
         run=["/bin/sh", "-c", 'echo "$CUDA_VISIBLE_DEVICES" > seen.txt'],
         wrap=["env", "CUDA_VISIBLE_DEVICES=2"],  # what a GPU lock does
         env={"PYTHONPATH": str(copy)},
     )
-    prefix = capture.command_prefix(H20, HardwareMode.OFF, True, raw)
-    out = runner.run(copy, spec, RunPlan(calls=1), prefix, {}, tmp_path / "r1")
+    prefix = capture.command_prefix(H20, HardwareMode.OFF, True, out_dir)
+    out = runner.run(copy, spec, RunPlan(calls=1), prefix, {}, out_dir)
     assert out.exit_code == 0, out.log.read_text()
     seen = json.loads((raw / capture.LAUNCH_FILE).read_text())
     assert seen["visible_devices"] == "2" and (copy / "seen.txt").read_text().strip() == "2"
@@ -71,30 +75,62 @@ def test_the_launcher_reads_the_devices_inside_the_run_after_wrap(tmp_path, fake
 
 def make_export(raw: Path) -> None:
     """The two tables of nsys's SQLite export the reader uses, with two processes."""
-    raw.mkdir()
+    raw.mkdir(parents=True)
     (raw / capture.LAUNCH_FILE).write_text(json.dumps({"visible_devices": "4,5"}))
     with sqlite3.connect(raw / "collect.sqlite") as db:
         db.execute("CREATE TABLE StringIds (id INTEGER, value TEXT)")
         db.execute(
             "CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL"
             " (globalPid INTEGER, deviceId INTEGER, start INTEGER, end INTEGER,"
-            " demangledName INTEGER)"
+            " mangledName INTEGER, demangledName INTEGER)"
         )
-        db.executemany("INSERT INTO StringIds VALUES (?, ?)", [(7, "gemm"), (9, "reduce")])
+        names = [(7, "gemm"), (8, "_Z4gemmv"), (9, "reduce"), (10, "_Z6reducev")]
+        db.executemany("INSERT INTO StringIds VALUES (?, ?)", names)
         db.executemany(
-            "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?, ?, ?, ?, ?)",
-            [((101 << 24) | 5, 0, 300, 900, 9), ((100 << 24) | 5, 1, 100, 700, 7)],
+            "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?, ?, ?, ?, ?, ?)",
+            [((101 << 24) | 5, 0, 300, 900, 10, 9), ((100 << 24) | 5, 1, 100, 700, 8, 7)],
         )
 
 
 def test_kernel_windows_are_read_and_the_raw_collection_deleted(tmp_path):
-    raw = tmp_path / "raw"
+    raw = tmp_path / capture.RAW_DIR
     make_export(raw)
-    data = capture.read(H20, raw)
+    data = capture.read(H20, tmp_path)
     assert data.source == "nsys cuda trace" and data.visible_devices == "4,5"
     assert data.names == ("gemm", "reduce")  # in order of first start
+    assert data.mangled == ("_Z4gemmv", "_Z6reducev")  # what a compiled file's symbols are
     assert data.kernels.tolist() == [(100, 1, 100, 700, 0), (101, 0, 300, 900, 1)]
     assert not raw.exists()
+
+
+def test_the_raw_collection_is_deleted_also_when_reading_fails(tmp_path, fake_nsys):
+    """Review-18: an export that fails must not leave the collector's report behind."""
+    raw = tmp_path / capture.RAW_DIR
+    raw.mkdir()
+    (raw / capture.LAUNCH_FILE).write_text("{}")
+    (raw / "collect.nsys-rep").write_bytes(b"not a report")
+    with pytest.raises(subprocess.CalledProcessError):
+        capture.read(H20, tmp_path)
+    assert not raw.exists()
+
+
+def test_each_traced_process_is_matched_to_its_card_by_process_id(tmp_path):
+    """Review-18: the trace numbers devices as each process saw them; result.json says
+    which card that was. A process on two devices is shown, not hidden."""
+    make_export(tmp_path / capture.RAW_DIR)
+    data = capture.read(H20, tmp_path)
+    processes = [
+        {"pid": 100, "device": {"ordinal": 1, "uuid": "aa"}},
+        {"pid": 101, "device": {"ordinal": 0}},
+    ]
+    matched = capture.match_processes(data, processes)
+    assert matched[100] == {
+        "device": {"ordinal": 1, "uuid": "aa"},
+        "trace_devices": [1],
+        "one_device": True,
+        "kernels": 1,
+    }
+    assert matched[101]["device"] == {"ordinal": 0} and matched[101]["one_device"]
 
 
 def test_hardware_counters_are_refused_until_they_exist(tmp_path):

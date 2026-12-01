@@ -52,8 +52,8 @@ class Vendor(Protocol):
         """
 
     def read(self, raw_dir: Path, platform: Platform, visible_devices: str | None) -> CaptureData:
-        """Kernel windows and hardware data from what the collector wrote; then delete it.
-        `visible_devices` is what the launcher saw inside the run."""
+        """Kernel windows and hardware data from what the collector wrote (the caller
+        deletes it). `visible_devices` is what the launcher saw inside the run."""
 
     def available(self, mode: HardwareMode) -> tuple[bool, str]:
         """Whether this mode works on this machine right now, and why not (UI 3.4)."""
