@@ -20,7 +20,8 @@ from weaveprof.platforms.base import Platform
 class Nvidia:
     name = "nvidia"
     # The toolkit's location, which devices are visible, and the rest of the
-    # CUDA_ and NVIDIA_ variables (none of them holds a credential).
+    # CUDA_ and NVIDIA_ variables. Some of them can hold a credential (NVIDIA_API_KEY):
+    # the runner leaves out any name that looks like a secret's, prefix or not.
     environment = ("CUDA_", "NVIDIA_")
 
     def collector_command(

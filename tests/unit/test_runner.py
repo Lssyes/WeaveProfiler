@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -185,3 +186,161 @@ def test_the_helper_directory_holds_only_the_helper(copy):
         Path(helper, "weaveprof", "runonce", "wp_runonce.c").read_bytes()
         == (Path(runner.weaveprof.__file__).parent / "runonce" / "wp_runonce.c").read_bytes()
     )
+
+
+# --- review-14 ------------------------------------------------------------------
+
+
+def test_a_vendor_variable_named_like_a_secret_stays_out(copy, monkeypatch):
+    """NVIDIA_API_KEY (NGC, NIM) matches the vendor prefix; a secret's name wins."""
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-not-for-the-program")
+    monkeypatch.setenv("NVIDIA_VISIBLE_DEVICES", "all")
+    names = ("NVIDIA_API_KEY", "NVIDIA_VISIBLE_DEVICES")
+    outcome = runner.run(
+        copy,
+        spec(run=(sys.executable, "run_once.py", *names)),
+        RunPlan(calls=1),
+        [],
+        {},
+        copy.parent / "k1",
+    )
+    text = outcome.log.read_text()
+    assert "NVIDIA_API_KEY = None" in text and "NVIDIA_VISIBLE_DEVICES = all" in text
+    log = copy.parent / "k1.log"
+    assert runner.build(copy, spec(build=['echo "key=[$NVIDIA_API_KEY]"']), log) == 0
+    assert "key=[]" in log.read_text()
+
+
+@contextmanager
+def stdin_holding(data: bytes):
+    """The engine's standard input as it is behind MCP: a pipe with a message in it."""
+    read, write = os.pipe()
+    os.write(write, data)
+    os.close(write)
+    saved = os.dup(0)
+    os.dup2(read, 0)
+    os.close(read)
+    try:
+        yield
+    finally:
+        os.dup2(saved, 0)
+        os.close(saved)
+
+
+def test_build_and_program_do_not_read_the_engines_standard_input(copy):
+    with stdin_holding(b'{"jsonrpc": "2.0"}\n'):
+        runner.build(copy, spec(build=["cat > from_build.txt"]), copy.parent / "b.log")
+    with stdin_holding(b'{"jsonrpc": "2.0"}\n'):
+        runner.run(
+            copy,
+            spec(run=("/bin/sh", "-c", "cat > from_run.txt")),
+            RunPlan(calls=1),
+            [],
+            {},
+            copy.parent / "s1",
+        )
+    assert (copy / "from_build.txt").read_bytes() == b""
+    assert (copy / "from_run.txt").read_bytes() == b""
+
+
+def gone(group: int, within: float = 3.0) -> bool:
+    """Whether a process group has no process left, waiting a little for it."""
+    deadline = time.time() + within
+    while time.time() < deadline:
+        try:
+            os.killpg(group, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def test_a_program_in_its_own_group_that_ignores_sigterm_is_killed_after_its_timeout(
+    copy, monkeypatch
+):
+    """A lock's `timeout` may put the program in a group of its own; `wrap`
+    ending on SIGTERM does not mean the program did."""
+    monkeypatch.setattr(runner, "_GRACE_S", 1)
+    wrap = [
+        sys.executable,
+        "-c",
+        "import subprocess, sys; subprocess.Popen(sys.argv[1:], start_new_session=True).wait()",
+    ]
+    out = copy.parent / "t1"
+    try:
+        outcome = runner.run(
+            copy,
+            spec(wrap=wrap, run=("/bin/sh", "-c", "trap '' TERM; sleep 60"), timeout_s=1),
+            RunPlan(calls=1),
+            [],
+            {},
+            out,
+        )
+        program = int((out / "started").read_text())
+        assert outcome.timed_out and gone(program)
+    finally:
+        if (out / "started").exists():
+            try:
+                os.killpg(int((out / "started").read_text()), 9)
+            except ProcessLookupError:
+                pass
+
+
+def test_what_the_program_left_running_is_killed_when_the_run_ends(copy):
+    try:
+        outcome = runner.run(
+            copy,
+            spec(run=("/bin/sh", "-c", "sleep 60 & echo $! > child.pid")),
+            RunPlan(calls=1),
+            [],
+            {},
+            copy.parent / "t2",
+        )
+        child = int((copy / "child.pid").read_text())
+        assert outcome.exit_code == 0
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        with pytest.raises(ProcessLookupError):
+            os.kill(child, 0)
+    finally:
+        if (copy / "child.pid").exists():
+            try:
+                os.kill(int((copy / "child.pid").read_text()), 9)
+            except ProcessLookupError:
+                pass
+
+
+def test_a_directory_the_engine_did_not_make_is_never_marked(tmp_path, copy):
+    """`clean` removes whatever carries the mark: a user's directory must never get it."""
+    source, inputs = tmp_path / "src", tmp_path / "in"
+    mine = tmp_path / "mine"
+    mine.mkdir()
+    (mine / "notes.txt").write_text("the user's")
+    with pytest.raises(ValueError, match="not empty"):
+        runner.make_copy(source, inputs, mine, "orig")
+    assert (mine / "notes.txt").exists() and not (mine / runner.MARK).exists()
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert runner.make_copy(source, inputs, empty, "orig").is_dir()
+    assert runner.make_copy(source, inputs, copy.parent, "inst").is_dir()  # already the engine's
+
+
+def test_a_large_log_is_searched_in_pieces_and_saved_buffers_are_not(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "_CHUNK", 16)
+    log, records = tmp_path / "run.log", tmp_path / "records.bin"
+    log.write_bytes(b"x" * 10 + b"log-secret-1234" + b"y" * 80)  # across a piece's edge
+    records.write_bytes(b"bin-secret-5678")
+    environ = {"LOG_TOKEN": "log-secret-1234", "BIN_TOKEN": "bin-secret-5678"}
+    assert runner.leaked([log, records], environ) == ("LOG_TOKEN",)
+
+
+def test_xauthority_is_a_path_not_a_secret(tmp_path):
+    log = tmp_path / "run.log"
+    log.write_text("display auth in /home/me/.Xauthority\n")
+    environ = {"XAUTHORITY": "/home/me/.Xauthority", "GH_AUTH": "/home/me/.Xauthority"}
+    assert runner.leaked([log], environ) == ("GH_AUTH",)
