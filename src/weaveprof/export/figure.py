@@ -8,18 +8,251 @@ Not responsible for: choosing which SM and CTA to enlarge (the package).
 Without hardware data the figure shows the software timeline only and says
 why. A curve is never synthesised.
 
-Not implemented yet.
+The plainest picture that answers the questions of Spec 1 for one kernel:
+where the time goes (each warp's regions, by colour), who waits for whom
+(waiting regions hatched, waits on async operations dark, issues as ticks
+on the warp that issues), and whether the hardware agrees (the hardware
+panel; empty until hardware data is collected, PR 14). Whether a change
+helped is two figures side by side, not one. Its look is decided with the
+user once a real kernel has been drawn (Spec 10).
+
+Two steps: `layout` turns the timeline into panels of bars, rows and
+ticks (plain arrays, tested without drawing); `write` draws them.
 """
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
-from weaveprof.export import Selection
+import numpy as np
+
+from weaveprof.export import Selection, cta_spans
+from weaveprof.formats.probe import ProbeSpec
 from weaveprof.model import CaptureData, Timeline
+
+# One rectangle: its row, its time span (µs), what it is (a region's index in
+# probe.json, or WAIT for a wait on an async operation) and how deep it is nested.
+BAR = np.dtype(
+    [("row", "<i8"), ("start", "<f8"), ("end", "<f8"), ("kind", "<i8"), ("level", "<i8")]
+)
+WAIT = -1
+TICK = np.dtype([("row", "<i8"), ("time", "<f8")])  # an issue: on the row of the warp
+
+
+@dataclass(frozen=True)
+class Panel:
+    """One panel of the figure: what to draw, not how."""
+
+    title: str
+    rows: tuple[str, ...]  # row labels, top to bottom
+    bars: np.ndarray  # of BAR
+    ticks: np.ndarray  # of TICK
+    span: tuple[float, float]  # the time axis, µs
 
 
 def write(
-    timelines: Sequence[Timeline], capture: CaptureData | None, shown: Selection, path: Path
+    timelines: Sequence[Timeline],
+    probe: ProbeSpec,
+    capture: CaptureData | None,
+    shown: Selection,
+    path: Path,
 ) -> None:
     """Write overview.png."""
-    raise NotImplementedError("export.figure.write is not implemented yet")
+    _draw(layout(timelines[0], probe, shown), probe, capture, path)
+
+
+def layout(timeline: Timeline, probe: ProbeSpec, shown: Selection) -> list[Panel]:
+    """The three software panels: every SM, the warps of the shown SM, the shown CTA."""
+    ctas = cta_spans(timeline)
+    window = (0.0, float(ctas["end"].max()) / 1e3 if len(ctas) else 0.0)
+    panels = [_every_sm(ctas, window)]
+    if shown.sms:
+        panels.append(_one_sm(timeline, probe, ctas, shown.sms[0], window))
+    if shown.ctas:
+        panels.append(_one_cta(timeline, probe, ctas, shown.ctas[0]))
+    return panels
+
+
+def _every_sm(ctas: np.ndarray, window: tuple[float, float]) -> Panel:
+    """One row per SM: when a CTA ran on it."""
+    sms = np.unique(ctas["sm"])
+    bars = np.zeros(len(ctas), BAR)
+    bars["row"] = np.searchsorted(sms, ctas["sm"])
+    bars["start"], bars["end"] = ctas["start"] / 1e3, ctas["end"] / 1e3
+    bars["kind"] = WAIT - 1  # not a region: drawn plain
+    rows = tuple(f"SM {sm}" for sm in sms)
+    return Panel(f"every SM ({len(sms)}): when a CTA ran on it", rows, bars, _no_ticks(), window)
+
+
+def _one_sm(
+    timeline: Timeline, probe: ProbeSpec, ctas: np.ndarray, sm: int, window: tuple[float, float]
+) -> Panel:
+    """The warps of the CTAs on one SM. CTAs that ran at the same time get rows of
+    their own ("the k-th CTA on the SM at once"); one after another share them."""
+    on_sm = ctas[ctas["sm"] == sm]
+    place = _places(on_sm["start"], on_sm["end"])
+    n = timeline.warps_per_cta
+    row_of_segment = {
+        int(cta) * n + w: int(p) * n + w
+        for cta, p in zip(on_sm["cta"], place, strict=True)
+        for w in range(n)
+    }
+    bars, ticks = _executions(timeline, probe, row_of_segment, outermost_only=True)
+    places = int(place.max()) + 1 if len(place) else 0
+    rows = tuple(
+        f"warp {w}" if places == 1 else f"CTA slot {p}, warp {w}"
+        for p in range(places)
+        for w in range(n)
+    )
+    title = f"SM {sm}: its {len(on_sm)} CTAs' warps, outermost regions"
+    return Panel(title, rows, bars, ticks, window)
+
+
+def _one_cta(timeline: Timeline, probe: ProbeSpec, ctas: np.ndarray, cta: int) -> Panel:
+    """The warps of one CTA, nested regions inside the ones around them."""
+    n = timeline.warps_per_cta
+    row_of_segment = {cta * n + w: w for w in range(n)}
+    bars, ticks = _executions(timeline, probe, row_of_segment, outermost_only=False)
+    this = ctas[ctas["cta"] == cta]
+    span = (float(this["start"][0]) / 1e3, float(this["end"][0]) / 1e3) if len(this) else (0, 0)
+    rows = tuple(f"warp {w}" for w in range(n))
+    return Panel(f"CTA {cta}, enlarged: every region, nested inside", rows, bars, ticks, span)
+
+
+def _executions(
+    timeline: Timeline, probe: ProbeSpec, row_of_segment: dict[int, int], outermost_only: bool
+) -> tuple[np.ndarray, np.ndarray]:
+    """Bars for the region executions and async waits of the chosen warps, and ticks
+    for their issues."""
+    segments = np.fromiter(row_of_segment, np.int64, len(row_of_segment))
+    rows = np.fromiter(row_of_segment.values(), np.int64, len(row_of_segment))
+    order = np.argsort(segments)
+    segments, rows = segments[order], rows[order]
+
+    def chosen(segment: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        at = np.clip(np.searchsorted(segments, segment), 0, max(len(segments) - 1, 0))
+        keep = (segments[at] == segment) if len(segments) else np.zeros(len(segment), bool)
+        return keep, rows[at]
+
+    found = []
+    nested, depth = timeline.nested, _depth(timeline.nested)
+    keep, row = chosen(nested["segment"])
+    if outermost_only:
+        keep &= nested["parent"] == -1
+    bars = np.zeros(int(keep.sum()), BAR)
+    bars["row"], bars["level"] = row[keep], depth[keep]
+    bars["start"], bars["end"] = nested["start"][keep] / 1e3, nested["end"][keep] / 1e3
+    region = np.array([int(r.rsplit("/", 1)[1]) for r in timeline.refs], np.int64)
+    bars["kind"] = region[nested["ref"][keep]] if len(region) else []
+    found.append(bars)
+    for ref, span in timeline.spans.items():
+        if "/wait/" in ref:
+            keep, row = chosen(span["segment"])
+            waits = np.zeros(int(keep.sum()), BAR)
+            waits["row"], waits["kind"] = row[keep], WAIT
+            waits["start"], waits["end"] = span["start"][keep] / 1e3, span["end"][keep] / 1e3
+            found.append(waits)
+    ticks = [_no_ticks()]
+    for issue in timeline.issues.values():
+        keep, row = chosen(issue["segment"])
+        tick = np.zeros(int(keep.sum()), TICK)
+        tick["row"], tick["time"] = row[keep], issue["time"][keep] / 1e3
+        ticks.append(tick)
+    return np.concatenate(found), np.concatenate(ticks)
+
+
+def _depth(nested: np.ndarray) -> np.ndarray:
+    """How many executions each one is inside of: 0 for an outermost one."""
+    depth = np.zeros(len(nested), np.int64)
+    parent = nested["parent"].copy()
+    while (inside := parent >= 0).any():
+        depth[inside] += 1
+        parent[inside] = nested["parent"][parent[inside]]
+    return depth
+
+
+def _places(start: np.ndarray, end: np.ndarray) -> np.ndarray:
+    """For intervals on one SM: the lowest row free when each starts, so that
+    intervals at the same time never share a row."""
+    place = np.zeros(len(start), np.int64)
+    free_at: list[float] = []  # per row: when its last interval ends
+    for i in np.argsort(start, kind="stable"):
+        row = next((r for r, t in enumerate(free_at) if t <= start[i]), len(free_at))
+        if row == len(free_at):
+            free_at.append(0.0)
+        free_at[row], place[i] = end[i], row
+    return place
+
+
+def _no_ticks() -> np.ndarray:
+    return np.zeros(0, TICK)
+
+
+def _draw(panels: list[Panel], probe: ProbeSpec, capture: CaptureData | None, path: Path) -> None:
+    """Draw the panels under a hardware panel. Imported here: only drawing needs it."""
+    from matplotlib.figure import Figure  # only drawing needs it
+    from matplotlib.patches import Patch
+
+    heights = [0.5] + [max(1.5, min(6.0, 0.18 * len(p.rows))) for p in panels]
+    figure = Figure(figsize=(14, sum(heights) + 1.2), layout="constrained")
+    axes = figure.subplots(len(heights), 1, height_ratios=heights, squeeze=False)[:, 0]
+    axes[0].axis("off")
+    axes[0].text(
+        0.0,
+        0.5,
+        "hardware curves: not collected in this run"
+        if capture is None
+        else "hardware curves: collected, not drawn yet",
+        va="center",
+    )
+    colours = [f"C{i % 10}" for i in range(len(probe.regions))]
+    for ax, panel in zip(axes[1:], panels, strict=True):
+        _draw_panel(ax, panel, probe, colours)
+    handles = [
+        Patch(facecolor=colours[i], hatch="//" if r.waiting else None, label=_label(r))
+        for i, r in enumerate(probe.regions)
+    ]
+    handles.append(Patch(facecolor="0.25", label="waiting on an async operation"))
+    handles.append(Patch(facecolor="white", edgecolor="black", label="| issue"))
+    figure.legend(handles=handles, loc="outside upper center", ncols=min(len(handles), 5))
+    figure.savefig(path, dpi=100)
+
+
+def _draw_panel(ax, panel: Panel, probe: ProbeSpec, colours: list[str]) -> None:
+    """Regions as bars (nested ones thinner, on top), waits as thin dark bars on top of
+    those, issues as ticks."""
+    bars = panel.bars
+    for level in np.unique(bars["level"]):
+        for kind in np.unique(bars["kind"][(bars["level"] == level) & (bars["kind"] >= 0)]):
+            these = bars[(bars["level"] == level) & (bars["kind"] == kind)]
+            hatch = "//" if probe.regions[kind].waiting else None
+            _bars_on_rows(ax, these, max(0.25, 0.8 - 0.2 * level), colours[kind], hatch)
+    _bars_on_rows(ax, bars[bars["kind"] < WAIT], 0.8, "0.6", None)  # CTAs on an SM
+    _bars_on_rows(ax, bars[bars["kind"] == WAIT], 0.3, "0.25", None)
+    if len(panel.ticks):
+        rows = panel.ticks["row"]
+        ax.vlines(panel.ticks["time"], rows - 0.45, rows + 0.45, colors="black", linewidth=0.5)
+    ax.set_ylim(len(panel.rows) - 0.5, -0.5)
+    step = max(1, len(panel.rows) // 24)
+    ax.set_yticks(range(0, len(panel.rows), step), panel.rows[::step], fontsize=7)
+    ax.set_xlim(*panel.span)
+    ax.set_xlabel("µs from the first warp's start")
+    ax.set_title(panel.title, loc="left", fontsize=9)
+
+
+def _bars_on_rows(ax, bars: np.ndarray, height: float, colour: str, hatch: str | None) -> None:
+    for row in np.unique(bars["row"]):
+        these = bars[bars["row"] == row]
+        ax.broken_barh(
+            list(zip(these["start"], these["end"] - these["start"], strict=True)),
+            (row - height / 2, height),
+            facecolors=colour,
+            hatch=hatch,
+            linewidth=0,
+        )
+
+
+def _label(region) -> str:
+    extra = [region.role] if region.role else []
+    extra += ["waiting"] if region.waiting else []
+    return region.name + (f" ({', '.join(extra)})" if extra else "")

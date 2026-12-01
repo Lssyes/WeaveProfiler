@@ -1,0 +1,84 @@
+"""The overview figure: which SM and CTA are shown, and what each panel holds."""
+
+import numpy as np
+import pytest
+
+from tests.unit.test_decode import PLAN, PROBE, make, two_warps
+from weaveprof import decode, export
+from weaveprof.export import Selection, figure
+
+
+def five_ctas():
+    """One warp a CTA. SM 0: CTA 0 for 100 ns. SM 1: CTAs 1 (300 ns) and 2 (100 ns)
+    at once, then CTA 3 (200 ns): busy 500 ns. SM 2: CTA 4 for 600 ns."""
+    ctas = {
+        0: (1000, 100, 0),
+        1: (1000, 300, 1),
+        2: (1000, 100, 1),
+        3: (1300, 200, 1),
+        4: (1000, 600, 2),
+    }
+    return decode.timeline_of(
+        make(
+            {
+                cta: {"t0": t0, "c0": 0, "rate": 1.0, "end": length, "sm": sm, "records": []}
+                for cta, (t0, length, sm) in ctas.items()
+            },
+            5,
+        ),
+        1,
+        PLAN,
+    )
+
+
+def test_the_sm_of_median_busy_time_and_on_it_the_cta_of_median_length_are_shown():
+    assert export.select([five_ctas()], Selection(None, None)) == Selection((1,), (3,))
+
+
+def test_what_was_asked_for_is_shown():
+    t = five_ctas()
+    assert export.select([t], Selection((2,), None)) == Selection((2,), (4,))
+    assert export.select([t], Selection(None, (0,))) == Selection((1,), (0,))
+
+
+def test_ctas_at_the_same_time_on_one_sm_get_rows_of_their_own():
+    place = figure._places(np.array([0.0, 0.0, 300.0]), np.array([300.0, 100.0, 500.0]))
+    assert list(place) == [0, 1, 0]
+    panel = figure.layout(five_ctas(), PROBE, Selection((1,), (3,)))[1]
+    assert panel.rows == ("CTA slot 0, warp 0", "CTA slot 1, warp 0")
+
+
+def test_every_sm_has_a_row_with_its_ctas():
+    panel = figure.layout(five_ctas(), PROBE, Selection((1,), (3,)))[0]
+    assert panel.rows == ("SM 0", "SM 1", "SM 2")
+    assert sorted(panel.bars["row"]) == [0, 1, 1, 1, 2]
+    assert panel.span == (0.0, 0.6)  # µs
+
+
+def test_the_sm_panel_shows_outermost_regions_and_the_cta_panel_every_level():
+    t = decode.timeline_of(two_warps(), 2, PLAN)
+    shown = export.select([t], Selection(None, None))
+    assert shown == Selection((0,), (0,))
+    every_sm, one_sm, one_cta = figure.layout(t, PROBE, shown)
+    assert one_sm.rows == ("warp 0", "warp 1") == one_cta.rows
+    regions = one_cta.bars[one_cta.bars["kind"] >= 0]
+    # load twice on warp 0; math on warp 1 with wait_data (region 2) one level inside
+    assert sorted(zip(regions["kind"], regions["row"], regions["level"], strict=True)) == [
+        (0, 0, 0),
+        (0, 0, 0),
+        (1, 1, 0),
+        (2, 1, 1),
+    ]
+    assert 2 not in one_sm.bars["kind"]  # nested: only in the enlarged CTA
+    waits = one_cta.bars[one_cta.bars["kind"] == figure.WAIT]
+    assert list(waits["row"]) == [1, 1] and list(one_cta.ticks["row"]) == [0, 0]
+    assert one_cta.ticks["time"].tolist() == [0.04, 0.09]  # µs: cycles 120 and 145
+    assert one_cta.span == (0.0, 0.2)
+
+
+def test_the_figure_is_written(tmp_path):
+    pytest.importorskip("matplotlib")
+    t = decode.timeline_of(two_warps(), 2, PLAN)
+    path = tmp_path / "overview.png"
+    figure.write([t], PROBE, None, export.select([t], Selection(None, None)), path)
+    assert path.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
