@@ -58,3 +58,24 @@ void loop_around_macro_loop(int n) {
         }
     }                                   // real_loop_end
 }
+
+void more_prefixes(int n) {
+    int y = 0;                          // more_decl
+    _Pragma("unroll")
+    for (int i = 0; i < n; i++) {       // op_pragma_for_begin
+        y += i;
+    }                                   // op_pragma_for_end
+    unroll_hint()
+    for (int i = 0; i < n; i++) {       // lower_for_begin
+        y += i;
+    }                                   // lower_for_end
+    helper(y);                          // before_note
+    /* a comment
+    NOTE
+    goes on */
+    helper(1);                          // after_note
+    const char* s = R"(
+STRING_LINE
+)";
+    helper(2);                          // after_raw
+}

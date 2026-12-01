@@ -60,12 +60,14 @@ def at(file: str, *tags: str) -> tuple[tuple[int, int], ...]:
     return tuple((line(file, pair[0]), line(file, pair[-1])) for pair in pairs)
 
 
-def test_kernel_with_its_own_probes_gets_one_scope_above_the_pragma():
+def test_kernel_scope_goes_before_the_first_statement_of_the_entry():
+    """The entry anchor is where the kernel starts, and a warp that returns
+    early is still seen: so not at the first statement that needs it."""
     f = "entry_only.cu"
     result = plan("k_entry_only", [f], [(f, "work")])
     assert result.frontend == "cuda_cpp" and len(result.sites) == 2
     (scope,) = result.scopes
-    assert shape(scope, f) == ("k_entry_only", line(f, "loop_begin-1"), True, (), 0)
+    assert shape(scope, f) == ("k_entry_only", line(f, "setup"), True, (), 0)
 
 
 def test_direct_calls_are_wrapped_and_other_kernels_left_alone():
@@ -73,7 +75,7 @@ def test_direct_calls_are_wrapped_and_other_kernels_left_alone():
     stage, kernel = plan("k_direct", [f], [(f, "stage_work")]).scopes
     assert shape(stage, f) == ("stage", line(f, "stage_work"), False, (), 2)
     calls = at(f, "call_one", "call_two_begin..call_two_end")
-    assert shape(kernel, f) == ("k_direct", line(f, "call_one"), True, calls, 0)
+    assert shape(kernel, f) == ("k_direct", line(f, "before_calls"), True, calls, 0)
 
 
 def test_chain_through_a_function_without_probes_is_followed_across_files():
@@ -142,7 +144,7 @@ def test_functions_are_found_by_name_whatever_the_spelling_of_the_call():
     assert shape(mstage, f) == ("mstage", line(f, "mstage_work"), False, (), 1)
     calls = at(f, "call_template_args", "call_template_deduced", "call_qualified",
                "call_over_int", "call_over_float", "call_member")
-    assert shape(kernel, f) == ("k_names", line(f, "call_template_args"), True, calls, 0)
+    assert shape(kernel, f) == ("k_names", line(f, "call_template_args-1"), True, calls, 0)
 
 
 @pytest.mark.parametrize("tag", ["pointer_work", "macro_work"])
@@ -220,7 +222,7 @@ def test_scope_that_would_land_on_the_line_of_the_function_brace_is_refused():
 
 @pytest.mark.parametrize(
     ("example", "function", "scope_line"),
-    [("01-gemm-v1", "wgmma_bf16_gemm", 94), ("02-gemm-v6", "kernel", 172)],
+    [("01-gemm-v1", "wgmma_bf16_gemm", 83), ("02-gemm-v6", "kernel", 143)],
 )
 def test_gemm_examples_need_one_scope_in_the_kernel(example, function, scope_line):
     declared = probe_format.load(DATA / "examples" / example, DATA / "kernels")
@@ -234,8 +236,10 @@ def test_megamoe_example_matches_the_hand_instrumented_prototype():
     """Run with WEAVEPROF_DEEPGEMM_DIR pointing at DeepGEMM commit 7292e7b.
 
     The call statements are the ones the design-stage prototype wrapped by
-    hand. The scope lines are later than the prototype's (199 and 79): the
-    rule puts a scope before the first statement that needs it.
+    hand. The scope lines of the two callees are later than the prototype's
+    (199 and 79): the rule puts a scope before the first statement that needs
+    it. The entry's goes before its first statement, one line above the
+    prototype's.
     """
     checkout = Path(os.environ["WEAVEPROF_DEEPGEMM_DIR"])
     declared = probe_format.load(DATA / "examples" / "03-megamoe", checkout)
@@ -243,6 +247,38 @@ def test_megamoe_example_matches_the_hand_instrumented_prototype():
     moe = "deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh"
     assert shape(core, moe) == (
         "sm90_fp8_mega_moe_core", 534, False, ((542, 548), (616, 622), (2181, 2187)), 1)
-    assert shape(kernel, moe) == ("sm90_fp8_mega_moe_l1_impl", 2326, True, ((2326, 2327),), 0)
+    assert shape(kernel, moe) == ("sm90_fp8_mega_moe_l1_impl", 2324, True, ((2326, 2327),), 0)
     assert shape(barrier, "deep_gemm/include/deep_gemm/comm/barrier.cuh") == (
         "nvlink_barrier", 85, False, (), 3)
+
+
+@pytest.mark.parametrize("kernel", ["k_both", "k_only"])
+def test_call_in_a_macro_line_without_semicolon_is_refused(kernel):
+    """Such a line may belong to the statement below it: nothing can follow it."""
+    f = "prefix_calls.cu"
+    (problem,) = problems(kernel, [f], [(f, "leaf_work")])
+    assert "in a macro on a line of its own" in problem.what and "leaf" in problem.what
+    tag = "in_macro_line" if kernel == "k_both" else "only_in_macro_line"
+    assert problem.measured["line"] == line(f, tag)
+
+
+@pytest.mark.parametrize(
+    ("kernel", "probe", "passing"),
+    [
+        ("k_named_probe", "in_body", "pass_body"),
+        ("k_named_call", "probed_work", "pass_calling_body"),
+    ],
+)
+def test_lambda_that_records_handed_to_a_call_by_name_is_refused(kernel, probe, passing):
+    f = "named_lambda.cu"
+    found = problems(kernel, [f], [(f, "run_work"), (f, probe)])
+    assert [p.measured.get("lambda_") for p in found] == ["body"]
+    assert found[0].measured["line"] == line(f, passing)
+    assert "given the lambda body" in found[0].what and found[0].action is Action.MOVE
+
+
+def test_lambda_that_records_but_is_called_by_the_caller_itself_is_fine():
+    f = "named_lambda.cu"
+    _, kernel = plan("k_named_called_here", [f], [(f, "run_work"), (f, "in_local_body")]).scopes
+    assert kernel.call_sites == at(f, "pass_empty")
+

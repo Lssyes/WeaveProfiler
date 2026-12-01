@@ -29,9 +29,9 @@ from weaveprof.formats.probe import FILE_NAME, ProbeSpec
 from weaveprof.formats.vocab import Action, Check
 from weaveprof.frontends.base import ProbeSite, ScopeSite
 from weaveprof.frontends.cuda_cpp.local import Illegal, Spot, check, point
-from weaveprof.frontends.cuda_cpp.tree import BLOCKS, Source
+from weaveprof.frontends.cuda_cpp.tree import BLOCKS, Source, statements
 
-_CONDITIONALS = ("preproc_if", "preproc_ifdef")
+_IF_BLOCKS = ("preproc_if", "preproc_ifdef")  # an #if, #ifdef or #ifndef with its branches
 
 
 @dataclass(frozen=True, eq=False)
@@ -43,6 +43,8 @@ class _Function:
     source: Source
     node: Node
     calls: tuple[tuple[str, Node], ...]  # calls in its body to names defined in the sources
+    # Calls in the arguments of a macro line hidden from the parser, as (name, line).
+    hidden: tuple[tuple[str, int], ...]
 
     @property
     def lines(self) -> tuple[int, int]:
@@ -63,7 +65,8 @@ def scopes(
         by_name.setdefault(function.name, []).append(function)
 
     def callees(function: _Function) -> list[_Function]:
-        return [callee for name, _ in function.calls for callee in by_name[name]]
+        names = [name for name, _ in function.calls] + [name for name, _ in function.hidden]
+        return [callee for name in names for callee in by_name[name]]
 
     entry = _entry(probe.kernel, by_name.get(probe.kernel, []))
     probed = [function for function in functions if any(map(function.holds, sites))]
@@ -86,6 +89,7 @@ def scopes(
     wanted = {function.name for function in chain}
     wrapped = {f: _wrapped(f, wanted, blame_callee, problems) for f in chain}
     problems += _probes_inside_calls(sites, wrapped)
+    problems += _lambdas_passed_to_calls(sites, wrapped, blame_callee)
     found = []
     for function in chain if not problems else []:
         try:
@@ -115,7 +119,15 @@ def _functions(sources: dict[str, Source]) -> list[_Function]:
             if name is not None and body is not None and body.type == "compound_statement":
                 found.append((name, file, source, node))
     defined = {name for name, _, _, _ in found}
-    return [_Function(*each, _calls(each[3], defined)) for each in found]
+    functions = []
+    for name, file, source, node in found:
+        first, last = source.lines(node)
+        hidden = tuple(
+            (called, line) for line, called in source.hidden_calls
+            if first <= line <= last and called in defined
+        )
+        functions.append(_Function(name, file, source, node, _calls(node, defined), hidden))
+    return functions
 
 
 def _name(node: Node | None) -> str | None:
@@ -219,6 +231,14 @@ def _wrapped(
     """Rule 13: the statements of `function` that call a function on the chain,
     each of which must stand on its own so that it can be wrapped."""
     found: list[tuple[str, Spot]] = []
+    for name, line in function.hidden:
+        if name in wanted:
+            what = (
+                f"{function.file}:{line}: the call to {name} is in a macro on a line of its own "
+                "with no semicolon: such a line may belong to the statement below it (a pragma, "
+                "an if, a for), so the call cannot be wrapped"
+            )
+            problems.append(_problem(what, blame(name), Action.MOVE, line=line, calls=name))
     for name, call in function.calls:
         if name not in wanted:
             continue
@@ -253,11 +273,76 @@ def _probes_inside_calls(
     return list(problems.values())
 
 
+def _lambdas_passed_to_calls(
+    sites: tuple[ProbeSite, ...],
+    wrapped: dict[_Function, list[tuple[str, Spot]]],
+    blame_callee: Callable[[str], str],
+) -> list[Problem]:
+    """A lambda defined earlier, holding a probe or a wrapped call, and named in
+    a wrapped statement: `auto body = [&] { ... }; run_with(n, body);`. While
+    the callee runs it may call the lambda, which records with the caller's
+    stale position, as in `_probes_inside_calls`."""
+    problems = []
+    for function, calls in wrapped.items():
+        lambdas = _named_lambdas(function)
+        inner = [s.line for s in sites if s.file == function.file] + [
+            spot.lines[0] for _, spot in calls
+        ]
+        recording = {name: lines for name, lines in lambdas.items() if _within(inner, lines)}
+        for name, spot in calls:
+            for used in _identifiers(spot.statements[0]) & recording.keys():
+                line = spot.lines[0]
+                what = (
+                    f"{function.file}:{line}: the call to {name} is given the lambda {used}, "
+                    f"which records (lines {recording[used][0]}-{recording[used][1]}); while "
+                    f"{name} runs, the lambda would write over its records"
+                )
+                inside = [s.marks[0].ref for s in sites if _within([s.line], recording[used])]
+                inner_calls = [c for c, s in calls if _within([s.lines[0]], recording[used])]
+                ref = inside[0] if inside else blame_callee(inner_calls[0])
+                problems.append(_problem(what, ref, Action.MOVE, line=line, lambda_=used))
+    return problems
+
+
+def _named_lambdas(function: _Function) -> dict[str, tuple[int, int]]:
+    """Lambdas in a function that are given a name: `auto body = [&] {...};`."""
+    found = {}
+    stack = [function.node.child_by_field_name("body")]
+    while stack:
+        node = stack.pop()
+        stack.extend(node.children)
+        value = node.child_by_field_name("value")
+        name = node.child_by_field_name("declarator")
+        if node.type == "init_declarator" and value is not None and name is not None:
+            if value.type == "lambda_expression" and name.type == "identifier":
+                found[name.text.decode()] = function.source.lines(value)
+    return found
+
+
+def _identifiers(node: Node) -> set[str]:
+    found, stack = set(), [node]
+    while stack:
+        current = stack.pop()
+        stack.extend(current.children)
+        if current.type == "identifier":
+            found.add(current.text.decode())
+    return found
+
+
+def _within(lines: list[int], span: tuple[int, int]) -> bool:
+    return any(span[0] <= line <= span[1] for line in lines)
+
+
 def _own_statement(call: Node, source: Source) -> Spot:
     """The statement a call is in, if that statement is the call and little else."""
     statement = call
     while statement.parent.type not in BLOCKS:
         statement = statement.parent
+    if statement.start_byte in source.prefix_calls:
+        raise Illegal(
+            "is in a macro on a line of its own with no semicolon: such a line may belong to "
+            "the statement below it (a pragma, an if, a for), so nothing can be put after it"
+        )
     if statement.type not in ("expression_statement", "declaration"):
         raise Illegal("is part of a larger statement: a condition, a return, a loop without braces")
     try:
@@ -297,7 +382,7 @@ def _scope(
     return ScopeSite(
         function=function.name,
         file=function.file,
-        line=_scope_line(function, needs),
+        line=_entry_line(function, needs) if is_entry else _scope_line(function, needs),
         is_kernel_entry=is_entry,
         call_sites=call_sites,
         lines=function.lines,
@@ -306,45 +391,67 @@ def _scope(
 
 
 def _scope_line(function: _Function, needs: list[int]) -> int:
-    """Rule 12: before the first statement of the function body that holds a
-    probe or a wrapped call.
+    """Rule 12, for a function other than the entry: before the first
+    statement of the function body that holds a probe or a wrapped call.
 
     When that statement is an `#if` and one of its branches holds everything
     that needs the scope object, the object goes inside that branch: bodies
     wrapped whole in an `#if` are common, and a scope object that lives
-    through all the set-up code keeps a register busy for nothing.
+    through all the set-up code keeps a register busy for nothing. Placing it
+    late costs nothing here: before it there is nothing to record.
     """
     source, block = function.source, function.node.child_by_field_name("body")
     while True:
-        first = next(s for s in _statements(block) if _holds_any(s, needs, source))
-        branches = [first]
-        while first.type in _CONDITIONALS and branches[-1].child_by_field_name("alternative"):
-            branches.append(branches[-1].child_by_field_name("alternative"))
-        inside = [
-            branch
-            for branch in branches
-            if all(any(_holds_any(s, [n], source) for s in _statements(branch)) for n in needs)
-        ]
-        if first.type in _CONDITIONALS and inside:
-            block = inside[0]
-            continue
-        line = source.lines(first)[0]
-        if source.span(line, line).code_start != first.start_byte:
-            raise Illegal(
-                "the first statement that needs the scope object shares its line with other code",
-                line=line,
-            )
-        _can_insert(source, source.lifted(line))
-        return source.lifted(line)
+        first = next((s for s in statements(block) if _holds_any(s, needs, source)), None)
+        if first is None:
+            raise Illegal("found no statement in the function that holds a probe or a call")
+        inside = _branch_holding(first, needs, source)
+        if inside is None:
+            return _line_before(first, source)
+        block = inside
 
 
-def _statements(block: Node) -> list[Node]:
-    """The statements in sequence in a block: not its braces, directives or condition."""
-    return [
-        child
-        for index, child in enumerate(block.children)
-        if child.is_named and child.type != "comment" and block.field_name_for_child(index) is None
-    ]
+def _entry_line(function: _Function, needs: list[int]) -> int:
+    """Where the scope object of the kernel's entry function goes: before the
+    first statement of its body, so that the entry anchor is where the kernel
+    starts and a warp that returns early is still seen. When the whole body is
+    one `#if`, before the first statement of the branch with the probes."""
+    source, block = function.source, function.node.child_by_field_name("body")
+    while True:
+        found = statements(block)
+        if not found:
+            raise Illegal("the entry function has an empty body")
+        inside = _branch_holding(found[0], needs, source) if len(found) == 1 else None
+        if inside is None:
+            return _line_before(found[0], source)
+        block = inside
+
+
+def _branch_holding(node: Node, lines: list[int], source: Source) -> Node | None:
+    """If `node` is an `#if` and one of its branches holds every one of `lines`,
+    that branch. The scope object can go inside it only then: it is destroyed
+    where the branch ends."""
+    if node.type not in _IF_BLOCKS:
+        return None
+    branches = [node]
+    while branches[-1].child_by_field_name("alternative"):
+        branches.append(branches[-1].child_by_field_name("alternative"))
+    for branch in branches:
+        if all(any(_holds_any(s, [n], source) for s in statements(branch)) for n in lines):
+            return branch
+    return None
+
+
+def _line_before(statement: Node, source: Source) -> int:
+    """The line a scope object goes before, in front of `statement`."""
+    line = source.lines(statement)[0]
+    if source.span(line, line).code_start != statement.start_byte:
+        raise Illegal(
+            "the first statement that needs the scope object shares its line with other code",
+            line=line,
+        )
+    _can_insert(source, source.lifted(line))
+    return source.lifted(line)
 
 
 def _holds_any(node: Node, lines: list[int], source: Source) -> bool:
