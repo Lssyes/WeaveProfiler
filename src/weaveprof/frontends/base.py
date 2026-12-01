@@ -89,6 +89,9 @@ class InjectionPlan:
     frontend: str
     sites: tuple[ProbeSite, ...]
     scopes: tuple[ScopeSite, ...]
+    # Every file something goes into, as it was planned against (`raw`): the
+    # copy is always written from these, however often it is written.
+    originals: dict[str, bytes]
 
 
 @dataclass(frozen=True)
@@ -119,6 +122,10 @@ class Frontend(Protocol):
 
     def write(self, plan: InjectionPlan, copy_dir: Path, constants: RecorderConstants) -> None:
         """Write the instrumented files into the copy (Spec 4.1 item 1)."""
+
+    def pasted_header(self) -> str:
+        """Text `write` pastes unchanged into every instrumented file, whatever
+        the constants; injected.diff shows it as one line. Empty if none."""
 
     def run_env(self, constants: RecorderConstants) -> dict[str, str]:
         """Environment the instrumented run needs.
