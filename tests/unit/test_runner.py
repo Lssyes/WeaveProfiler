@@ -340,6 +340,29 @@ def test_a_large_log_is_searched_in_pieces_and_saved_buffers_are_not(tmp_path, m
     assert runner.leaked([log, records], environ) == ("LOG_TOKEN",)
 
 
+H20_SECRET_NAMES = (  # names only: found on H20 in nsys's report (review-18, c05)
+    "ACCESS_KEY",
+    "ALIYUN_API_KEY",
+    "DASHSCOPE_API_KEY",
+    "ENCODED_ODPS_ACCESS_KEY",
+    "META_PASSWORD",
+    "NEBULA_ENCODE_ACCESS_PRIVATE_KEY",
+    "OPENLM_TOKEN",
+    "QWEN_API_KEY",
+)
+
+
+@pytest.mark.parametrize("name", H20_SECRET_NAMES)
+def test_the_secret_names_seen_on_h20_are_known_and_kept_out(tmp_path, name):
+    """Every name nsys's report held values for on H20: searched for by value, and kept
+    out of the program's environment."""
+    assert runner.SECRET_NAME.search(name)
+    assert not runner._allowed(name)
+    report = tmp_path / "collect.nsys-rep"
+    report.write_bytes(b"\x00junk" + b"fake-value-for-the-test" + b"\x00")
+    assert runner.leaked([report], {name: "fake-value-for-the-test"}) == (name,)
+
+
 def test_xauthority_is_a_path_not_a_secret(tmp_path):
     log = tmp_path / "run.log"
     log.write_text("display auth in /home/me/.Xauthority\n")
