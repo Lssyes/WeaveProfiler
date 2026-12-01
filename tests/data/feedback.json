@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "code": 1,
+  "problems": [
+    {
+      "check": "input",
+      "what": "other.cu is used here but is not listed in sources",
+      "measured": {},
+      "where": "probe.json:/regions/0/file",
+      "action": "add_source",
+      "to": {"file": "other.cu"},
+      "who": "agent"
+    }
+  ],
+  "next": "Fix probe.json and call again."
+}

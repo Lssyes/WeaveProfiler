@@ -1,0 +1,34 @@
+{
+  "kernel": "sm90_fp8_mega_moe_l1_impl",
+  "sources": {
+    "deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh": "sha256:8dc6b617a200fbffb2cf8d6b9da142048a175f9b9f19135d758959b6d59b8f40",
+    "deep_gemm/include/deep_gemm/comm/barrier.cuh": "sha256:115b9ee877fa9803dee8a7e0a2b9d0fe133be6cfff38a8bd5ac6d252f6ac3eca"
+  },
+  "regions": [
+    {"name": "count_and_scatter", "file": "deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh", "lines": [570, 591]},
+    {"name": "grid_sync",         "file": "deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh", "lines": [593, 598],   "waiting": true},
+    {"name": "wait_other_gpus",   "file": "deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh", "lines": [616, 622],   "waiting": true},
+    {"name": "signal_wait",       "file": "deep_gemm/include/deep_gemm/comm/barrier.cuh",            "lines": [97, 115],    "waiting": true},
+    {"name": "pull_tokens",       "file": "deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh", "lines": [714, 761]},
+    {"name": "wait_pool_ready",   "file": "deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh", "lines": [787, 793],   "waiting": true},
+    {"name": "wait_stage_free",   "file": "deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh", "lines": [795, 795],   "role": "loader_a", "waiting": true},
+    {"name": "wait_stage_free",   "file": "deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh", "lines": [867, 867],   "role": "loader_b", "waiting": true},
+    {"name": "gemm1",             "file": "deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh", "lines": [1117, 1129]},
+    {"name": "swiglu_quantize",   "file": "deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh", "lines": [1796, 1951]},
+    {"name": "store",             "file": "deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh", "lines": [1963, 1975]}
+  ],
+  "async": [
+    {
+      "name": "load_a",
+      "issue": {"file": "deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh", "line": 797},
+      "wait":  [{"file": "deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh", "line": 984}],
+      "slot": "stage_idx"
+    },
+    {
+      "name": "load_b",
+      "issue": {"file": "deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh", "line": 869},
+      "wait":  [{"file": "deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe.cuh", "line": 984}],
+      "slot": "stage_idx"
+    }
+  ]
+}

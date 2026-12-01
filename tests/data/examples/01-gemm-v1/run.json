@@ -1,0 +1,3 @@
+{
+  "build": ["nvcc --shared -Xcompiler -fPIC -gencode arch=compute_90a,code=sm_90a -O3 matmul-v1.cu -o gemm_v1.so"]
+}
