@@ -10,17 +10,41 @@ Each record gets its fields from the change that first produces one.
 """
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 
 @dataclass(frozen=True)
 class RunPlan:
-    """What one run of the program under test does inside the helper library (UI 1.5)."""
+    """What one run of the program under test does inside the helper library (UI 1.5).
+
+    The runner writes it, with where to write, into the file the helper reads.
+    """
+
+    calls: int  # how many times `call` is called
+    save_outputs: tuple[int, ...] = ()  # after which calls the outputs are saved, counted from 1
+    record_call: int | None = None  # after which call the record buffer is saved
+    mark_call: int | None = None  # around which call the collector's markers go
+    buffer_bytes: int | None = None  # size of the record buffer; None for the original build
 
 
 @dataclass(frozen=True)
 class RunOutcome:
-    """What one run of the program under test left behind."""
+    """What one run of the program under test left behind.
+
+    `processes` holds only the result.json files that were written. The helper
+    writes none when it fails before starting (a second wp.run, a bad output
+    name, no plan): no process at all is a failed run, and run.log says why.
+    """
+
+    exit_code: int | None  # of the whole command, `wrap` included; None if it was killed
+    started: bool  # whether the tested program started at all (`wrap` may have stopped first)
+    timed_out: bool  # killed for running longer than run.json's timeout_s
+    queued_s: float  # from starting the command until the tested program started
+    ran_s: float  # from then until it ended
+    processes: tuple[dict, ...]  # what each tested process reported (the helper's result.json)
+    log: Path  # everything the command wrote, `wrap` included
+    leaked: tuple[str, ...]  # names of environment variables whose values turned up in the files
 
 
 @dataclass(frozen=True)
@@ -39,7 +63,11 @@ class Timeline:
 
     warps_per_cta: int
     # One row per warp that opened: segment, cta, warp, sm, start, end (ns),
-    # closed (it wrote its exit anchor), lost (records that did not fit).
+    # closed (it wrote its exit anchor), lost (records that did not fit),
+    # records (its probes' records), launches (of the kernel it saw), and the
+    # header's flags unwrapped and stale (UI appendix 29, 30),
+    # start_cycles (its entry cycle count), rate (ns per cycle) and rate_from
+    # (where the rate came from: decode.RATE_OWN, RATE_SM_FIT, RATE_OTHERS, RATE_NONE).
     warps: Any
     # Per declaration of probe.json, by its pointer ("/regions/3",
     # "/async/0/wait/1"): one row per execution: segment, start, end (ns),
@@ -54,3 +82,15 @@ class Timeline:
     unpaired: dict[str, int]  # per declaration: begins or ends that did not pair up
     out_of_order: int  # records whose time is before the one before them in the same warp
     unknown_tags: int  # probe records whose id is not in the plan (a damaged or wrong build)
+    # Per async operation ("/async/0"): waits with no issue to pair with.
+    waits_without_issue: dict[str, int]
+    # The tags of the first record that is earlier than the one before it, and of that one.
+    first_out_of_order: tuple[int, int] | None
+    # Per async operation: issues on a slot of a CTA that follow another issue on that
+    # slot with no wait on it ending in between. Meaningful only when `slot` is declared.
+    back_to_back_issues: dict[str, int]
+    # The recorded launch's grid and block size, as the recorder wrote them (zeros if it
+    # did not), and how many segments the build mapped: compared with the constants.
+    grid: tuple[int, int, int]
+    block: tuple[int, int, int]
+    n_segments: int

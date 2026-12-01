@@ -13,8 +13,17 @@ adding a function (Spec 9).
 How records become times: each warp's records carry its SM's cycle counter;
 its entry and exit anchors carry both the cycle counter and the global
 timer, so each warp gets its own straight line from cycles to nanoseconds.
-A warp without an exit anchor (its segment filled up, or the kernel stopped
-it) uses the median rate of the others.
+Where the rate (ns per cycle) of a warp comes from, in this order:
+1. its own two anchors;
+2. without an exit anchor (its segment filled up, or the kernel stopped it):
+   the warps of one SM read one cycle counter, so the entry anchors of all
+   warps that started on its SM lie on one line, and its slope is the rate.
+   Only with at least three of them, spread over at least 10 us (the global
+   timer measured moved in 32 ns steps);
+3. otherwise the median of the warps that got one of the two above, and the
+   warp is counted as having an unreliable rate;
+4. nothing measured at all: 1 ns per cycle, said as such.
+Each warp keeps where its rate came from (`rate_from`); the summary counts them.
 
 How a region pairs up: in one warp, a begin and the end right after it make
 one execution. Anything else (a begin with no end, two begins in a row) is
@@ -47,8 +56,19 @@ WARP = np.dtype(
         ("end", "<f8"),
         ("closed", "?"),
         ("lost", "<i8"),
+        ("records", "<i8"),
+        ("launches", "<i8"),
+        ("unwrapped", "?"),
+        ("stale", "?"),
+        ("start_cycles", "<i8"),
+        ("rate", "<f8"),
+        ("rate_from", "<i1"),
     ]
 )
+# Where a warp's rate came from (see the module's description).
+RATE_OWN, RATE_SM_FIT, RATE_OTHERS, RATE_NONE = 0, 1, 2, 3
+_FIT_MIN_WARPS = 3
+_FIT_MIN_SPAN_NS = 10_000.0
 SPAN = np.dtype(
     [("segment", "<i8"), ("start", "<f8"), ("end", "<f8"), ("slot", "<u4"), ("parent", "<i8")]
 )
@@ -95,9 +115,8 @@ def timeline_of(buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan)
     t1 = np.where(closed, flat["clock"][last - 1].astype(np.int64) - origin, 0).astype(np.float64)
     c0 = flat["clock"][base + 2].astype(np.int64)
     c1 = np.where(closed, flat["clock"][last], 0).astype(np.int64)
-    good = closed & (c1 > c0)
-    rate = np.full(len(opened), np.median((t1 - t0)[good] / (c1 - c0)[good]) if good.any() else 1.0)
-    rate[good] = (t1 - t0)[good] / (c1 - c0)[good]
+    sm = flat["aux"][base + 1].astype(np.int64)
+    rate, rate_from = _rates(closed, t0, t1, c0, c1, sm)
     # The probes' records, all warps after one another, in each warp's order.
     stop = np.where(closed, count - 2, count)
     lengths = np.maximum(stop - _FIRST, 0)
@@ -108,15 +127,21 @@ def timeline_of(buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan)
     time = t0[row] + (cycles - c0[row]) * rate[row]
     tags = chosen["tag"]
     same = row[1:] == row[:-1]
-    out_of_order = int(((np.diff(cycles) < 0) & same).sum())
+    backwards = np.nonzero((np.diff(cycles) < 0) & same)[0]
+    first_out_of_order = (
+        (int(tags[backwards[0]]), int(tags[backwards[0] + 1])) if len(backwards) else None
+    )
     warps = np.zeros(len(opened), WARP)
     warps["segment"] = opened
     warps["cta"], warps["warp"] = opened // warps_per_cta, opened % warps_per_cta
-    warps["sm"] = flat["aux"][base + 1]
+    warps["sm"] = sm
     warps["start"] = t0
     end_cycles = np.where(closed, c1, flat["clock"][last].astype(np.int64))
     warps["end"] = np.where(closed, t1, t0 + (end_cycles - c0) * rate)
-    warps["closed"], warps["lost"] = closed, buffer.lost[opened]
+    warps["closed"], warps["lost"], warps["records"] = closed, buffer.lost[opened], lengths
+    warps["launches"] = buffer.launches[opened]
+    warps["unwrapped"], warps["stale"] = buffer.unwrapped[opened], buffer.stale[opened]
+    warps["start_cycles"], warps["rate"], warps["rate_from"] = c0, rate, rate_from
 
     tag_of = {
         (mark.ref, mark.kind): site.id | (0 if site.before else END)
@@ -149,9 +174,98 @@ def timeline_of(buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan)
             issue["segment"], issue["time"] = opened[row[hit]], time[hit]
             issue["slot"] = chosen["aux"][hit]
             issues[ref.rsplit("/", 1)[0]] = issue
+    waits_without_issue, back_to_back = {}, {}
+    for op in sorted({ref.split("/wait/")[0] for ref in spans if "/wait/" in ref} | set(issues)):
+        waits, issue = _waits_of(spans, op), issues.get(op, np.zeros(0, ISSUE))
+        waits_without_issue[op] = int(_beyond_issues(waits, issue, warps_per_cta).sum())
+        back_to_back[op] = _back_to_back(issue, waits, warps_per_cta)
     return Timeline(
-        warps_per_cta, warps, spans, table, tuple(refs), issues, unpaired, out_of_order, unknown
+        warps_per_cta,
+        warps,
+        spans,
+        table,
+        tuple(refs),
+        issues,
+        unpaired,
+        len(backwards),
+        unknown,
+        waits_without_issue,
+        first_out_of_order,
+        back_to_back,
+        buffer.grid,
+        buffer.block,
+        len(buffer.state),
     )
+
+
+def _waits_of(spans: dict[str, np.ndarray], op: str) -> np.ndarray:
+    """All waits on one async operation, from all its wait points, in time order in each warp."""
+    found = [span for ref, span in spans.items() if ref.startswith(op + "/wait/")]
+    waits = np.concatenate(found) if found else np.zeros(0, SPAN)
+    return waits[np.lexsort((waits["start"], waits["segment"]))]
+
+
+def _beyond_issues(waits: np.ndarray, issue: np.ndarray, warps_per_cta: int) -> np.ndarray:
+    """Which waits have no issue to pair with: a warp's k-th wait on slot s, when its
+    CTA issued fewer than k on s. `waits` in time order within each warp."""
+    issued = _counts(
+        _key(issue["segment"] // warps_per_cta, issue["slot"]),
+        _key(waits["segment"] // warps_per_cta, waits["slot"]),
+    )
+    return _rank_within(_key(waits["segment"], waits["slot"])) >= issued
+
+
+def _back_to_back(issue: np.ndarray, waits: np.ndarray, warps_per_cta: int) -> int:
+    """Issues on a slot of a CTA that come right after another issue on that slot, with
+    no wait on it ending in between. A slot is refilled only once it was waited for, so
+    with a declared `slot` this is an issue point that runs more often than the slot is
+    filled. Issue and wait times are on different warps' lines: a wait ending at the
+    very time of the issue counts as before it."""
+    cta = np.concatenate([issue["segment"], waits["segment"]]) // warps_per_cta
+    slot = np.concatenate([issue["slot"], waits["slot"]]).astype(np.int64)
+    time = np.concatenate([issue["time"], waits["end"]])
+    is_issue = np.concatenate([np.ones(len(issue), bool), np.zeros(len(waits), bool)])
+    order = np.lexsort((is_issue, time, slot, cta))
+    kind, cta, slot = is_issue[order], cta[order], slot[order]
+    same = (cta[1:] == cta[:-1]) & (slot[1:] == slot[:-1])
+    return int((kind[1:] & kind[:-1] & same).sum())
+
+
+def _rates(closed, t0, t1, c0, c1, sm) -> tuple[np.ndarray, np.ndarray]:
+    """Each warp's ns per cycle and where it came from (see the module's description)."""
+    rate = np.full(len(t0), 1.0)
+    rate_from = np.full(len(t0), RATE_NONE, np.int8)
+    own = closed & (c1 > c0)
+    rate[own] = (t1 - t0)[own] / (c1 - c0)[own]
+    rate_from[own] = RATE_OWN
+    fit, reliable = _sm_rates(sm, t0, c0)
+    use = ~own & reliable
+    rate[use], rate_from[use] = fit[use], RATE_SM_FIT
+    known = rate_from <= RATE_SM_FIT
+    if known.any() and (~known).any():
+        rate[~known], rate_from[~known] = np.median(rate[known]), RATE_OTHERS
+    return rate, rate_from
+
+
+def _sm_rates(sm: np.ndarray, t: np.ndarray, c: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per warp: the slope of its SM's line through the entry anchors of all warps that
+    started there (global time in ns against cycles), and whether there were enough of
+    them, far enough apart, to trust it."""
+    if not len(sm):
+        return np.zeros(0), np.zeros(0, bool)
+    ids, at = np.unique(sm, return_inverse=True)
+    at = at.ravel()
+    n = np.bincount(at).astype(float)
+    c = c.astype(float)
+    dc = c - (np.bincount(at, c) / n)[at]
+    dt = t - (np.bincount(at, t) / n)[at]
+    sxx, sxy = np.bincount(at, dc * dc), np.bincount(at, dc * dt)
+    slope = np.divide(sxy, sxx, out=np.full(len(ids), np.nan), where=sxx > 0)
+    low, high = np.full(len(ids), np.inf), np.full(len(ids), -np.inf)
+    np.minimum.at(low, at, t)
+    np.maximum.at(high, at, t)
+    reliable = (n >= _FIT_MIN_WARPS) & (high - low >= _FIT_MIN_SPAN_NS) & (slope > 0)
+    return slope[at], reliable[at]
 
 
 def _record_count(buffer: records.Buffer, opened: np.ndarray) -> np.ndarray:
@@ -289,6 +403,19 @@ def _kernel_window(facts: _Facts) -> list[float]:
     """From the earliest entry anchor to the latest exit, on the global timer."""
     end = facts.timeline.warps["end"]
     return [0.0, round(float(end.max()) / 1e3, 3) if len(end) else 0.0]
+
+
+def _rate_rows(facts: _Facts) -> dict:
+    """How each warp's cycles became ns: the median rate, and how many warps got their
+    rate from each source. Warps of the last two sources have an unreliable time line."""
+    w = facts.timeline.warps
+    measured = w["rate_from"] <= RATE_OTHERS
+    names = ("own_anchors", "sm_fit", "other_warps", "none")
+    return {
+        "ns_per_cycle": round(float(np.median(w["rate"][measured])), 4) if measured.any() else None,
+        "warps_by_source": {n: int((w["rate_from"] == i).sum()) for i, n in enumerate(names)},
+        "unreliable_warps": int((w["rate_from"] >= RATE_OTHERS).sum()),
+    }
 
 
 def _group_rows(facts: _Facts) -> list[dict]:
@@ -447,10 +574,7 @@ def _consumer(facts: _Facts, group: str, waits: np.ndarray, issue: np.ndarray, r
     waits = waits[np.lexsort((waits["start"], waits["segment"]))]
     cta = waits["segment"] // t.warps_per_cta
     issue_cta = issue["segment"] // t.warps_per_cta
-    # Issues of this slot in this CTA; waits on it before this one in this warp.
-    issued = _counts(_key(issue_cta, issue["slot"]), _key(cta, waits["slot"]))
-    rank = _rank_within(_key(waits["segment"], waits["slot"]))
-    unpaired = int((rank >= issued).sum())
+    unpaired = int(_beyond_issues(waits, issue, t.warps_per_cta).sum())
     # In flight at a wait: issues in its CTA so far, minus waits before it in this warp.
     so_far = _count_before(issue_cta, issue["time"], cta, waits["start"])
     in_flight = so_far - _rank_within(waits["segment"])
@@ -562,6 +686,7 @@ def _starts(keys: np.ndarray) -> np.ndarray:
 
 METRICS: dict[str, Callable[[_Facts], Any]] = {
     "kernel_window_us": _kernel_window,
+    "rates": _rate_rows,
     "groups": _group_rows,
     "phases": _phase_rows,
     "async": _async_rows,
