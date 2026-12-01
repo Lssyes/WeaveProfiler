@@ -230,8 +230,9 @@ def _draw_panel(ax, panel: Panel, probe: ProbeSpec, colours: list[str]) -> None:
     _bars_on_rows(ax, bars[bars["kind"] < WAIT], 0.8, "0.6", None)  # CTAs on an SM
     _bars_on_rows(ax, bars[bars["kind"] == WAIT], 0.3, "0.25", None)
     if len(panel.ticks):
+        # In a strip along the top of the row: thousands of issues must not hide the bars.
         rows = panel.ticks["row"]
-        ax.vlines(panel.ticks["time"], rows - 0.45, rows + 0.45, colors="black", linewidth=0.5)
+        ax.vlines(panel.ticks["time"], rows - 0.5, rows - 0.3, colors="black", linewidth=0.5)
     ax.set_ylim(len(panel.rows) - 0.5, -0.5)
     step = max(1, len(panel.rows) // 24)
     ax.set_yticks(range(0, len(panel.rows), step), panel.rows[::step], fontsize=7)
