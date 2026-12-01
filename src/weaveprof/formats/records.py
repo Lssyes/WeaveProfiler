@@ -1,6 +1,6 @@
 """The record buffer: what the recorder writes on the device, as the host reads it back.
 
-Responsible for: the layout of the buffer (slots, their headers, records,
+Responsible for: the layout of the buffer (segments, their headers, records,
 tags) and splitting a buffer read back from one GPU into those parts.
 Not responsible for: what the records add up to (decode); getting the
 buffer from the device (runonce).
@@ -8,17 +8,29 @@ buffer from the device (runonce).
 The layout is the recorder's: the constants here mirror those in its header,
 and a test compares the two.
 
-    slot s           starts at byte s * 16 * 2**slot_log2; one per warp
-      record 0       the header: four u32: state and flags, count, launches, lost
-      record 1..     16 bytes each: u64 clock, u32 tag, u32 aux
-    after the slots  six u32: grid x y z, block x y z
+    segment s            starts at byte s * 16 * 2**segment_log2; one per warp
+      record 0           the header: four u32: state and flags, count, launches, lost
+      record 1..         16 bytes each: u64 clock, u32 tag, u32 aux
+    after the segments   six u32: grid x y z, block x y z
+
+What the header asks of whoever builds and reads the buffer (written out at
+the top of wp_recorder.cuh):
+
+- a segment of 2**segment_log2 records holds at most 2**segment_log2 - 1 of
+  them, its header included, so 2**segment_log2 must be at least the count of
+  the counting build plus one;
+- a probe's id, without TAG_END, is below TAG_CLOSE (0x0800_0000): the bits
+  above are the recorder's own tags;
+- `grid` and `block` are the size of the recorded launch: compare them with
+  the constants of the build, or warps that were not counted, or two warps
+  sharing a segment, go unnoticed.
 """
 
 from dataclasses import dataclass
 
 import numpy as np
 
-BASE = 0x6000_0000_0000  # device address of slot 0
+BASE = 0x6000_0000_0000  # device address of segment 0
 
 RECORD = np.dtype([("clock", "<u8"), ("tag", "<u4"), ("aux", "<u4")])
 
@@ -36,32 +48,32 @@ TAG_CLOCK = 0x1000_0000  # follows each anchor: the cycle counter at that moment
 _INFO_WORDS = 6
 
 
-def buffer_bytes(slot_log2: int, n_slots: int) -> int:
-    """How much the host maps: the slots, then the grid and block size."""
-    return (n_slots * 16 << slot_log2) + 4 * _INFO_WORDS
+def buffer_bytes(segment_log2: int, n_segments: int) -> int:
+    """How much the host maps: the segments, then the grid and block size."""
+    return (n_segments * 16 << segment_log2) + 4 * _INFO_WORDS
 
 
 @dataclass(frozen=True)
 class Buffer:
-    """One GPU's buffer after a run, by slot."""
+    """One GPU's buffer after a run, by segment."""
 
-    state: np.ndarray  # per slot: STATE_OPEN, STATE_CLOSED, or 0 if never opened
-    unwrapped: np.ndarray  # per slot: a call to a function with probes was not wrapped
-    stale: np.ndarray  # per slot: a caller wrote while a callee held its cursor
-    count: np.ndarray  # per slot: records in the slot, the header included
-    launches: np.ndarray  # per slot: launches of the kernel this warp saw
-    lost: np.ndarray  # per slot: records that did not fit
-    records: np.ndarray  # [slot, index] of RECORD; index 0 is the header's place
+    state: np.ndarray  # per segment: STATE_OPEN, STATE_CLOSED, or 0 if never opened
+    unwrapped: np.ndarray  # per segment: a call to a function with probes was not wrapped
+    stale: np.ndarray  # per segment: a caller wrote while a callee held its cursor
+    count: np.ndarray  # per segment: records in the segment, the header included
+    launches: np.ndarray  # per segment: launches of the kernel this warp saw
+    lost: np.ndarray  # per segment: records that did not fit
+    records: np.ndarray  # [segment, index] of RECORD; index 0 is the header's place
     grid: tuple[int, int, int]
     block: tuple[int, int, int]
 
 
-def split(raw: bytes, slot_log2: int, n_slots: int) -> Buffer:
+def split(raw: bytes, segment_log2: int, n_segments: int) -> Buffer:
     """Take apart a buffer read back from the device. In the counting build
-    `slot_log2` is 0: a slot is its header alone."""
-    size = buffer_bytes(slot_log2, n_slots)
-    slots = np.frombuffer(raw, dtype=np.uint8, count=size - 4 * _INFO_WORDS)
-    headers = slots.reshape(n_slots, -1)[:, :16].copy().view("<u4")
+    `segment_log2` is 0: a segment is its header alone."""
+    size = buffer_bytes(segment_log2, n_segments)
+    segments = np.frombuffer(raw, dtype=np.uint8, count=size - 4 * _INFO_WORDS)
+    headers = segments.reshape(n_segments, -1)[:, :16].copy().view("<u4")
     info = np.frombuffer(raw, dtype="<u4", count=_INFO_WORDS, offset=size - 4 * _INFO_WORDS)
     return Buffer(
         state=headers[:, 0] & (STATE_OPEN | STATE_CLOSED),
@@ -70,7 +82,7 @@ def split(raw: bytes, slot_log2: int, n_slots: int) -> Buffer:
         count=headers[:, 1] & ~np.uint32(HANDED),
         launches=headers[:, 2],
         lost=headers[:, 3],
-        records=slots.view(RECORD).reshape(n_slots, 1 << slot_log2),
+        records=segments.view(RECORD).reshape(n_segments, 1 << segment_log2),
         grid=tuple(int(n) for n in info[0:3]),
         block=tuple(int(n) for n in info[3:6]),
     )

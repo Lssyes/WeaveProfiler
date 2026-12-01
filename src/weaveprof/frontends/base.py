@@ -100,9 +100,9 @@ class RecorderConstants:
     """
 
     counting: bool  # true: probes only count, nothing is recorded
-    n_slots: int  # slots the host maps, one per warp; an upper bound in the counting build
+    n_segments: int  # segments the host maps, one per warp; an upper bound in the counting build
     launch: int  # which launch of the kernel records, counted from 0
-    slot_log2: int  # a slot holds 2 ** slot_log2 records; not used by the counting build
+    segment_log2: int  # a segment holds 2 ** segment_log2 records; not used by the counting build
     warps_per_cta: int  # not used by the counting build, which reads it off the block size
 
 

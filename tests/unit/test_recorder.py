@@ -5,6 +5,7 @@ are in the description of the change that added it.
 """
 
 import re
+from dataclasses import asdict
 
 import numpy as np
 
@@ -12,8 +13,12 @@ from weaveprof.formats import records
 from weaveprof.frontends.base import RecorderConstants
 from weaveprof.recorders import cuda_cpp
 
-FINAL = RecorderConstants(counting=False, n_slots=936, launch=0, slot_log2=15, warps_per_cta=12)
-COUNTING = RecorderConstants(counting=True, n_slots=4096, launch=1, slot_log2=0, warps_per_cta=0)
+FINAL = RecorderConstants(
+    counting=False, n_segments=936, launch=0, segment_log2=15, warps_per_cta=12
+)
+COUNTING = RecorderConstants(
+    counting=True, n_segments=4096, launch=1, segment_log2=0, warps_per_cta=0
+)
 
 
 def defines(text: str) -> dict[str, int]:
@@ -22,7 +27,7 @@ def defines(text: str) -> dict[str, int]:
 
 
 def test_header_and_python_agree_on_the_layout():
-    header = defines(cuda_cpp.text(FINAL))
+    header = defines(cuda_cpp.text(**asdict(FINAL)))
     assert header["WP_BASE"] == records.BASE
     assert header["WP_LOST_WORD"] == records.BASE + 12
     assert header["WP_STATE_OPEN"] == records.STATE_OPEN
@@ -37,41 +42,42 @@ def test_header_and_python_agree_on_the_layout():
 
 
 def test_final_build_spells_out_the_literals_the_assembly_needs():
-    header = defines(cuda_cpp.text(FINAL))
-    assert header["WP_NSLOTS"] == 936 and header["WP_LAUNCH"] == 0
-    assert header["WP_SLOT_LOG2"] == 15 and header["WP_WARPS_PER_CTA"] == 12
-    assert header["WP_SLOT_MASK"] == 2**15 - 1 and header["WP_SLOT_BYTES"] == 16 * 2**15
+    header = defines(cuda_cpp.text(**asdict(FINAL)))
+    assert header["WP_NSEGMENTS"] == 936 and header["WP_LAUNCH"] == 0
+    assert header["WP_SEGMENT_LOG2"] == 15 and header["WP_WARPS_PER_CTA"] == 12
+    assert header["WP_SEGMENT_MASK"] == 2**15 - 1 and header["WP_SEGMENT_BYTES"] == 16 * 2**15
     assert "WP_COUNT_ONLY" not in header
 
 
 def test_counting_build_defines_only_what_it_uses():
-    text = cuda_cpp.text(COUNTING)
+    text = cuda_cpp.text(**asdict(COUNTING))
     constants = text[: text.index("// The WeaveProfiler recorder")]
-    assert defines(constants) == {"WP_NSLOTS": 4096, "WP_LAUNCH": 1, "WP_COUNT_ONLY": 1}
+    assert defines(constants) == {"WP_NSEGMENTS": 4096, "WP_LAUNCH": 1, "WP_COUNT_ONLY": 1}
 
 
 def test_text_is_the_constants_then_the_header_unchanged():
-    text = cuda_cpp.text(FINAL)
+    text = cuda_cpp.text(**asdict(FINAL))
     start = text.index("// The WeaveProfiler recorder")
-    assert text[start:] == cuda_cpp.text(COUNTING)[cuda_cpp.text(COUNTING).index("// The Weave") :]
+    counting = cuda_cpp.text(**asdict(COUNTING))
+    assert text[start:] == counting[counting.index("// The Weave") :]
     assert text.count("#ifndef WP_RECORDER_CUH") == 1
 
 
-def _buffer(slot_log2: int, n_slots: int) -> np.ndarray:
-    return np.zeros(records.buffer_bytes(slot_log2, n_slots), dtype=np.uint8)
+def _buffer(segment_log2: int, n_segments: int) -> np.ndarray:
+    return np.zeros(records.buffer_bytes(segment_log2, n_segments), dtype=np.uint8)
 
 
-def test_split_takes_a_buffer_apart_by_slot():
-    raw = _buffer(slot_log2=2, n_slots=3)
-    words = raw[: 3 * 4 * 16].view("<u4").reshape(3, 4, 4)  # slot, record, word
-    words[1, 0] = [records.STATE_CLOSED, 3, 1, 5]  # header of slot 1
+def test_split_takes_a_buffer_apart_by_segment():
+    raw = _buffer(segment_log2=2, n_segments=3)
+    words = raw[: 3 * 4 * 16].view("<u4").reshape(3, 4, 4)  # segment, record, word
+    words[1, 0] = [records.STATE_CLOSED, 3, 1, 5]  # header of segment 1
     words[2, 0] = [records.STATE_CLOSED | records.FLAG_UNWRAPPED, records.HANDED | 7, 1, 0]
     words[1, 0, 0] |= records.FLAG_STALE
     words[1, 1] = [0x89ABCDEF, 0x01234567, records.TAG_OPEN, 68]
     words[1, 2] = [7, 0, records.TAG_END | 9, 4]
     raw[3 * 4 * 16 :].view("<u4")[:] = [78, 1, 1, 384, 1, 1]
 
-    buffer = records.split(raw.tobytes(), slot_log2=2, n_slots=3)
+    buffer = records.split(raw.tobytes(), segment_log2=2, n_segments=3)
     assert list(buffer.state) == [0, records.STATE_CLOSED, records.STATE_CLOSED]
     assert list(buffer.unwrapped) == [False, False, True]
     assert list(buffer.stale) == [False, True, False]
@@ -86,8 +92,8 @@ def test_split_takes_a_buffer_apart_by_slot():
 
 
 def test_split_reads_a_counting_buffer_as_headers_alone():
-    raw = _buffer(slot_log2=0, n_slots=4)
+    raw = _buffer(segment_log2=0, n_segments=4)
     raw[: 4 * 16].view("<u4").reshape(4, 4)[2] = [records.STATE_CLOSED, 519, 1, 0]
-    buffer = records.split(raw.tobytes(), slot_log2=0, n_slots=4)
+    buffer = records.split(raw.tobytes(), segment_log2=0, n_segments=4)
     assert list(buffer.count) == [0, 0, 519, 0] and buffer.records.shape == (4, 1)
     assert records.buffer_bytes(0, 4) == 4 * 16 + 24
