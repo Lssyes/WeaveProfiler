@@ -1,11 +1,11 @@
 """What probes need between functions (UI 2.4, rules 9 and 11 to 14).
 
 Responsible for: finding the kernel by name, or the function `entry` names;
-finding the chain of functions
-that leads from it to every probe, by the names of the calls, across the
-files of `sources` and through functions that hold no probe themselves; for
-each function on that chain, where its scope object goes and which
-statements that call the next function are to be wrapped.
+finding the chain of functions that leads from it to every probe, by the
+names of the calls, across the files of `sources` and through functions
+that hold no probe themselves; for each function on that chain, where its
+scope object goes and which statements that call the next function are to
+be wrapped.
 Not responsible for: where a probe may go inside a function (local);
 writing anything (write).
 
@@ -237,14 +237,14 @@ def _entry_at(entry: FileLine, functions: list[_Function]) -> _Function:
 
 
 def _chain_problems(
-    kernel: str,
+    entry: str,
     sites: tuple[ProbeSite, ...],
     probed: list[_Function],
     chain: list[_Function],
     callees: Callable[[_Function], list[_Function]],
     blame: Callable[[_Function], str],
 ) -> list[Problem]:
-    """Probes outside any named function, probes the kernel does not reach
+    """Probes outside any named function, probes the entry does not reach
     (rule 12), and recursion on the way (rule 14)."""
     problems = []
     for site in sites:
@@ -258,7 +258,7 @@ def _chain_problems(
     for function in probed:
         if function not in chain:
             what = (
-                f"no chain of calls from {kernel} to {function.name} was found in the sources; "
+                f"no chain of calls from {entry} to {function.name} was found in the sources; "
                 "if it passes through another file, list that file in sources"
             )
             problems.append(_problem(what, blame(function), Action.ADD_SOURCE))
