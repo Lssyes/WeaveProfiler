@@ -120,6 +120,14 @@ LEGAL = [
      [("real_loop_begin", "real_loop_end")]),
     ("jumps.cu", "in_before", "in_goto", "in_before", "in_goto", []),
     ("jumps.cu", "in_case_body", "in_case_body", "in_case_body", "in_case_body", []),
+    # Call-like macros alone on a line, whatever their spelling, are prefixes too.
+    ("edges.cu", "op_pragma_for_begin", "op_pragma_for_end", "op_pragma_for_begin-1",
+     "op_pragma_for_end", []),
+    ("edges.cu", "lower_for_begin", "lower_for_end", "lower_for_begin-1", "lower_for_end", []),
+    ("edges.cu", "more_decl", "op_pragma_for_end", "more_decl", "op_pragma_for_end", []),
+    # A word alone in a comment or a string is not a prefix line.
+    ("edges.cu", "after_note", "after_note", "after_note", "after_note", []),
+    ("edges.cu", "after_raw", "after_raw", "after_raw", "after_raw", []),
 ]
 
 # file, first, last, part of the message, the suggested range (or None)
@@ -183,6 +191,10 @@ REFUSED = [
     ("jumps.cu", "in_before", "in_after", "jumps into them", None),
     ("jumps.cu", "in_label", "in_after", "jumps into them", None),
     ("jumps.cu", "in_case", "in_case_body", "a case label is jumped to", None),
+    ("edges.cu", "more_decl", "op_pragma_for_begin-1", "belongs to the statement after",
+     ("more_decl", "more_decl")),
+    ("edges.cu", "more_decl", "lower_for_begin-1", "belongs to the statement after",
+     ("more_decl", "op_pragma_for_end")),
 ]
 
 
@@ -197,12 +209,11 @@ def test_legal_region(case):
         SiteKind.REGION_END,
     ]
     assert begin.marks[0].ref == end.marks[0].ref == "/regions/0"
-    # The echoed text is that of the first and last statement, not of a
-    # comment line the declared range may begin with.
-    first_statement = "last" if first == "comment_only" else first
+    # The echoed text is that of the lines the probes go in front of and after:
+    # a prefix line above the first statement, if there is one.
     source = (CASES / file).read_text().split("\n")
-    assert begin.marks[0].text == source[line(file, first_statement) - 1].strip()
-    assert end.marks[0].text == source[line(file, last) - 1].strip()
+    assert begin.marks[0].text == source[line(file, before) - 1].strip()
+    assert end.marks[0].text == source[line(file, after) - 1].strip()
     expected = tuple((line(file, a), line(file, b)) for a, b in loops)
     assert begin.loops == end.loops == expected
 
