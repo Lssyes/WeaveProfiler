@@ -84,3 +84,11 @@ class Timeline:
     waits_without_issue: dict[str, int]
     # The tags of the first record that is earlier than the one before it, and of that one.
     first_out_of_order: tuple[int, int] | None
+    # Per async operation: issues on a slot of a CTA that follow another issue on that
+    # slot with no wait on it ending in between. Meaningful only when `slot` is declared.
+    back_to_back_issues: dict[str, int]
+    # The recorded launch's grid and block size, as the recorder wrote them (zeros if it
+    # did not), and how many segments the build mapped: compared with the constants.
+    grid: tuple[int, int, int]
+    block: tuple[int, int, int]
+    n_segments: int

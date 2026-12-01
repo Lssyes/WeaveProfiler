@@ -57,10 +57,13 @@ PROBE = ProbeSpec.model_validate(
 )
 
 
-def make(segments: dict, n_segments: int = 4, size_log2: int = K) -> records.Buffer:
+def make(
+    segments: dict, n_segments: int = 4, size_log2: int = K, grid=(0, 0, 0), block=(0, 0, 0)
+) -> records.Buffer:
     """segments: segment -> dict(t0 (ns), c0 (cycles), rate (ns per cycle), sm,
     records [(cycles, tag, aux)], end (cycles), closed, and for the header: full,
-    flags, launches, lost)."""
+    flags, launches, lost). `grid` and `block` go after the segments, as the
+    recorder writes them for the recorded launch."""
     raw = np.zeros(records.buffer_bytes(size_log2, n_segments), np.uint8)
     body = raw[: n_segments * 16 << size_log2]
     rows = body.view(records.RECORD).reshape(n_segments, 1 << size_log2)
@@ -82,6 +85,7 @@ def make(segments: dict, n_segments: int = 4, size_log2: int = K) -> records.Buf
         # A full segment is closed without an exit anchor ("full"); flags go into the state word.
         state = records.STATE_CLOSED if closed or d.get("full") else records.STATE_OPEN
         header[segment, :4] = [state | d.get("flags", 0), i, d.get("launches", 1), d.get("lost", 0)]
+    raw[-24:] = np.array([*grid, *block], "<u4").view(np.uint8)
     return records.split(raw.tobytes(), size_log2, n_segments)
 
 

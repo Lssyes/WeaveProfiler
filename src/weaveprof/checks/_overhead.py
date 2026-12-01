@@ -8,9 +8,12 @@ import numpy as np
 from weaveprof.checks._common import (
     Evidence,
     Process,
+    _absent,
     _blocking,
-    _busiest,
+    _declared,
+    _executions,
     _Found,
+    _loops,
     _problem,
 )
 from weaveprof.formats.vocab import Action, Check
@@ -28,8 +31,14 @@ def overhead(evidence: Evidence) -> _Found:
     else in `call` dilutes. The median of each build's two timed runs is
     compared; the original's own drift is the difference between its two
     runs, and when that alone is beyond the limit the kernel varies too much
-    to tell anything.
+    to tell anything. The instrumented build fails only when it is beyond the
+    limit against each original run on its own as well: an original that
+    drifts by 8% would otherwise decide whether 9% or 11% is measured.
     """
+    missing = _absent(evidence, Check.OVERHEAD)
+    if missing:
+        unknown = {"limit_pct": LIMIT_PCT, "basis": "call", "overhead_pct": None}
+        return unknown, missing, "A run ended early or lost a GPU: read that run's run.log."
     by_gpu = {}
     for gpu in sorted(evidence.original[0]):
         orig = [_timed(run[gpu], evidence.warmup) for run in evidence.original]
@@ -42,7 +51,8 @@ def overhead(evidence: Evidence) -> _Found:
             "orig_median_us": round(orig_us, 1),
             "inst_median_us": round(inst_us, 1),
             "overhead_pct": round((inst_us / orig_us - 1) * 100, 2),
-            "orig_drift_pct": round((np.median(orig[1]) / np.median(orig[0]) - 1) * 100, 2),
+            "orig_drift_pct": _pct(float(np.median(orig[1])), float(np.median(orig[0]))),
+            "against_each_run_pct": [_pct(inst_us, float(np.median(o))) for o in orig],
         }
     worst = max(by_gpu.values(), key=lambda row: abs(row["overhead_pct"]))
     drift = max(by_gpu.values(), key=lambda row: abs(row["orig_drift_pct"]))
@@ -63,9 +73,14 @@ def overhead(evidence: Evidence) -> _Found:
             measured={"by_gpu": by_gpu},
         )
         return summary, [problem], "Stop and show the user how much the kernel itself varies."
-    if abs(worst["overhead_pct"]) <= LIMIT_PCT:
+    beyond = [
+        row for row in by_gpu.values() if min(map(abs, row["against_each_run_pct"])) > LIMIT_PCT
+    ]
+    if not beyond:
         return summary, [], ""
+    worst = max(beyond, key=lambda row: abs(row["overhead_pct"]))
     longer = "longer" if worst["overhead_pct"] > 0 else "shorter"
+    ctas = _ctas(evidence.records)
     problem = _problem(
         Check.OVERHEAD,
         f"calls of the instrumented build took {abs(worst['overhead_pct']):.1f}% {longer} than the "
@@ -75,9 +90,8 @@ def overhead(evidence: Evidence) -> _Found:
         measured={
             "by_gpu": by_gpu,
             "basis": "call",
-            "records_by_declaration": _busiest(evidence, evidence.records),
-            "async_with_slot": [op.name for op in evidence.probe.async_ops if op.slot],
-            **_ctas(evidence.records),
+            **ctas,
+            "declarations": _declarations(evidence, ctas.get("ctas_started")),
         },
     )
     then = (
@@ -89,6 +103,30 @@ def overhead(evidence: Evidence) -> _Found:
         "records, which no choice of probes removes: a kernel of many short CTAs pays more of it."
     )
     return summary, [problem], then
+
+
+def _declarations(evidence: Evidence, ctas: int | None) -> list[dict[str, Any]]:
+    """Each declaration in probe.json's order (not by how much it records: that is not
+    what costs time), with what bears on its cost: the loops around it, whether it
+    records a `slot`, and how often a CTA runs it."""
+    rows = []
+    for ref, _ in _declared(evidence.probe):
+        executions = sum(_executions(t, ref) for t in evidence.records.values())
+        is_async = ref.startswith("/async/")
+        op = evidence.probe.async_ops[int(ref.split("/")[2])] if is_async else None
+        rows.append(
+            {
+                "declaration": f"probe.json:{ref}",
+                "loops": len(_loops(evidence.plan, ref)),
+                "slot": bool(op and op.slot),
+                "per_cta": round(executions / ctas, 1) if ctas else None,
+            }
+        )
+    return rows
+
+
+def _pct(after: float, before: float) -> float:
+    return round((after / before - 1) * 100, 2)
 
 
 def _timed(process: Process, warmup: int) -> np.ndarray:

@@ -76,6 +76,29 @@ def _problem(check: Check, what: str, action: Action, who: Who, **fields: Any) -
     return Problem(check=check, what=what, action=action, who=who, **fields)
 
 
+def _absent(evidence: Evidence, check: Check) -> list[Problem]:
+    """A GPU of the call that has no process in one of the runs (numbered as in UI
+    1.5): that run ended early, or the GPUs were matched wrongly. Said, not raised."""
+    runs = {
+        1: evidence.original[0],
+        3: evidence.instrumented[0],
+        4: evidence.instrumented[1],
+        5: evidence.original[1],
+    }
+    return [
+        _problem(
+            check,
+            f"run {number} has no process for GPU {gpu}",
+            Action.NONE,
+            "user",
+            measured={"gpu": gpu, "run": number},
+        )
+        for gpu in sorted(set().union(*runs.values()))
+        for number, run in runs.items()
+        if gpu not in run
+    ]
+
+
 def _declared(probe: ProbeSpec) -> list[tuple[str, str]]:
     """Every place probe.json declares, as (pointer, how a sentence names it)."""
     found = [(f"/regions/{i}", f"region {r.name!r}") for i, r in enumerate(probe.regions)]

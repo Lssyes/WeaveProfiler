@@ -10,6 +10,7 @@ import numpy as np
 from weaveprof.checks._common import (
     Evidence,
     Process,
+    _absent,
     _blocking,
     _Found,
     _problem,
@@ -24,9 +25,17 @@ def output(evidence: Evidence) -> _Found:
 
     Tells "the call is stateful" apart from "the kernel is not deterministic"
     (UI 1.6): the original runs twice and saves two calls each time. Only when
-    both runs agree call for call, and the two calls differ, is it the call.
+    both runs agree call for call, the two calls differ, and the instrumented
+    build's two calls (where it saved them) agree with the original's, is it
+    the call: an output that jumps between two values at random rarely lines
+    up three times.
     """
-    tolerance, problems = evidence.tolerance, []
+    tolerance = evidence.tolerance
+    mode = {"mode": "tolerance" if tolerance else "bitwise"}
+    problems = _absent(evidence, Check.OUTPUT) + _too_few(evidence)
+    if problems:
+        unknown = {"orig_repeat_identical": None, "orig_rerun_identical": None}
+        return mode | unknown, problems, _ENDED_EARLY
     repeat = rerun = True
     first, second = evidence.original
     for gpu in sorted(first):
@@ -38,7 +47,8 @@ def output(evidence: Evidence) -> _Found:
             within = _difference(a1, a2, tolerance) or _difference(b1, b2, tolerance)
             rerun, repeat = rerun and not across, repeat and not within
             measured = {"gpu": gpu, "output": name}
-            if within and not across:
+            again = _instrumented_agrees(evidence, gpu, name, (early, a1), (late, a2))
+            if within and not across and again:
                 problems.append(
                     _problem(
                         Check.OUTPUT,
@@ -58,7 +68,8 @@ def output(evidence: Evidence) -> _Found:
                     _problem(
                         Check.OUTPUT,
                         f"the original kernel's output {name!r} differs{beyond} between runs "
-                        "given the same input",
+                        "given the same input, or holds memory the kernel never writes "
+                        "(allocated with `empty`)",
                         Action.DECLARE_TOLERANCE,
                         "user",
                         where="run.json:/tolerance",
@@ -89,7 +100,7 @@ def output(evidence: Evidence) -> _Found:
                         )
                         break
     summary: dict[str, Any] = {
-        "mode": "tolerance" if tolerance else "bitwise",
+        **mode,
         "orig_repeat_identical": repeat,
         "orig_rerun_identical": rerun,
     }
@@ -104,6 +115,42 @@ def output(evidence: Evidence) -> _Found:
     else:
         then = "Make `call` in run_once.py restore what it changes, then call again."
     return summary, problems, then
+
+
+_ENDED_EARLY = "A run ended early or lost a GPU: read that run's run.log before calling again."
+
+
+def _too_few(evidence: Evidence) -> list:
+    """Runs that should have saved two calls' outputs and saved fewer."""
+    found = []
+    first, second = evidence.original
+    for number, run in ((1, first), (3, evidence.instrumented[0]), (5, second)):
+        for gpu, process in sorted(run.items()):
+            calls = sorted(_saved(process))
+            if len(calls) < 2:
+                found.append(
+                    _problem(
+                        Check.OUTPUT,
+                        f"run {number} saved the outputs of calls {calls} only, not of two calls",
+                        Action.NONE,
+                        "user",
+                        measured={"gpu": gpu, "run": number, "calls": calls},
+                    )
+                )
+    return found
+
+
+def _instrumented_agrees(evidence: Evidence, gpu: str, name: str, *calls) -> bool:
+    """Whether the instrumented build's outputs after the same calls equal the
+    original's: what a stateful call does. True when it saved none to compare."""
+    for run in evidence.instrumented:
+        saved = _saved(run[gpu])
+        if all(call in saved for call, _ in calls):
+            return all(
+                not _difference(_load(saved[call][name]), original, evidence.tolerance)
+                for call, original in calls
+            )
+    return True
 
 
 @dataclass(frozen=True)

@@ -1,5 +1,6 @@
 """The records check (Spec 4.4; UI appendix 29, 30, 47, 48)."""
 
+import math
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -20,6 +21,7 @@ from weaveprof.formats.feedback import Problem
 from weaveprof.formats.records import TAG_END
 from weaveprof.formats.vocab import Action, Check, Who
 from weaveprof.frontends.base import InjectionPlan
+from weaveprof.model import Timeline
 
 
 @_blocking
@@ -32,11 +34,28 @@ def records(evidence: Evidence) -> _Found:
     appendix 29, 30); on records out of time order, on ids this build did not
     plant; and, when probe.json names an `entry`, on warps that saw different
     numbers of launches. Counted over all GPUs of the call.
+
+    Also: the recorded launch's grid and block against the constants the
+    build was made for; and, for an async operation with a `slot`, two issues
+    on one slot of a CTA with no wait on it ending in between (a slot is
+    refilled only after it was waited for). Without a `slot` that cannot be
+    told, and an issue point that looks like it runs too often is only marked.
     """
     probe, gpus = evidence.probe, evidence.records
     found: list[Problem] = []
     problem = _records_problem(found)
     warps = {gpu: t.warps for gpu, t in gpus.items()}
+    flagged = {
+        key: sum(int(w[key].sum()) for w in warps.values()) for key in ("unwrapped", "stale")
+    }
+    # Records a flagged warp's callee wrote over can fail to pair, or come out of order.
+    after_flag = (
+        " (this may follow from the unwrapped call or stale cursor also reported)"
+        if any(flagged.values())
+        else ""
+    )
+    for gpu, t in gpus.items():
+        _launch_shape(problem, gpu, t)
 
     never = []
     for ref, label in _declared(probe):
@@ -55,7 +74,7 @@ def records(evidence: Evidence) -> _Found:
     for ref, label in _declared(probe):
         if unpaired[ref]:
             problem(
-                f"{unpaired[ref]} begin or end records of {label} did not pair up",
+                f"{unpaired[ref]} begin or end records of {label} did not pair up{after_flag}",
                 Action.MOVE,
                 where=f"probe.json:{ref}",
                 measured={
@@ -70,7 +89,9 @@ def records(evidence: Evidence) -> _Found:
         without_issue += n
         if n:
             problem(
-                f"{n} waits on {op.name!r} have no issue to pair with in their CTA",
+                f"{n} waits on {op.name!r} have no issue to pair with in their CTA; if the "
+                "issue happens in another CTA (cluster multicast), the operation cannot be "
+                "paired yet: leave it out",
                 Action.MOVE,
                 where=f"probe.json:{ref}/issue",
                 measured={
@@ -84,12 +105,31 @@ def records(evidence: Evidence) -> _Found:
                     "issue_loops": _loops(evidence.plan, f"{ref}/issue"),
                 },
             )
+    back_to_back = 0
+    for index, op in enumerate(probe.async_ops):
+        ref = f"/async/{index}"
+        n = sum(t.back_to_back_issues.get(ref, 0) for t in gpus.values())
+        if op.slot and n:
+            back_to_back += n
+            problem(
+                f"{n} issues of {op.name!r} came right after another issue on the same slot "
+                "with no wait on it ending in between: the issue point runs more often than "
+                "the slot is filled",
+                Action.MOVE,
+                where=f"probe.json:{ref}/issue",
+                measured={
+                    "back_to_back": n,
+                    "issued": sum(_executions(t, f"{ref}/issue") for t in gpus.values()),
+                    "issue_loops": _loops(evidence.plan, f"{ref}/issue"),
+                },
+            )
     backwards = sum(t.out_of_order for t in gpus.values())
     if backwards:
         first = next(t.first_out_of_order for t in gpus.values() if t.first_out_of_order)
         problem(
             f"{backwards} records are earlier than the record before them in the same "
-            "warp: usually a call the tool did not see, so put the region around the call",
+            "warp: usually a call the tool did not see, so put the region around the call"
+            + after_flag,
             Action.MOVE,
             measured={
                 "records": backwards,
@@ -130,9 +170,6 @@ def records(evidence: Evidence) -> _Found:
             "user",
             measured={"warps": n_cut, "first": _listed(cut, None)},
         )
-    flagged = {
-        key: sum(int(w[key].sum()) for w in warps.values()) for key in ("unwrapped", "stale")
-    }
     if flagged["unwrapped"]:
         problem(
             f"{flagged['unwrapped']} warps entered a function with probes through a call the "
@@ -177,6 +214,8 @@ def records(evidence: Evidence) -> _Found:
         "unknown": unknown,
         "unwrapped_warps": flagged["unwrapped"],
         "stale_warps": flagged["stale"],
+        "back_to_back_issues": back_to_back,
+        "flags": _issued_more_often(evidence),
     }
     if any(p.who == "user" for p in found):
         then = (
@@ -188,6 +227,93 @@ def records(evidence: Evidence) -> _Found:
         if never and probe.entry:
             then += " Check also that the specialisation `entry` names runs in this call."
     return summary, found, then
+
+
+def _launch_shape(problem: Callable[..., None], gpu: str, t: Timeline) -> None:
+    """The recorded launch against the build's constants. More warps a block than
+    built for: a warp writes into the next CTA's segment. More warps than segments:
+    the rest record nothing. Neither shows anywhere else. Fewer is harmless."""
+    if not all(t.grid) or not all(t.block):
+        return  # the recorder did not write them: nothing was recorded
+    per_cta = -(-math.prod(t.block) // 32)
+    if per_cta > t.warps_per_cta:
+        problem(
+            f"the recorded launch has blocks of {per_cta} warps, but the build was made for "
+            f"{t.warps_per_cta}: warps wrote into other warps' segments",
+            Action.NONE,
+            "user",
+            measured={
+                "gpu": gpu,
+                "block": list(t.block),
+                "warps_per_cta": per_cta,
+                "built_for": t.warps_per_cta,
+            },
+        )
+    elif math.prod(t.grid) * t.warps_per_cta > t.n_segments:
+        problem(
+            f"the recorded launch has {math.prod(t.grid) * t.warps_per_cta} warps, but the "
+            f"build mapped {t.n_segments} segments: the warps beyond them recorded nothing",
+            Action.NONE,
+            "user",
+            measured={
+                "gpu": gpu,
+                "grid": list(t.grid),
+                "warps": math.prod(t.grid) * t.warps_per_cta,
+                "segments": t.n_segments,
+            },
+        )
+
+
+def _issued_more_often(evidence: Evidence) -> list[dict[str, Any]]:
+    """Async operations without a `slot` whose issue point looks like it runs too
+    often: issues per CTA a whole multiple (2 or more) of waits per warp, and a loop
+    around the issue point that is not around any wait point. Marked, not failed:
+    consumers taking turns look the same, and some issue points belong in a loop."""
+    marked = []
+    for index, op in enumerate(evidence.probe.async_ops):
+        ref = f"/async/{index}"
+        if op.slot:
+            continue
+        issue_ctas, wait_warps = [], []
+        for t in evidence.records.values():
+            issue = t.issues.get(ref)
+            if issue is not None and len(issue):
+                issue_ctas.append(
+                    np.unique(issue["segment"] // t.warps_per_cta, return_counts=True)[1]
+                )
+            for j in range(len(op.wait)):
+                span = t.spans.get(f"{ref}/wait/{j}")
+                if span is not None and len(span):
+                    wait_warps.append(np.unique(span["segment"], return_counts=True)[1])
+        if not issue_ctas or not wait_warps:
+            continue
+        issued = float(np.median(np.concatenate(issue_ctas)))
+        waited = float(np.median(np.concatenate(wait_warps)))
+        around_wait = {
+            tuple(loop)
+            for j in range(len(op.wait))
+            for loop in _loops(evidence.plan, f"{ref}/wait/{j}")
+        }
+        only = [
+            loop for loop in _loops(evidence.plan, f"{ref}/issue") if tuple(loop) not in around_wait
+        ]
+        if (
+            waited
+            and issued.is_integer()
+            and issued % waited == 0
+            and issued // waited >= 2
+            and only
+        ):
+            marked.append(
+                {
+                    "flag": "issued_more_often_than_waited",
+                    "declaration": f"probe.json:{ref}/issue",
+                    "issued_per_cta": int(issued),
+                    "waits_per_warp": int(waited),
+                    "loops_around_the_issue_only": only,
+                }
+            )
+    return marked
 
 
 def _records_problem(found: list[Problem]) -> Callable[..., None]:

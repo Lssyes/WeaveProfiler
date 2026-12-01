@@ -158,13 +158,11 @@ def timeline_of(buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan)
             issue["segment"], issue["time"] = opened[row[hit]], time[hit]
             issue["slot"] = chosen["aux"][hit]
             issues[ref.rsplit("/", 1)[0]] = issue
-    waits_without_issue = {}
+    waits_without_issue, back_to_back = {}, {}
     for op in sorted({ref.split("/wait/")[0] for ref in spans if "/wait/" in ref} | set(issues)):
-        waits = _waits_of(spans, op)
-        empty = np.zeros(0, ISSUE)
-        waits_without_issue[op] = int(
-            _beyond_issues(waits, issues.get(op, empty), warps_per_cta).sum()
-        )
+        waits, issue = _waits_of(spans, op), issues.get(op, np.zeros(0, ISSUE))
+        waits_without_issue[op] = int(_beyond_issues(waits, issue, warps_per_cta).sum())
+        back_to_back[op] = _back_to_back(issue, waits, warps_per_cta)
     return Timeline(
         warps_per_cta,
         warps,
@@ -177,6 +175,10 @@ def timeline_of(buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan)
         unknown,
         waits_without_issue,
         first_out_of_order,
+        back_to_back,
+        buffer.grid,
+        buffer.block,
+        len(buffer.state),
     )
 
 
@@ -195,6 +197,22 @@ def _beyond_issues(waits: np.ndarray, issue: np.ndarray, warps_per_cta: int) -> 
         _key(waits["segment"] // warps_per_cta, waits["slot"]),
     )
     return _rank_within(_key(waits["segment"], waits["slot"])) >= issued
+
+
+def _back_to_back(issue: np.ndarray, waits: np.ndarray, warps_per_cta: int) -> int:
+    """Issues on a slot of a CTA that come right after another issue on that slot, with
+    no wait on it ending in between. A slot is refilled only once it was waited for, so
+    with a declared `slot` this is an issue point that runs more often than the slot is
+    filled. Issue and wait times are on different warps' lines: a wait ending at the
+    very time of the issue counts as before it."""
+    cta = np.concatenate([issue["segment"], waits["segment"]]) // warps_per_cta
+    slot = np.concatenate([issue["slot"], waits["slot"]]).astype(np.int64)
+    time = np.concatenate([issue["time"], waits["end"]])
+    is_issue = np.concatenate([np.ones(len(issue), bool), np.zeros(len(waits), bool)])
+    order = np.lexsort((is_issue, time, slot, cta))
+    kind, cta, slot = is_issue[order], cta[order], slot[order]
+    same = (cta[1:] == cta[:-1]) & (slot[1:] == slot[:-1])
+    return int((kind[1:] & kind[:-1] & same).sum())
 
 
 def _record_count(buffer: records.Buffer, opened: np.ndarray) -> np.ndarray:
