@@ -156,14 +156,20 @@ def records(evidence: Evidence) -> _Found:
 
     if n_full:
         lost = sum(int(w["lost"].sum()) for w in full.values())
+        # The agent cannot change the capacity: the tool sizes it from the counting run, with
+        # room to spare. A segment that still fills held a probe that recorded far more often
+        # than in the counting run, most likely one in a loop that turns until something is ready.
         none = (
-            "; some declarations have no records, which may only be because their records were "
-            "the ones lost: give the buffer more room first, then look again"
+            "; declarations without records may only have lost theirs: look again once no "
+            "segment is full"
             if never
             else ""
         )
         problem(
-            f"{n_full} warps filled their part of the record buffer and lost {lost} records{none}",
+            f"{n_full} warps filled their part of the record buffer and lost {lost} records. "
+            "The buffer was sized from the counting run with room to spare, so a probe recorded "
+            "far more often in this run than in that one: most likely one inside a loop that "
+            "turns until something is ready. Move it out of that loop" + none,
             Action.WIDEN,
             measured={
                 "records": _total(warps),
