@@ -1,0 +1,69 @@
+"""The record buffer: what the recorder writes on the device, as the host reads it back.
+
+Responsible for: the layout of the buffer (slots, their headers, records,
+tags) and splitting a buffer read back from one GPU into those parts.
+Not responsible for: what the records add up to (decode); getting the
+buffer from the device (runonce).
+
+The layout is the recorder's: the constants here mirror those in its header,
+and a test compares the two.
+
+    slot s           starts at byte s * 16 * 2**slot_log2; one per warp
+      record 0       the header: four u32: state, count, launches, lost
+      record 1..     16 bytes each: u64 clock, u32 tag, u32 aux
+    after the slots  eight u32: grid x y z, block x y z, two unused
+"""
+
+from dataclasses import dataclass
+
+import numpy as np
+
+BASE = 0x6000_0000_0000  # device address of slot 0
+
+RECORD = np.dtype([("clock", "<u8"), ("tag", "<u4"), ("aux", "<u4")])
+
+STATE_OPEN = 1  # the profiled launch was still running
+STATE_CLOSED = 2  # it returned; `count` is final
+
+TAG_END = 0x8000_0000  # set by the injector in the id of a probe that ends something
+TAG_OPEN = 0x4000_0000  # entry anchor: clock is the global timer in ns, aux the SM
+TAG_CLOSE = 0x0800_0000  # exit anchor: the same
+TAG_CLOCK = 0x1000_0000  # follows each anchor: the cycle counter at that moment
+
+_INFO_WORDS = 8
+
+
+def buffer_bytes(slot_log2: int, n_slots: int) -> int:
+    """How much the host maps: the slots, then the grid and block size."""
+    return (n_slots * 16 << slot_log2) + 4 * _INFO_WORDS
+
+
+@dataclass(frozen=True)
+class Buffer:
+    """One GPU's buffer after a run, by slot."""
+
+    state: np.ndarray  # per slot
+    count: np.ndarray  # per slot: records in the slot, the header included
+    launches: np.ndarray  # per slot: launches of the kernel this warp saw
+    lost: np.ndarray  # per slot: records that did not fit
+    records: np.ndarray  # [slot, index] of RECORD; index 0 is the header's place
+    grid: tuple[int, int, int]
+    block: tuple[int, int, int]
+
+
+def split(raw: bytes, slot_log2: int, n_slots: int) -> Buffer:
+    """Take apart a buffer read back from the device. In the counting build
+    `slot_log2` is 0: a slot is its header alone."""
+    size = buffer_bytes(slot_log2, n_slots)
+    slots = np.frombuffer(raw, dtype=np.uint8, count=size - 4 * _INFO_WORDS)
+    headers = slots.reshape(n_slots, -1)[:, :16].copy().view("<u4")
+    info = np.frombuffer(raw, dtype="<u4", count=_INFO_WORDS, offset=size - 4 * _INFO_WORDS)
+    return Buffer(
+        state=headers[:, 0],
+        count=headers[:, 1],
+        launches=headers[:, 2],
+        lost=headers[:, 3],
+        records=slots.view(RECORD).reshape(n_slots, 1 << slot_log2),
+        grid=tuple(int(n) for n in info[0:3]),
+        block=tuple(int(n) for n in info[3:6]),
+    )

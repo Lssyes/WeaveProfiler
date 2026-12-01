@@ -10,4 +10,5 @@ any measurement.
     feedback  feedback.json written by the engine: what went wrong (UI 4.3)
     result    the one-line result of a profile call (UI 3.2)
     summary   summary.json  written by the engine: the numbers (UI 4.2)
+    records   the record buffer the recorder writes on the device
 """
