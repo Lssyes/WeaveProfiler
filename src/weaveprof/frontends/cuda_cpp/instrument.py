@@ -27,6 +27,7 @@ from weaveprof.frontends.base import InjectionPlan, ProbeSite
 END = 0x8000_0000  # set in the id of a probe that ends something
 LAST_ID = 0x07FF_FFFF  # the bits above belong to the recorder's own tags
 
+_BOM = b"\xef\xbb\xbf"
 _PRAGMA_ONCE = re.compile(rb"#\s*pragma\s+once\b")
 _IFNDEF = re.compile(rb"#\s*ifndef\s+(\w+)")
 
@@ -56,7 +57,8 @@ def _probe(site: ProbeSite) -> bytes:
     if not 1 <= site.id <= LAST_ID:
         raise ValueError(f"probe id {site.id} is outside 1..{LAST_ID:#x}")
     tag = f"{site.id | END:#x}" if not site.before else str(site.id)
-    call = f"WP_REC_SLOT({tag}, {site.slot});" if site.slot else f"WP_REC({tag});"
+    # In parentheses: a comma in the expression (`f<int, 2>()`) would split the macro's arguments.
+    call = f"WP_REC_SLOT({tag}, ({site.slot}));" if site.slot else f"WP_REC({tag});"
     what = ", ".join(f"{mark.ref} {mark.kind.value}" for mark in site.marks)
     return f"{call}  // {what}".encode()
 
@@ -67,7 +69,8 @@ def _file(
     after: dict[int, list[tuple[int, bytes, int]]],
     recorder: bytes,
 ) -> bytes:
-    lines = raw.split(b"\n")
+    bom = _BOM if raw.startswith(_BOM) else b""  # the recorder goes after it, not before
+    lines = raw[len(bom) :].split(b"\n")
     indents = [line[: len(line) - len(line.lstrip(b" \t"))] for line in lines]
     crlf = lines[0].endswith(b"\r")
     block = recorder.rstrip(b"\n").replace(b"\n", b"\r\n" if crlf else b"\n")
@@ -77,14 +80,14 @@ def _file(
         if number == top:
             out.append(block + (b"\r" if crlf else b""))
         end = b"\r" if line.endswith(b"\r") else b""
-        for _, text, like in sorted(before[number], key=lambda item: item[0]):
-            out.append(indents[like - 1] + text + end)
+        for _, text, indent_from in sorted(before[number], key=lambda item: item[0]):
+            out.append(indents[indent_from - 1] + text + end)
         out.append(line)
-        for _, text, like in sorted(after[number], key=lambda item: item[0]):
-            out.append(indents[like - 1] + text + end)
+        for _, text, indent_from in sorted(after[number], key=lambda item: item[0]):
+            out.append(indents[indent_from - 1] + text + end)
     if top > len(lines):
         out.append(block)
-    return b"\n".join(out)
+    return bom + b"\n".join(out)
 
 
 def _top(lines: list[bytes]) -> int:

@@ -41,6 +41,11 @@ def write(plan: InjectionPlan, copy_dir: Path, constants: RecorderConstants) -> 
 def diff(source_dir: Path, copy_dir: Path, plan: InjectionPlan) -> str:
     """Unified diff of every instrumented file against its original (injected.diff).
 
+    The original is the one the plan was made from (`plan.originals`), not
+    whatever is in `source_dir` now; both sides are read as UTF-8 and split
+    at line feeds only, the way the tool counts lines, so the line numbers in
+    the diff are the tool's. `source_dir` is not read.
+
     The text the frontend pastes into every file unchanged (the recorder,
     some 300 lines) is shown as one line naming its length and hash: it says
     nothing about this run that one line does not, and repeated in every file
@@ -57,13 +62,21 @@ def diff(source_dir: Path, copy_dir: Path, plan: InjectionPlan) -> str:
             "one line in this diff, all in the copy]"
         )
     parts = []
-    for name in sorted(plan.originals):
-        old = (source_dir / name).read_text(errors="replace").splitlines(keepends=True)
-        text = (copy_dir / name).read_text(errors="replace")
-        if pasted:
-            text = text.replace(pasted, stand_in, 1)
-        parts += _unified(old, text.splitlines(keepends=True), name)
+    for name, raw in sorted(plan.originals.items()):
+        old = raw.decode("utf-8", errors="replace")
+        new = (copy_dir / name).read_bytes().decode("utf-8", errors="replace")
+        if pasted:  # pasted with the file's own line ending (`write` keeps it)
+            crlf = old.split("\n", 1)[0].endswith("\r")
+            new = new.replace(pasted.replace("\n", "\r\n") if crlf else pasted, stand_in, 1)
+        parts += _unified(_lines(old), _lines(new), name)
     return "".join(parts)
+
+
+def _lines(text: str) -> list[str]:
+    """Split at line feeds only, keeping them, as `str.splitlines` does not:
+    it also splits at form feeds and other separators the tool does not count."""
+    rows = text.split("\n")
+    return [row + "\n" for row in rows[:-1]] + ([rows[-1]] if rows[-1] else [])
 
 
 def _unified(old: list[str], new: list[str], name: str) -> list[str]:

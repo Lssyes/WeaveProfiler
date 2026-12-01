@@ -84,11 +84,11 @@ __global__ void k(int n, int stage) {
     leaf(n);                            // first_call
     WP_IN();
     WP_REC(0x80000002);  // /regions/0 region_end
-    WP_REC_SLOT(7, stage);  // /async/0/issue issue
+    WP_REC_SLOT(7, (stage));  // /async/0/issue issue
     helper(stage);                      // issue_here
-    WP_REC_SLOT(3, stage);  // /regions/1 region_begin, /async/0/wait/0 wait_begin
+    WP_REC_SLOT(3, (stage));  // /regions/1 region_begin, /async/0/wait/0 wait_begin
     helper(n);                          // wait_here
-    WP_REC_SLOT(0x80000004, stage);  // /regions/1 region_end, /async/0/wait/0 wait_end
+    WP_REC_SLOT(0x80000004, (stage));  // /regions/1 region_end, /async/0/wait/0 wait_end
     WP_OUT();
     leaf(
         n);                             // split_call_end
@@ -249,3 +249,101 @@ def test_diff_shows_the_recorder_as_one_line_and_keeps_the_constants(tmp_path):
     assert "+#define WP_NSEGMENTS 8u" in added and "+#define WP_SEGMENT_LOG2 4" in added
     assert not any("WP_RECORDER_CUH" in row for row in added)
     assert len(added) == 6 + 1 + 13  # constants, the recorder, what goes into the code
+
+
+# A source with what text mode hides: a byte order mark, CRLF line ends, tab
+# indentation, UTF-8 outside ASCII, a form feed, and no line feed at the end.
+AWKWARD = (
+    "\ufeff#pragma once\r\n"
+    "// Grüße, 你好 \x0c a form feed in a comment\r\n"
+    "void helper(int);\r\n"
+    "\r\n"
+    "__device__ void leaf(int n) {\r\n"
+    "\thelper(n); // leaf_work\r\n"
+    "}\r\n"
+    "\r\n"
+    "/* café */\r\n"
+    "__global__ void k(int n, int stage) {\r\n"
+    "\tleaf(n); // first_call\r\n"
+    "\thelper(stage); // issue_here\r\n"
+    "\thelper(n); // wait_here\r\n"
+    "}"
+).encode()
+
+
+def awkward_plan(source: Path):
+    (source / "awkward.cu").write_bytes(AWKWARD)
+    lines = AWKWARD.decode().split("\n")
+
+    def at(tag):
+        (found,) = [i for i, row in enumerate(lines, 1) if row.rstrip("\r").endswith(f"// {tag}")]
+        return found
+
+    f = "awkward.cu"
+    spec = ProbeSpec.model_validate(
+        {
+            "kernel": "k",
+            "sources": {f: HASH},
+            "regions": [
+                {"name": "call", "file": f, "lines": [at("first_call")] * 2},
+                {"name": "leaf", "file": f, "lines": [at("leaf_work")] * 2},
+            ],
+            "async": [
+                {
+                    "name": "op",
+                    "issue": {"file": f, "line": at("issue_here")},
+                    "wait": [{"file": f, "line": at("wait_here")}],
+                    "slot": "stage",
+                }
+            ],
+        }
+    )
+    return inject.plan(spec, source)
+
+
+def test_every_byte_not_inserted_is_the_original(tmp_path):
+    """Read and compared as bytes, not text: the line ends, tabs, non-ASCII
+    bytes, the form feed, the byte order mark and the missing last line feed
+    all come back as they were."""
+    source = tmp_path / "src"
+    source.mkdir()
+    plan = awkward_plan(source)
+    inject.write(plan, tmp_path / "copy", FINAL)
+    data = (tmp_path / "copy" / "awkward.cu").read_bytes()
+    assert data.startswith(b"\xef\xbb\xbf#pragma once\r\n#define WP_NSEGMENTS")
+    rows = data.split(b"\n")
+    start = rows.index(b"#define WP_NSEGMENTS 8u\r")
+    end = rows.index(b"#endif  // WP_RECORDER_CUH\r") + 1
+    rest = rows[:start] + rows[end:]
+    kept = [row for row in rest if not INSERTED.match(row.decode().rstrip("\r"))]
+    assert b"\n".join(kept) == AWKWARD
+    inserted = [row for row in rows[end:] if INSERTED.match(row.decode().rstrip("\r"))]
+    assert inserted and all(row.endswith(b"\r") and row.startswith(b"\t") for row in inserted)
+    assert b"\tWP_REC_SLOT(5, (stage));  // /async/0/issue issue\r" in inserted
+
+
+def test_diff_counts_lines_as_the_tool_does(tmp_path):
+    """The form feed does not start a line, the recorder in CRLF is still one
+    line, and the original is the plan's even if the file changed since."""
+    source = tmp_path / "src"
+    source.mkdir()
+    plan = awkward_plan(source)
+    inject.write(plan, tmp_path / "copy", FINAL)
+    (source / "awkward.cu").write_bytes(b"changed after planning\n")
+    text = inject.diff(source, tmp_path / "copy", plan)
+    rows = text.split("\n")
+    changed = [row for row in rows if row[:1] in ("+", "-") and row[:3] not in ("+++", "---")]
+    assert all(row.startswith("+") for row in changed)
+    assert sum("// [the recorder:" in row for row in changed) == 1
+    assert not any("WP_RECORDER_CUH" in row for row in changed)
+    # The diff's line number of a context line is the tool's line number of it.
+    issue = AWKWARD.decode().split("\n").index("\thelper(stage); // issue_here\r") + 1
+    numbered, old = {}, 0
+    for row in rows:
+        if row.startswith("@@"):
+            old = int(row.split()[1][1:].split(",")[0])
+        elif row[:1] in (" ", "-") and old:
+            numbered[row[1:]] = old
+            old += 1
+    assert numbered["\thelper(stage); // issue_here\r"] == issue
+
