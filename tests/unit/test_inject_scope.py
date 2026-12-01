@@ -267,6 +267,11 @@ def test_call_in_a_macro_line_without_semicolon_is_refused(kernel):
     [
         ("k_named_probe", "in_body", "pass_body"),
         ("k_named_call", "probed_work", "pass_calling_body"),
+        ("k_const_ref", "in_const_ref", "pass_const_ref"),
+        ("k_forwarding_ref", "in_forwarding_ref", "pass_forwarding_ref"),
+        ("k_braces", "in_braces", "pass_braces"),
+        ("k_parentheses", "in_parentheses", "pass_parentheses"),
+        ("k_assigned", "in_assigned", "pass_assigned"),
     ],
 )
 def test_lambda_that_records_handed_to_a_call_by_name_is_refused(kernel, probe, passing):
@@ -274,7 +279,34 @@ def test_lambda_that_records_handed_to_a_call_by_name_is_refused(kernel, probe, 
     found = problems(kernel, [f], [(f, "run_work"), (f, probe)])
     assert [p.measured.get("lambda_") for p in found] == ["body"]
     assert found[0].measured["line"] == line(f, passing)
-    assert "given the lambda body" in found[0].what and found[0].action is Action.MOVE
+    assert "is given body" in found[0].what and found[0].action is Action.MOVE
+
+
+@pytest.mark.parametrize(
+    ("kernel", "probe", "passing", "name"),
+    [
+        ("k_through", "in_through", "pass_through", "outer"),
+        ("k_copied", "in_copied", "pass_copied", "other"),
+        ("k_member", "in_member", "pass_member", "box"),
+    ],
+)
+def test_name_that_leads_to_a_lambda_that_records_is_refused(kernel, probe, passing, name):
+    """Grown until nothing is added: a lambda naming one that records, a copy, a member."""
+    f = "named_lambda.cu"
+    (found,) = problems(kernel, [f], [(f, "run_work"), (f, probe)])
+    assert found.measured["lambda_"] == name and found.measured["line"] == line(f, passing)
+
+
+def test_lambda_that_records_kept_where_it_cannot_be_followed_refuses_every_wrapped_call():
+    f = "named_lambda.cu"
+    (found,) = problems("k_loose", [f], [(f, "run_work"), (f, "in_loose")])
+    assert "cannot be checked" in found.what and found.measured["line"] == line(f, "pass_loose")
+
+
+def test_value_returned_by_a_lambda_that_records_does_not_hold_it():
+    f = "named_lambda.cu"
+    _, kernel = plan("k_result", [f], [(f, "run_work"), (f, "in_result")]).scopes
+    assert kernel.call_sites == at(f, "pass_result")
 
 
 def test_lambda_that_records_but_is_called_by_the_caller_itself_is_fine():
