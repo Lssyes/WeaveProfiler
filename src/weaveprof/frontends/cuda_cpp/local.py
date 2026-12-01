@@ -129,8 +129,8 @@ def _place_regions(probe: ProbeSpec, sources: dict[str, Source], sites: _Sites) 
             for file, other in placed:
                 if file == region.file and _cross(other, spot.lines):
                     raise Illegal("this region and another one cross", other=list(other))
-            begin = Mark(SiteKind.REGION_BEGIN, ref, source.text(spot.lines[0]))
-            end = Mark(SiteKind.REGION_END, ref, source.text(spot.lines[1]))
+            begin = Mark(SiteKind.REGION_BEGIN, ref, _echo(spot, before=True))
+            end = Mark(SiteKind.REGION_END, ref, _echo(spot, before=False))
             sites.add(region.file, spot, True, begin, None)
             sites.add(region.file, spot, False, end, None)
             placed.append((region.file, spot.lines))
@@ -145,20 +145,28 @@ def _place_async(probe: ProbeSpec, sources: dict[str, Source], sites: _Sites) ->
         points = [("issue", op.issue)] + [(f"wait/{j}", wait) for j, wait in enumerate(op.wait)]
         for part, location in points:
             source, ref = sources[location.file], f"{pointer('async', index)}/{part}"
-            text = source.text(location.line) if location.line <= source.line_count else ""
             try:
                 spot = point(source, location.line)
                 check(spot, must_leave_at_end=part != "issue")
                 if part == "issue":
-                    sites.add(location.file, spot, True, Mark(SiteKind.ISSUE, ref, text), op.slot)
+                    issue = Mark(SiteKind.ISSUE, ref, _echo(spot, before=True))
+                    sites.add(location.file, spot, True, issue, op.slot)
                 else:
-                    begin = Mark(SiteKind.WAIT_BEGIN, ref, text)
-                    end = Mark(SiteKind.WAIT_END, ref, text)
+                    begin = Mark(SiteKind.WAIT_BEGIN, ref, _echo(spot, before=True))
+                    end = Mark(SiteKind.WAIT_END, ref, _echo(spot, before=False))
                     sites.add(location.file, spot, True, begin, op.slot)
                     sites.add(location.file, spot, False, end, op.slot)
             except Illegal as illegal:
                 problems.append(illegal.problem(f"{ref}/line", f"{location.file}:{location.line}"))
     return problems
+
+
+def _echo(spot: Spot, before: bool) -> str:
+    """The source text of the line a probe goes in front of, or after: what the
+    agent checks its declaration against. In front of a statement this can be
+    a prefix line above it, such as `#pragma unroll`."""
+    source = spot.source
+    return source.text(source.lifted(spot.lines[0]) if before else spot.lines[1])
 
 
 def _range(source: Source, first: int, last: int) -> Spot:
@@ -220,7 +228,11 @@ def point(source: Source, line: int) -> Spot:
     if line > source.line_count:
         raise Illegal(f"the file has only {source.line_count} lines")
     if line in source.prefixes:
-        raise Illegal("this line belongs to the statement below it; point at that statement")
+        raise Illegal(
+            "this line looks like a macro that belongs to the statement below it (a pragma, "
+            "an if, a for): point at that statement. If the macro is a statement of its own, "
+            "a probe cannot be put after it: point at a statement next to it"
+        )
     span = source.span(line, line)
     if span is None:
         raise Illegal("this line contains no code")
@@ -253,9 +265,13 @@ def check(spot: Spot, must_leave_at_end: bool) -> None:
 
 
 def _readable(spot: Spot) -> None:
-    """Rule 10, inside the spot: the parser read every part of it."""
+    """Rule 10, inside the spot: the parser read every part of it. The
+    semicolon a call-like prefix line lacks is not counted: it lacks it on
+    purpose."""
     for statement in spot.statements:
         error = first_error(statement)
+        if statement.start_byte in spot.source.prefix_calls and error == statement.children[-1]:
+            error = first_error(statement.children[0])
         if error is not None:
             line = spot.source.lines(error)[0]
             raise Illegal("the parser cannot read part of these lines", line=line)

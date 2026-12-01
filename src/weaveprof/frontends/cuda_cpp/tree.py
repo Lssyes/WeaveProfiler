@@ -38,14 +38,26 @@ BLOCKS = frozenset(
 LOOPS = frozenset({"for_statement", "for_range_loop", "while_statement", "do_statement"})
 MACROS = frozenset({"preproc_def", "preproc_function_def"})
 
-# A line that holds nothing but `#pragma ...`, or nothing but a macro name in
-# capitals, with or without arguments, and no semicolon. Such a line is taken
-# to belong to the statement below it, as `#pragma unroll` does, and as a macro
-# that expands to a pragma, an `if (...)` or a `for (...)` does.
+# Lines that belong to the statement below them ("prefix lines"), as
+# `#pragma unroll` does, and as a macro that expands to a pragma, an `if (...)`
+# or a `for (...)` does. Three kinds:
+#   - a `#pragma` line;
+#   - a line holding nothing but `_Pragma(...)`, or a macro name in capitals
+#     (leading underscores allowed) with or without arguments, and no
+#     semicolon. The parser would read it and the statement below as one
+#     broken declaration, so the line is hidden from it; the names of calls in
+#     its arguments are kept, so that such a call is not missed;
+#   - a line holding nothing but some other call with no semicolon, such as
+#     `unroll_hint()`, that the parser reads as a statement missing its
+#     semicolon.
+# A line that starts inside a comment or a string is none of these.
 _PRAGMA_LINE = re.compile(rb"[ \t]*#[ \t]*pragma\b")
 _MACRO_LINE = re.compile(
-    rb"[ \t]*([A-Z][A-Z0-9_]+[ \t]*(?:\((?:[^()]|\([^()]*\))*\))?)[ \t]*(?://.*)?\r?"
+    rb"[ \t]*((?:_Pragma|_{0,2}[A-Z][A-Z0-9_]+)[ \t]*(\((?:[^()]|\([^()]*\))*\))?)"
+    rb"[ \t]*(?://.*)?\r?"
 )
+_CALL = re.compile(rb"([A-Za-z_]\w*)\s*\(")
+_IN_TEXT = frozenset({"comment", "string_content", "raw_string_content", "escape_sequence"})
 
 
 @dataclass(frozen=True)
@@ -53,11 +65,16 @@ class Source:
     """One parsed file. Lines are counted from 1 and end at a line feed only,
     the way `grep -n` and `sed -n` count them."""
 
-    data: bytes  # the file as the parser saw it: macro names on their own blanked out
-    raw: bytes  # the file as it is, of the same length; only for echoing a line
+    # The file as the parser saw it: macro names on their own blanked out. It
+    # is for reading the tree only. Anything written out (the instrumented
+    # copy, an echoed line) must be made from `raw`, the file as it is.
+    data: bytes
+    raw: bytes  # the file as it is, of the same length
     root: Node
     line_starts: tuple[int, ...]  # byte offset of each line, plus the end of the file
-    prefixes: frozenset[int]  # lines that belong to the statement below them
+    prefixes: frozenset[int]  # prefix lines (see above)
+    prefix_calls: frozenset[int]  # start bytes of the statements on the third kind of prefix line
+    hidden_calls: tuple[tuple[int, str], ...]  # (line, name) of calls on hidden prefix lines
     memo: dict = field(default_factory=dict, compare=False)
 
     @property
@@ -140,23 +157,58 @@ class Span:
 
 
 def parse(raw: bytes) -> Source:
-    """Parse one file. Macro names that stand on a line of their own are
-    hidden from the parser: it would read `UNROLL` followed by a `for` as one
-    broken declaration and lose the loop."""
+    """Parse one file and find its prefix lines."""
     lines = raw.split(b"\n")
     if lines[-1] == b"":
         lines.pop()
-    data, starts, prefixes = bytearray(raw), [0], set()
+    data, starts, hidden, calls_in = bytearray(raw), [0], set(), []
     for number, line in enumerate(lines, start=1):
         macro = _MACRO_LINE.fullmatch(line)
         if macro:
             begin, end = (starts[-1] + offset for offset in macro.span(1))
             data[begin:end] = b" " * (end - begin)
-        if macro or _PRAGMA_LINE.match(line):
-            prefixes.add(number)
+            hidden.add(number)
+            args = macro.group(2) or b""
+            calls_in += [(number, name.decode()) for name in _CALL.findall(args)]
+        elif _PRAGMA_LINE.match(line):
+            hidden.add(number)
         starts.append(min(starts[-1] + len(line) + 1, len(raw)))
     root = _PARSER.parse(bytes(data)).root_node
-    return Source(bytes(data), raw, root, tuple(starts), frozenset(prefixes))
+    source = Source(bytes(data), raw, root, tuple(starts), frozenset(), frozenset(), ())
+    calls = {node.start_byte: line for node, line in _call_lines(source)}
+    candidates = hidden | set(calls.values())
+    prefixes = {n for n in candidates if not _starts_in_text(source, n)}
+    kept = frozenset(start for start, line in calls.items() if line in prefixes)
+    hidden_calls = tuple((n, name) for n, name in calls_in if n in prefixes)
+    return Source(bytes(data), raw, root, tuple(starts), frozenset(prefixes), kept, hidden_calls)
+
+
+def _call_lines(source: Source):
+    """Statements that are a call alone on a line with no semicolon after it."""
+    stack = [source.root]
+    while stack:
+        node = stack.pop()
+        stack.extend(node.children)
+        named = [child for child in node.named_children if child.type != "comment"]
+        if node.type != "expression_statement" or len(named) != 1:
+            continue
+        last, call = node.children[-1], named[0]
+        if not (last.is_missing and last.type == ";" and call.type == "call_expression"):
+            continue
+        first, final = source.lines(node)
+        span = source.span(first, first)
+        if first == final and span is not None and span.code_start == node.start_byte:
+            if not source.rest_of_line(node) or source.rest_of_line(node).startswith("//"):
+                yield node, first
+
+
+def _starts_in_text(source: Source, line: int) -> bool:
+    """Whether the first character of a line is inside a comment or a string.
+    Looked at in the file as it is: a hidden macro name is blank in `data`."""
+    chunk = source.raw[source.line_starts[line - 1] : source.line_starts[line]]
+    start = source.line_starts[line - 1] + len(chunk) - len(chunk.lstrip())
+    leaf = source.root.descendant_for_byte_range(start, start)
+    return leaf.type in _IN_TEXT or (leaf.child_count == 0 and leaf.start_byte < start)
 
 
 def parse_files(names: Iterable[str], source_dir: Path) -> dict[str, Source]:
@@ -210,6 +262,18 @@ class Touch:
         return self.is_statement and self.is_inside
 
 
+def is_statement(block: Node, index: int) -> bool:
+    """Whether a child of a block is one of its statements in sequence: not a
+    brace, an `#else`, the condition of an `#if`, or a comment."""
+    child = block.children[index]
+    return child.is_named and child.type != "comment" and block.field_name_for_child(index) is None
+
+
+def statements(block: Node) -> list[Node]:
+    """The statements of a block, in order."""
+    return [child for index, child in enumerate(block.children) if is_statement(block, index)]
+
+
 def touched(block: Node, span: Span, source: Source) -> list[Touch]:
     """Children of `block` that overlap `span`, comments left out."""
     found = []
@@ -218,15 +282,15 @@ def touched(block: Node, span: Span, source: Source) -> list[Touch]:
             continue
         if source.end(child) <= span.start or child.start_byte >= span.end:
             continue
-        is_statement = child.is_named and block.field_name_for_child(index) is None
+        is_statement_ = is_statement(block, index)
         is_inside = span.start <= child.start_byte and source.end(child) <= span.end
-        found.append(Touch(child, is_statement, is_inside))
+        found.append(Touch(child, is_statement_, is_inside))
     return found
 
 
 _OPENERS = frozenset({"{", "#if", "#ifdef", "#ifndef"})
 _CLOSERS = frozenset({"}", "#endif"})
-_CONDITIONALS = frozenset({b"#if", b"#ifdef", b"#ifndef", b"#elif", b"#else", b"#endif"})
+_CONDITIONAL_DIRECTIVES = frozenset({b"#if", b"#ifdef", b"#ifndef", b"#elif", b"#else", b"#endif"})
 
 
 def first_error(node: Node) -> Node | None:
@@ -248,7 +312,7 @@ def first_error(node: Node) -> Node | None:
 def is_stray_conditional(node: Node) -> bool:
     if node.type != "preproc_call":
         return False
-    return node.child_by_field_name("directive").text in _CONDITIONALS
+    return node.child_by_field_name("directive").text in _CONDITIONAL_DIRECTIVES
 
 
 def stray_conditional(node: Node, source: Source) -> Node | None:
