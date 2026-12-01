@@ -50,11 +50,13 @@ ALLOWED = ("PATH", "LD_LIBRARY_PATH", "LANG", "LC_ALL", "TZ") + tuple(
 )
 MARK = "WEAVEPROF_WORK"
 PLAN_VARIABLE = "WEAVEPROF_RUNONCE"  # the helper reads its plan from the file this names
-# Names of variables whose values must not turn up in anything a run leaves.
-SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSW|CREDENTIAL|AUTH|COOKIE", re.IGNORECASE)
+# Names that look like a secret's: never passed on, even when a vendor's prefix lets them in,
+# and their values must not turn up in anything a run leaves. XAUTHORITY is a path.
+SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSW|CREDENTIAL|(?<!X)AUTH|COOKIE", re.IGNORECASE)
 # Between `wrap` and the program: note when the program really starts, and its process.
 _STARTER = 'echo "$$" > "$0"; exec "$@"'
-_SCAN_LIMIT = 64 << 20  # bytes; larger files (saved outputs, records) are not searched
+_CHUNK = 64 << 20  # bytes of a file searched at a time
+_GRACE_S = 10  # after SIGTERM, how long the command and the program get to end
 
 
 def make_copy(source_dir: Path, input_dir: Path, work_dir: Path, name: str) -> Path:
@@ -69,6 +71,9 @@ def make_copy(source_dir: Path, input_dir: Path, work_dir: Path, name: str) -> P
             f"the input directory {input_dir} is inside the source directory; put it outside",
             "input_dir",
         )
+    if work_dir.is_dir() and any(work_dir.iterdir()) and not (work_dir / MARK).is_file():
+        # `clean` removes whatever carries the mark: never put it on someone else's directory
+        raise ValueError(f"{work_dir} is not empty and not a working directory of the engine")
     work_dir.mkdir(parents=True, exist_ok=True)
     (work_dir / MARK).touch()
     copy = work_dir / name
@@ -95,7 +100,8 @@ def build(copy_dir: Path, spec: RunSpec, log: Path) -> int:
     """Run the `build` commands in order; return the first non-zero exit status, else 0.
 
     Each is one shell command line, run with bash at the root of the copy,
-    outside `wrap`, with the same environment the tested program gets.
+    outside `wrap`, with the same environment the tested program gets, and
+    nothing on its standard input (the engine's may be the MCP connection).
     """
     env = _environment(spec, copy_dir, {})
     shell = shutil.which("bash") or "/bin/sh"
@@ -104,7 +110,12 @@ def build(copy_dir: Path, spec: RunSpec, log: Path) -> int:
             out.write(f"$ {command}\n")
             out.flush()
             done = subprocess.run(
-                [shell, "-c", command], cwd=copy_dir, env=env, stdout=out, stderr=subprocess.STDOUT
+                [shell, "-c", command],
+                cwd=copy_dir,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=subprocess.STDOUT,
             )
             if done.returncode != 0:
                 out.write(f"[exit status {done.returncode}]\n")
@@ -127,7 +138,11 @@ def run(
     collector in `command_prefix` starts (UI 1.4). The timeout counts from
     the moment the tested process starts, not from when `wrap` was started:
     a one-line shell between the two notes that moment. `wrap` must run the
-    command on this machine.
+    command on this machine, its arguments as they are ("$@").
+
+    When the run ends, whatever is left of the command's process group and
+    of the program's is killed. The program's group is known only if it was
+    still running at one of the checks (every 0.2 s).
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     work_dir = copy_dir.parent
@@ -150,17 +165,21 @@ def run(
             command,
             cwd=copy_dir,
             env=env,
+            stdin=subprocess.DEVNULL,
             stdout=out,
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
+        groups = {process.pid}  # start_new_session: the command leads a group of its own
         while process.poll() is None:
+            groups |= _group_of(started)
             if started.exists() and time.time() - started.stat().st_mtime > spec.timeout_s:
                 timed_out = True
-                _stop(process, started)
+                _stop(process, groups)
                 break
             time.sleep(0.2)
         exit_code = process.wait()
+        _signal(groups, signal.SIGKILL)  # what is left of either group: a run leaves nothing
     ended = time.time()
     start = started.stat().st_mtime if started.exists() else None
     results = sorted(out_dir.glob("process-*/result.json"))
@@ -186,18 +205,27 @@ def clean(work_dir: Path) -> None:
 
 def leaked(files: list[Path], environ: os._Environ | dict[str, str]) -> tuple[str, ...]:
     """Names (never values) of the engine's secret-looking environment
-    variables whose values turn up in any of these files."""
+    variables whose values turn up in any of these files.
+
+    Every file is searched whatever its size, a piece at a time, except the
+    saved outputs and records (`*.bin`): raw numbers, and the largest files.
+    """
     secrets = {
         name: value.encode()
         for name, value in environ.items()
         if SECRET_NAME.search(name) and len(value) >= 8
     }
-    found = set()
+    found: set[str] = set()
+    overlap = max((len(value) for value in secrets.values()), default=0)
     for path in files:
-        if not secrets or path.stat().st_size > _SCAN_LIMIT:
+        if not secrets or path.suffix == ".bin":
             continue
-        data = path.read_bytes()
-        found |= {name for name, value in secrets.items() if value in data}
+        with path.open("rb") as f:
+            tail = b""
+            while piece := f.read(_CHUNK):
+                data = tail + piece  # a value across two pieces is found too
+                found |= {name for name, value in secrets.items() if value in data}
+                tail = data[-overlap:]
     return tuple(sorted(found))
 
 
@@ -212,7 +240,8 @@ def _environment(spec: RunSpec, copy_dir: Path, extra: dict[str, str]) -> dict[s
 
 
 def _allowed(name: str) -> bool:
-    return any(name.startswith(a) if a.endswith("_") else name == a for a in ALLOWED)
+    listed = any(name.startswith(a) if a.endswith("_") else name == a for a in ALLOWED)
+    return listed and not SECRET_NAME.search(name)
 
 
 def _helper(work_dir: Path) -> Path:
@@ -230,26 +259,43 @@ def _helper(work_dir: Path) -> Path:
     return root
 
 
-def _stop(process: subprocess.Popen, started: Path) -> None:
-    """Stop the command and the tested program with everything it started.
-    They may be in different process groups: a lock script's `timeout` puts
-    the program in a group of its own."""
-    groups = {process.pid}
+def _group_of(started: Path) -> set[int]:
+    """The process group of the tested program, while it runs; empty before or after.
+    It may differ from the command's: a lock script's `timeout` gives the program
+    a group of its own."""
     try:
-        groups.add(os.getpgid(int(started.read_text().split()[0])))
+        group = os.getpgid(int(started.read_text().split()[0]))
     except (OSError, ValueError, IndexError):
-        pass
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        for group in groups:
-            try:
-                os.killpg(group, sig)
-            except ProcessLookupError:
-                pass
+        return set()
+    return set() if group == os.getpgrp() else {group}  # never the engine's own
+
+
+def _stop(process: subprocess.Popen, groups: set[int]) -> None:
+    """Ask the command and the program to end, and give both groups time to.
+    `wrap` ending is not enough: the program may be in another group and ignore
+    SIGTERM. What is still there afterwards, the caller kills."""
+    _signal(groups, signal.SIGTERM)
+    deadline = time.time() + _GRACE_S
+    while time.time() < deadline and (process.poll() is None or any(map(_alive, groups))):
+        time.sleep(0.1)
+
+
+def _signal(groups: set[int], sig: signal.Signals) -> None:
+    for group in groups:
         try:
-            process.wait(timeout=10)
-            return
-        except subprocess.TimeoutExpired:
-            continue
+            os.killpg(group, sig)
+        except ProcessLookupError:
+            pass
+
+
+def _alive(group: int) -> bool:
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def _rejected(what: str, where: str, **measured) -> Rejected:

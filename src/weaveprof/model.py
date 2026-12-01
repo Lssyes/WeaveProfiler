@@ -29,7 +29,12 @@ class RunPlan:
 
 @dataclass(frozen=True)
 class RunOutcome:
-    """What one run of the program under test left behind."""
+    """What one run of the program under test left behind.
+
+    `processes` holds only the result.json files that were written. The helper
+    writes none when it fails before starting (a second wp.run, a bad output
+    name, no plan): no process at all is a failed run, and run.log says why.
+    """
 
     exit_code: int | None  # of the whole command, `wrap` included; None if it was killed
     started: bool  # whether the tested program started at all (`wrap` may have stopped first)
