@@ -58,7 +58,9 @@ class Timeline:
 
     warps_per_cta: int
     # One row per warp that opened: segment, cta, warp, sm, start, end (ns),
-    # closed (it wrote its exit anchor), lost (records that did not fit).
+    # closed (it wrote its exit anchor), lost (records that did not fit),
+    # records (its probes' records), launches (of the kernel it saw), and the
+    # header's flags unwrapped and stale (UI appendix 29, 30).
     warps: Any
     # Per declaration of probe.json, by its pointer ("/regions/3",
     # "/async/0/wait/1"): one row per execution: segment, start, end (ns),
@@ -73,3 +75,7 @@ class Timeline:
     unpaired: dict[str, int]  # per declaration: begins or ends that did not pair up
     out_of_order: int  # records whose time is before the one before them in the same warp
     unknown_tags: int  # probe records whose id is not in the plan (a damaged or wrong build)
+    # Per async operation ("/async/0"): waits with no issue to pair with.
+    waits_without_issue: dict[str, int]
+    # The tags of the first record that is earlier than the one before it, and of that one.
+    first_out_of_order: tuple[int, int] | None

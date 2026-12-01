@@ -47,6 +47,10 @@ WARP = np.dtype(
         ("end", "<f8"),
         ("closed", "?"),
         ("lost", "<i8"),
+        ("records", "<i8"),
+        ("launches", "<i8"),
+        ("unwrapped", "?"),
+        ("stale", "?"),
     ]
 )
 SPAN = np.dtype(
@@ -108,7 +112,10 @@ def timeline_of(buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan)
     time = t0[row] + (cycles - c0[row]) * rate[row]
     tags = chosen["tag"]
     same = row[1:] == row[:-1]
-    out_of_order = int(((np.diff(cycles) < 0) & same).sum())
+    backwards = np.nonzero((np.diff(cycles) < 0) & same)[0]
+    first_out_of_order = (
+        (int(tags[backwards[0]]), int(tags[backwards[0] + 1])) if len(backwards) else None
+    )
     warps = np.zeros(len(opened), WARP)
     warps["segment"] = opened
     warps["cta"], warps["warp"] = opened // warps_per_cta, opened % warps_per_cta
@@ -116,7 +123,9 @@ def timeline_of(buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan)
     warps["start"] = t0
     end_cycles = np.where(closed, c1, flat["clock"][last].astype(np.int64))
     warps["end"] = np.where(closed, t1, t0 + (end_cycles - c0) * rate)
-    warps["closed"], warps["lost"] = closed, buffer.lost[opened]
+    warps["closed"], warps["lost"], warps["records"] = closed, buffer.lost[opened], lengths
+    warps["launches"] = buffer.launches[opened]
+    warps["unwrapped"], warps["stale"] = buffer.unwrapped[opened], buffer.stale[opened]
 
     tag_of = {
         (mark.ref, mark.kind): site.id | (0 if site.before else END)
@@ -149,9 +158,43 @@ def timeline_of(buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan)
             issue["segment"], issue["time"] = opened[row[hit]], time[hit]
             issue["slot"] = chosen["aux"][hit]
             issues[ref.rsplit("/", 1)[0]] = issue
+    waits_without_issue = {}
+    for op in sorted({ref.split("/wait/")[0] for ref in spans if "/wait/" in ref} | set(issues)):
+        waits = _waits_of(spans, op)
+        empty = np.zeros(0, ISSUE)
+        waits_without_issue[op] = int(
+            _beyond_issues(waits, issues.get(op, empty), warps_per_cta).sum()
+        )
     return Timeline(
-        warps_per_cta, warps, spans, table, tuple(refs), issues, unpaired, out_of_order, unknown
+        warps_per_cta,
+        warps,
+        spans,
+        table,
+        tuple(refs),
+        issues,
+        unpaired,
+        len(backwards),
+        unknown,
+        waits_without_issue,
+        first_out_of_order,
     )
+
+
+def _waits_of(spans: dict[str, np.ndarray], op: str) -> np.ndarray:
+    """All waits on one async operation, from all its wait points, in time order in each warp."""
+    found = [span for ref, span in spans.items() if ref.startswith(op + "/wait/")]
+    waits = np.concatenate(found) if found else np.zeros(0, SPAN)
+    return waits[np.lexsort((waits["start"], waits["segment"]))]
+
+
+def _beyond_issues(waits: np.ndarray, issue: np.ndarray, warps_per_cta: int) -> np.ndarray:
+    """Which waits have no issue to pair with: a warp's k-th wait on slot s, when its
+    CTA issued fewer than k on s. `waits` in time order within each warp."""
+    issued = _counts(
+        _key(issue["segment"] // warps_per_cta, issue["slot"]),
+        _key(waits["segment"] // warps_per_cta, waits["slot"]),
+    )
+    return _rank_within(_key(waits["segment"], waits["slot"])) >= issued
 
 
 def _record_count(buffer: records.Buffer, opened: np.ndarray) -> np.ndarray:
@@ -447,10 +490,7 @@ def _consumer(facts: _Facts, group: str, waits: np.ndarray, issue: np.ndarray, r
     waits = waits[np.lexsort((waits["start"], waits["segment"]))]
     cta = waits["segment"] // t.warps_per_cta
     issue_cta = issue["segment"] // t.warps_per_cta
-    # Issues of this slot in this CTA; waits on it before this one in this warp.
-    issued = _counts(_key(issue_cta, issue["slot"]), _key(cta, waits["slot"]))
-    rank = _rank_within(_key(waits["segment"], waits["slot"]))
-    unpaired = int((rank >= issued).sum())
+    unpaired = int(_beyond_issues(waits, issue, t.warps_per_cta).sum())
     # In flight at a wait: issues in its CTA so far, minus waits before it in this warp.
     so_far = _count_before(issue_cta, issue["time"], cta, waits["start"])
     in_flight = so_far - _rank_within(waits["segment"])

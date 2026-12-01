@@ -37,6 +37,9 @@ class Check(str, Enum):
     """What a problem is about: a blocking check (Spec 4.4) or an earlier step."""
 
     INPUT = "input"
+    OUTPUT = "output"
+    RECORDS = "records"
+    OVERHEAD = "overhead"
 
 
 class Action(str, Enum):
@@ -46,4 +49,8 @@ class Action(str, Enum):
     MOVE = "move"  # the declared lines are not a place a probe can go
     SET_ROLE = "set_role"
     ADD_SOURCE = "add_source"
+    WIDEN = "widen"  # record less often: put the probe around a loop instead of inside it
+    REMOVE = "remove"
+    MAKE_CALL_REPEATABLE = "make_call_repeatable"  # `call` changes what it reads (UI 1.6)
+    DECLARE_TOLERANCE = "declare_tolerance"  # a human decides how much difference is allowed
     NONE = "none"
