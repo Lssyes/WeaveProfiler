@@ -19,6 +19,9 @@ from weaveprof.platforms.base import Platform
 
 class Nvidia:
     name = "nvidia"
+    # The toolkit's location, which devices are visible, and the rest of the
+    # CUDA_ and NVIDIA_ variables (none of them holds a credential).
+    environment = ("CUDA_", "NVIDIA_")
 
     def collector_command(
         self, mode: HardwareMode, trace_only: bool, env: Mapping[str, str], raw_dir: Path

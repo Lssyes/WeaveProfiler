@@ -10,16 +10,35 @@ Each record gets its fields from the change that first produces one.
 """
 
 from dataclasses import dataclass
+from pathlib import Path
 
 
 @dataclass(frozen=True)
 class RunPlan:
-    """What one run of the program under test does inside the helper library (UI 1.5)."""
+    """What one run of the program under test does inside the helper library (UI 1.5).
+
+    The runner writes it, with where to write, into the file the helper reads.
+    """
+
+    calls: int  # how many times `call` is called
+    save_outputs: tuple[int, ...] = ()  # after which calls the outputs are saved, counted from 1
+    record_call: int | None = None  # after which call the record buffer is saved
+    mark_call: int | None = None  # around which call the collector's markers go
+    buffer_bytes: int | None = None  # size of the record buffer; None for the original build
 
 
 @dataclass(frozen=True)
 class RunOutcome:
     """What one run of the program under test left behind."""
+
+    exit_code: int | None  # of the whole command, `wrap` included; None if it was killed
+    started: bool  # whether the tested program started at all (`wrap` may have stopped first)
+    timed_out: bool  # killed for running longer than run.json's timeout_s
+    queued_s: float  # from starting the command until the tested program started
+    ran_s: float  # from then until it ended
+    processes: tuple[dict, ...]  # what each tested process reported (the helper's result.json)
+    log: Path  # everything the command wrote, `wrap` included
+    leaked: tuple[str, ...]  # names of environment variables whose values turned up in the files
 
 
 @dataclass(frozen=True)
