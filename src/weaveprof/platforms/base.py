@@ -31,6 +31,10 @@ class Platform(Strict):
 
 class Vendor(Protocol):
     name: str
+    # Environment variables a program on this vendor's devices needs from the
+    # engine's environment, passed through the runner's allow-list. A name
+    # ending in "_" stands for every variable that starts with it.
+    environment: tuple[str, ...]
 
     def collector_command(
         self, mode: HardwareMode, trace_only: bool, env: Mapping[str, str], raw_dir: Path
