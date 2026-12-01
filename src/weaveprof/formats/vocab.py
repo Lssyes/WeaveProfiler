@@ -43,6 +43,7 @@ class Action(str, Enum):
     """What the engine suggests doing about a problem (UI 4.3)."""
 
     FIX_INPUT = "fix_input"  # the file itself is malformed
+    MOVE = "move"  # the declared lines are not a place a probe can go
     SET_ROLE = "set_role"
     ADD_SOURCE = "add_source"
     NONE = "none"

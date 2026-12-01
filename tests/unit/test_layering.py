@@ -55,7 +55,7 @@ def _files(layer: set[str]) -> list[Path]:
     files = []
     for name in sorted(layer):
         single = ROOT / f"{name}.py"
-        files += [single] if single.exists() else sorted((ROOT / name).glob("*.py"))
+        files += [single] if single.exists() else sorted((ROOT / name).rglob("*.py"))
     return files
 
 

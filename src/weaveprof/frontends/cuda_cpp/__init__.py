@@ -5,7 +5,11 @@ location of probe.json against the rules of UI 2.4, and writing the
 instrumented copy using the macros of the CUDA C++ recorder.
 Not responsible for: the recorder itself (recorders), building or running.
 
-Not implemented yet.
+    tree   the syntax tree of one file, and how lines map onto it
+    local  where probes go, as far as one function can tell
+
+Not implemented yet: `plan`, which also needs what probes require between
+functions; `write`; `find_binaries`.
 """
 
 from pathlib import Path

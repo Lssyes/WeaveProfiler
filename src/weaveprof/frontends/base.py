@@ -7,10 +7,46 @@ what a record looks like (recorders).
 """
 
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Protocol
 
 from weaveprof.formats.probe import ProbeSpec
+
+
+class SiteKind(str, Enum):
+    REGION_BEGIN = "region_begin"
+    REGION_END = "region_end"
+    ISSUE = "issue"
+    WAIT_BEGIN = "wait_begin"
+    WAIT_END = "wait_end"
+
+
+@dataclass(frozen=True)
+class Mark:
+    """What a record from a probe site means for one declaration of probe.json."""
+
+    kind: SiteKind
+    ref: str  # JSON pointer into probe.json, e.g. "/regions/3" or "/async/0/wait/1"
+    text: str  # the source line the declaration points at, echoed in the summary
+
+
+@dataclass(frozen=True)
+class ProbeSite:
+    """One place where the instrumented copy writes a record."""
+
+    id: int  # goes into the record's tag; counted from 1
+    file: str
+    line: int
+    before: bool  # inserted before `line`, otherwise after it
+    # Usually one. Several when declarations share a place: two async
+    # operations waited for on one line, or a wait that is also a region.
+    # They share the probe and its record (UI 2.5).
+    # "After line 9" and "before line 10" are two sites in the same gap; in
+    # the instrumented text the first comes first.
+    marks: tuple[Mark, ...]
+    slot: str | None  # source expression recorded with it, for async operations
+    loops: tuple[tuple[int, int], ...]  # line ranges of the enclosing loops, innermost first
 
 
 @dataclass(frozen=True)
