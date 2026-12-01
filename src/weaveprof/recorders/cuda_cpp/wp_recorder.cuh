@@ -38,6 +38,17 @@
 //   this function records. Nothing in the records would show it, so the slot
 //   is flagged instead, and the engine refuses the run.
 //
+//   The other way round is caught too: the caller writing with its own cursor
+//   while it has handed it over. A lambda that records, handed to the callee,
+//   does that: it has no scope object of its own and uses the caller's cursor
+//   by reference, so its records land on top of the callee's. WP_OUT keeps a
+//   copy of the cursor in the caller's scope object; WP_IN compares it with
+//   the cursor and flags the slot if they differ. The copy is kept there and
+//   not in the slot header because calls nest: the callee's own WP_OUT would
+//   overwrite a copy in the header. When nothing can write with the caller's
+//   cursor during the call, the compiler sees that the two are equal and the
+//   copy and the compare cost nothing.
+//
 // The constants, defined by the injector before this text:
 //
 //   WP_NSLOTS          number of slots the host mapped
@@ -69,6 +80,8 @@
 #define WP_STATE_OPEN 1u              // the profiled launch is running
 #define WP_STATE_CLOSED 2u            // it has returned
 #define WP_FLAG_UNWRAPPED 4u          // stays set: some call was not wrapped (see above)
+#define WP_FLAG_STALE 8u              // stays set: a caller wrote while its cursor was handed over
+#define WP_FLAGS_ (WP_FLAG_UNWRAPPED | WP_FLAG_STALE)
 // Header word 1: the index of the next record, and whether the cursor was handed over.
 #define WP_HANDED 0x80000000u
 
@@ -139,6 +152,16 @@ __device__ __forceinline__ void hand_over(uint32_t cur) {
     if (cur != WP_INERT) header(WP_SLOT_OF_(cur))[1] = WP_INDEX_(cur) | WP_HANDED;
 }
 
+// Back from a wrapped call: `held` is the cursor as it was handed over, `cur`
+// as it is now. If they differ, something wrote with the caller's cursor while
+// the callee held it: flag the slot. An inert cursor never changes.
+__device__ __forceinline__ void check_held(uint32_t held, uint32_t cur) {
+    if (cur != held) {
+        uint32_t* h = header(WP_SLOT_OF_(held));
+        h[0] = h[0] | WP_FLAG_STALE;
+    }
+}
+
 // Two records that tie the cycle counter of this warp to wall time and say
 // which SM it runs on. Returns the cursor after them.
 __device__ __forceinline__ uint32_t anchor(uint32_t cur, uint32_t tag) {
@@ -165,16 +188,18 @@ __device__ __forceinline__ uint32_t anchor(uint32_t cur, uint32_t tag) {
 // entry, hand it back on every way out.
 struct Scope {
     uint32_t cur;
+    uint32_t held = WP_INERT;   // the cursor as WP_OUT handed it over
     __device__ __forceinline__ Scope() : cur(take()) {}
     __device__ __forceinline__ ~Scope() { hand_over(cur); }
-    __device__ __forceinline__ void out() const { hand_over(cur); }
-    __device__ __forceinline__ void in() { cur = take(); }
+    __device__ __forceinline__ void out() { held = cur; hand_over(cur); }
+    __device__ __forceinline__ void in() { check_held(held, cur); cur = take(); }
 };
 
 // In the entry function of the profiled kernel: open the slot on entry, if
 // this is the launch to record, and close it on every way out.
 struct KernelScope {
     uint32_t cur;
+    uint32_t held = WP_INERT;   // the cursor as WP_OUT handed it over
     __device__ __forceinline__ KernelScope() : cur(WP_INERT) {
         const uint32_t slot = lane0_slot();
         if (slot == WP_INERT) return;
@@ -200,10 +225,10 @@ struct KernelScope {
         if (WP_HAS_ROOM_(cur, 2)) cur = anchor(cur, WP_TAG_CLOSE);
         else h[3] += 2;   // the slot is full: the exit anchor is lost too
         h[1] = WP_INDEX_(cur);
-        h[0] = WP_STATE_CLOSED | (h[0] & WP_FLAG_UNWRAPPED);
+        h[0] = WP_STATE_CLOSED | (h[0] & WP_FLAGS_);
     }
-    __device__ __forceinline__ void out() const { hand_over(cur); }
-    __device__ __forceinline__ void in() { cur = take(); }
+    __device__ __forceinline__ void out() { held = cur; hand_over(cur); }
+    __device__ __forceinline__ void in() { check_held(held, cur); cur = take(); }
 };
 
 }  // namespace wp

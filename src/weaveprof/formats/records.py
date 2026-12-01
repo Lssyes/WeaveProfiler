@@ -25,6 +25,7 @@ RECORD = np.dtype([("clock", "<u8"), ("tag", "<u4"), ("aux", "<u4")])
 STATE_OPEN = 1  # the profiled launch was still running
 STATE_CLOSED = 2  # it returned; `count` is final
 FLAG_UNWRAPPED = 4  # in the state word: a function with probes was entered by a call not wrapped
+FLAG_STALE = 8  # in the state word: a caller wrote with its cursor while it was handed over
 HANDED = 0x8000_0000  # in the count word: the cursor was left in the header, not held
 
 TAG_END = 0x8000_0000  # set by the injector in the id of a probe that ends something
@@ -46,6 +47,7 @@ class Buffer:
 
     state: np.ndarray  # per slot: STATE_OPEN, STATE_CLOSED, or 0 if never opened
     unwrapped: np.ndarray  # per slot: a call to a function with probes was not wrapped
+    stale: np.ndarray  # per slot: a caller wrote while a callee held its cursor
     count: np.ndarray  # per slot: records in the slot, the header included
     launches: np.ndarray  # per slot: launches of the kernel this warp saw
     lost: np.ndarray  # per slot: records that did not fit
@@ -64,6 +66,7 @@ def split(raw: bytes, slot_log2: int, n_slots: int) -> Buffer:
     return Buffer(
         state=headers[:, 0] & (STATE_OPEN | STATE_CLOSED),
         unwrapped=(headers[:, 0] & FLAG_UNWRAPPED) != 0,
+        stale=(headers[:, 0] & FLAG_STALE) != 0,
         count=headers[:, 1] & ~np.uint32(HANDED),
         launches=headers[:, 2],
         lost=headers[:, 3],

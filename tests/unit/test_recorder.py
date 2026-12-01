@@ -28,6 +28,7 @@ def test_header_and_python_agree_on_the_layout():
     assert header["WP_STATE_OPEN"] == records.STATE_OPEN
     assert header["WP_STATE_CLOSED"] == records.STATE_CLOSED
     assert header["WP_FLAG_UNWRAPPED"] == records.FLAG_UNWRAPPED
+    assert header["WP_FLAG_STALE"] == records.FLAG_STALE
     assert header["WP_HANDED"] == records.HANDED
     assert header["WP_TAG_OPEN"] == records.TAG_OPEN
     assert header["WP_TAG_CLOSE"] == records.TAG_CLOSE
@@ -65,6 +66,7 @@ def test_split_takes_a_buffer_apart_by_slot():
     words = raw[: 3 * 4 * 16].view("<u4").reshape(3, 4, 4)  # slot, record, word
     words[1, 0] = [records.STATE_CLOSED, 3, 1, 5]  # header of slot 1
     words[2, 0] = [records.STATE_CLOSED | records.FLAG_UNWRAPPED, records.HANDED | 7, 1, 0]
+    words[1, 0, 0] |= records.FLAG_STALE
     words[1, 1] = [0x89ABCDEF, 0x01234567, records.TAG_OPEN, 68]
     words[1, 2] = [7, 0, records.TAG_END | 9, 4]
     raw[3 * 4 * 16 :].view("<u4")[:] = [78, 1, 1, 384, 1, 1]
@@ -72,6 +74,7 @@ def test_split_takes_a_buffer_apart_by_slot():
     buffer = records.split(raw.tobytes(), slot_log2=2, n_slots=3)
     assert list(buffer.state) == [0, records.STATE_CLOSED, records.STATE_CLOSED]
     assert list(buffer.unwrapped) == [False, False, True]
+    assert list(buffer.stale) == [False, True, False]
     assert buffer.count[2] == 7
     assert (buffer.count[1], buffer.launches[1], buffer.lost[1]) == (3, 1, 5)
     assert buffer.records.shape == (3, 4)
