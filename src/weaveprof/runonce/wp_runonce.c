@@ -53,7 +53,9 @@ WP_FUNCTIONS(WP_POINTER)
 /* Keep a sentence about a failure for wp_error(); returns the code it was given. */
 static int fail(CUresult code, const char* format, ...) {
     const char* name = "";
-    if (p_cuGetErrorName) p_cuGetErrorName(code, &name);
+    /* Only for an error of the driver, and only once it is open: while wp_open is
+     * still loading it, the library may already be closed again. */
+    if (code != CUDA_SUCCESS && g_driver) p_cuGetErrorName(code, &name);
     va_list args;
     va_start(args, format);
     int n = vsnprintf(g_error, sizeof g_error, format, args);
@@ -111,7 +113,11 @@ int wp_open(int* ordinal, char uuid[33], char bus[32]) {
 }
 
 /* Wait for the device. An error left by an earlier launch shows up here. */
+#define WP_OPENED() \
+    if (!g_driver) return fail(CUDA_SUCCESS, "the driver is not open: wp_open has not succeeded")
+
 int wp_sync(void) {
+    WP_OPENED();
     WP_CHECK(p_cuCtxSynchronize(), "the device reported an error");
     return 0;
 }
@@ -119,6 +125,7 @@ int wp_sync(void) {
 /* Map `bytes` of device memory at the fixed address and clear it. Never
  * anywhere else: the instrumented kernel has the address compiled in. */
 int wp_map(unsigned long long bytes) {
+    WP_OPENED();
     if (g_buffer) return fail(CUDA_SUCCESS, "the record buffer is already mapped");
     CUdevice device;
     WP_CHECK(p_cuCtxGetDevice(&device), "no current context");
@@ -177,6 +184,7 @@ int wp_read(void* host, unsigned long long offset, unsigned long long bytes) {
 
 /* Copy `bytes` from a device address the program owns (an output) to the host. */
 int wp_copy(void* host, unsigned long long device, unsigned long long bytes) {
+    WP_OPENED();
     WP_CHECK(p_cuMemcpyDtoH(host, (CUdeviceptr)device, (size_t)bytes), "cannot copy an output to the host");
     return 0;
 }
@@ -184,6 +192,7 @@ int wp_copy(void* host, unsigned long long device, unsigned long long bytes) {
 /* Start (1) or stop (0) the range a collector started with a profiler-API
  * capture range records. Without a collector these do nothing. */
 int wp_mark(int start) {
+    WP_OPENED();
     if (start) WP_CHECK(p_cuProfilerStart(), "cannot start the profiler range");
     else WP_CHECK(p_cuProfilerStop(), "cannot stop the profiler range");
     return 0;
