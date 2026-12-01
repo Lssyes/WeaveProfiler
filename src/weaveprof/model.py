@@ -53,3 +53,4 @@ class Timeline:
     issues: dict[str, Any]
     unpaired: dict[str, int]  # per declaration: begins or ends that did not pair up
     out_of_order: int  # records whose time is before the one before them in the same warp
+    unknown_tags: int  # probe records whose id is not in the plan (a damaged or wrong build)

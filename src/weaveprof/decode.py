@@ -76,19 +76,28 @@ def timeline_of(buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan)
     opened = np.nonzero(buffer.state != 0)[0]
     flat = buffer.records.reshape(-1)
     size = buffer.records.shape[1]
-    count = buffer.count[opened].astype(np.int64)
-    closed = (buffer.state[opened] == records.STATE_CLOSED) & (count >= _FIRST + 2)
-    # Each warp's line from cycles to ns: the entry anchor and, if there is one, the exit anchor.
     base = opened * size
-    t0 = flat["clock"][base + 1].astype(np.float64)
-    c0 = flat["clock"][base + 2].astype(np.int64)
+    count = _record_count(buffer, opened)
+    # Closed with its exit anchor: the last two records are the anchor and its cycle count. A
+    # full segment is marked closed too, but has no room for them: its last records are probes.
     last = base + np.maximum(count - 1, 2)
-    t1 = np.where(closed, flat["clock"][last - 1], 0).astype(np.float64)
+    closed = (
+        (count >= _FIRST + 2)
+        & (flat["tag"][last - 1] == records.TAG_CLOSE)
+        & (flat["tag"][last] == records.TAG_CLOCK)
+    )
+    # Each warp's line from cycles to ns: the entry anchor and, if there is one, the exit anchor.
+    # The global timer counts ns since the epoch (about 1.8e18): subtract the earliest entry as
+    # integers first, or a float64 would keep it only to the nearest 256 ns.
+    wall0 = flat["clock"][base + 1].astype(np.int64)
+    origin = wall0.min() if len(opened) else 0
+    t0 = (wall0 - origin).astype(np.float64)
+    t1 = np.where(closed, flat["clock"][last - 1].astype(np.int64) - origin, 0).astype(np.float64)
+    c0 = flat["clock"][base + 2].astype(np.int64)
     c1 = np.where(closed, flat["clock"][last], 0).astype(np.int64)
     good = closed & (c1 > c0)
     rate = np.full(len(opened), np.median((t1 - t0)[good] / (c1 - c0)[good]) if good.any() else 1.0)
     rate[good] = (t1 - t0)[good] / (c1 - c0)[good]
-    origin = t0.min() if len(opened) else 0.0
     # The probes' records, all warps after one another, in each warp's order.
     stop = np.where(closed, count - 2, count)
     lengths = np.maximum(stop - _FIRST, 0)
@@ -96,7 +105,7 @@ def timeline_of(buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan)
     offset = np.arange(lengths.sum()) - np.repeat(np.cumsum(lengths) - lengths, lengths)
     chosen = flat[base[row] + _FIRST + offset]
     cycles = chosen["clock"].astype(np.int64)
-    time = t0[row] - origin + (cycles - c0[row]) * rate[row]
+    time = t0[row] + (cycles - c0[row]) * rate[row]
     tags = chosen["tag"]
     same = row[1:] == row[:-1]
     out_of_order = int(((np.diff(cycles) < 0) & same).sum())
@@ -104,11 +113,9 @@ def timeline_of(buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan)
     warps["segment"] = opened
     warps["cta"], warps["warp"] = opened // warps_per_cta, opened % warps_per_cta
     warps["sm"] = flat["aux"][base + 1]
-    warps["start"] = t0 - origin
-    end_cycles = np.where(
-        closed, c1, flat["clock"][base + np.maximum(count - 1, 2)].astype(np.int64)
-    )
-    warps["end"] = np.where(closed, t1 - origin, t0 - origin + (end_cycles - c0) * rate)
+    warps["start"] = t0
+    end_cycles = np.where(closed, c1, flat["clock"][last].astype(np.int64))
+    warps["end"] = np.where(closed, t1, t0 + (end_cycles - c0) * rate)
     warps["closed"], warps["lost"] = closed, buffer.lost[opened]
 
     tag_of = {
@@ -133,6 +140,7 @@ def timeline_of(buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan)
     table = _nest(nested)
     for index, ref in enumerate(refs):
         spans[ref]["parent"] = table["parent"][table["ref"] == index]
+    unknown = int((~np.isin(tags, np.fromiter(tag_of.values(), np.uint32, len(tag_of)))).sum())
     issues = {}
     for (ref, kind), tag in sorted(tag_of.items()):
         if kind == SiteKind.ISSUE:
@@ -141,7 +149,22 @@ def timeline_of(buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan)
             issue["segment"], issue["time"] = opened[row[hit]], time[hit]
             issue["slot"] = chosen["aux"][hit]
             issues[ref.rsplit("/", 1)[0]] = issue
-    return Timeline(warps_per_cta, warps, spans, table, tuple(refs), issues, unpaired, out_of_order)
+    return Timeline(
+        warps_per_cta, warps, spans, table, tuple(refs), issues, unpaired, out_of_order, unknown
+    )
+
+
+def _record_count(buffer: records.Buffer, opened: np.ndarray) -> np.ndarray:
+    """Where each opened warp's records end. A closed segment's header says so. A
+    segment left open (the kernel stopped by trap or exit) still holds the count
+    of its last hand-over or opening; the buffer was cleared before the call, so
+    its records end at the first all-zero one (probe ids start at 1)."""
+    count = buffer.count[opened].astype(np.int64)
+    for i in np.nonzero(buffer.state[opened] == records.STATE_OPEN)[0]:
+        rows = buffer.records[opened[i]]
+        empty = np.nonzero((rows["tag"][count[i] :] == 0) & (rows["clock"][count[i] :] == 0))[0]
+        count[i] += empty[0] if len(empty) else len(rows) - count[i]
+    return count
 
 
 def _pair(tags: np.ndarray, begin: int, end: int, row: np.ndarray) -> tuple[np.ndarray, int]:
@@ -230,6 +253,11 @@ def _groups(timeline: Timeline, probe: ProbeSpec) -> dict[int, str]:
             "+".join(roles) if roles else f"warps {_warp_list(warps)}" if executed else "(无阶段)"
         )
         names |= {warp: name for warp in warps}
+    # Two groups with the same roles but different regions keep apart: add their warps.
+    shared = [n for n in set(names.values()) if sum(names[w[0]] == n for w in by_set.values()) > 1]
+    for warps in by_set.values():
+        if names[warps[0]] in shared:
+            names |= {warp: f"{names[warp]} (warps {_warp_list(warps)})" for warp in warps}
     return names
 
 
@@ -266,10 +294,13 @@ def _group_rows(facts: _Facts) -> list[dict]:
     top = table["parent"] == -1
     waiting_refs = [i for i, ref in enumerate(t.refs) if _region(facts, ref).waiting]
     waiting = np.isin(table["ref"], waiting_refs)
-    parent_waiting = np.zeros(len(table), bool)
-    has_parent = table["parent"] >= 0
-    parent_waiting[has_parent] = waiting[table["parent"][has_parent]]
     waits = [s for ref, s in t.spans.items() if "/wait/" in ref]
+    # Everything that counts as waiting, as intervals: waiting regions and waits on async
+    # operations. They overlap (a wait inside a waiting region, one wait point shared by two
+    # operations, waiting regions inside one another): a union per warp counts each ns once.
+    spans = [table[waiting][["segment", "start", "end"]]] + [
+        w[["segment", "start", "end"]] for w in waits
+    ]
     rows = []
     for name in dict.fromkeys(facts.group_of_warp.values()):
         warps = [w for w, g in facts.group_of_warp.items() if g == name]
@@ -278,15 +309,9 @@ def _group_rows(facts: _Facts) -> list[dict]:
         in_group = np.isin(table["segment"], segments)
         length = table["end"] - table["start"]
         covered = length[top & in_group].sum()
-        outer = waiting & ~parent_waiting & in_group  # waiting regions not inside another one
-        waited = length[outer].sum()
-        wait_spans = [s[np.isin(s["segment"], segments)] for s in waits]
-        wait_spans = [s for s in wait_spans if len(s)]
-        # Waits on async operations count where no waiting region already covers them.
-        for span in wait_spans:
-            free = ~_inside(span, table[outer])
-            waited += (span["end"] - span["start"])[free].sum()
-        any_wait = bool(waiting[in_group].any() or wait_spans)
+        mine_waiting = [x[np.isin(x["segment"], segments)] for x in spans]
+        waited = _union_length(np.concatenate(mine_waiting)) if spans else 0.0
+        any_wait = any(len(x) for x in mine_waiting)
         rows.append(
             {
                 "name": name,
@@ -303,21 +328,18 @@ def _pct(part: float, whole: float) -> float:
     return round(100 * float(part) / float(whole), 1) if whole else 0.0
 
 
-def _inside(spans: np.ndarray, outer: np.ndarray) -> np.ndarray:
-    """Whether each span lies within one of `outer` (same warp). The outer ones
-    do not overlap within a warp, so the candidate is the last one starting
-    before the span."""
-    if not len(outer) or not len(spans):
-        return np.zeros(len(spans), bool)
-    order = np.lexsort((outer["start"], outer["segment"]))
-    seg, start, end = outer["segment"][order], outer["start"][order], outer["end"][order]
-    key = seg * 1e13 + start
-    at = np.searchsorted(key, spans["segment"] * 1e13 + spans["start"], "right") - 1
-    ok = at >= 0
-    hit = np.zeros(len(spans), bool)
-    found = at[ok]
-    hit[ok] = (seg[found] == spans["segment"][ok]) & (end[found] >= spans["end"][ok])
-    return hit
+def _union_length(spans: np.ndarray) -> float:
+    """Total length of the union of intervals, taken per warp (segment)."""
+    if not len(spans):
+        return 0.0
+    order = np.lexsort((spans["start"], spans["segment"]))
+    seg, start, end = spans["segment"][order], spans["start"][order], spans["end"][order]
+    # Running end of the intervals so far in the same warp: shift each warp past the one before,
+    # so that one running maximum serves all of them.
+    shift = np.cumsum(np.concatenate([[0], seg[1:] != seg[:-1]])) * (float(end.max()) + 1.0)
+    reach = np.maximum.accumulate(end + shift)
+    before = np.concatenate([[-np.inf], reach[:-1]])
+    return float(np.maximum(0.0, (end + shift) - np.maximum(start + shift, before)).sum())
 
 
 def _region(facts: _Facts, ref: str):
@@ -427,12 +449,13 @@ def _consumer(facts: _Facts, group: str, waits: np.ndarray, issue: np.ndarray, r
     rank = _rank_within(_key(waits["segment"], waits["slot"]))
     unpaired = int((rank >= issued).sum())
     # In flight at a wait: issues in its CTA so far, minus waits before it in this warp.
-    order = np.lexsort((issue["time"], issue_cta))
-    issue_key = issue_cta[order] * 1e13 + issue["time"][order]
-    so_far = np.searchsorted(issue_key, cta * 1e13 + waits["start"], "right") - np.searchsorted(
-        issue_key, cta * 1e13
-    )
+    so_far = _count_before(issue_cta, issue["time"], cta, waits["start"])
     in_flight = so_far - _rank_within(waits["segment"])
+    # It means something only if each waiting warp waits for every issue of its CTA; when
+    # warps take turns (pingpong) it would grow without end, so it is left out.
+    per_warp = np.bincount(np.unique(waits["segment"], return_inverse=True)[1].ravel())
+    issues_of = _counts(issue_cta, np.unique(waits["segment"]) // t.warps_per_cta)
+    every = bool(len(waits)) and bool((per_warp >= issues_of).all())
     duration = waits["end"] - waits["start"]
     total = _time_of(facts, np.unique(waits["segment"]))
     return {
@@ -440,7 +463,7 @@ def _consumer(facts: _Facts, group: str, waits: np.ndarray, issue: np.ndarray, r
         "waits": int(len(waits)),
         "unpaired": unpaired + _unpaired_waits(t, ref),
         "in_flight": {"mean": round(float(in_flight.mean()), 2), "max": int(in_flight.max())}
-        if len(waits)
+        if every
         else None,
         "exposed_wait": {
             "share_of_group_pct": _pct(duration.sum(), total),
@@ -448,6 +471,23 @@ def _consumer(facts: _Facts, group: str, waits: np.ndarray, issue: np.ndarray, r
             "p99_us": _us(duration, 99),
         },
     }
+
+
+def _count_before(major: np.ndarray, time: np.ndarray, at_major: np.ndarray, at: np.ndarray):
+    """For each (at_major, at): how many (major, time) have the same major and a time
+    not after it. Sorted together, without packing the two into one float."""
+    n = len(major)
+    kind = np.concatenate([np.zeros(n), np.ones(len(at_major))])  # at equal times, issues first
+    order = np.lexsort((kind, np.concatenate([time, at]), np.concatenate([major, at_major])))
+    is_issue = order < n
+    issues_so_far = np.cumsum(is_issue)
+    keys = np.concatenate([major, at_major])[order]
+    first = np.concatenate([[True], keys[1:] != keys[:-1]])
+    group_start = np.maximum.accumulate(np.where(first, np.arange(len(order)), 0))
+    before_group = np.where(group_start > 0, issues_so_far[group_start - 1], 0)
+    counted = np.empty(len(at_major), np.int64)
+    counted[order[~is_issue] - n] = (issues_so_far - before_group)[~is_issue]
+    return counted
 
 
 def _unpaired_waits(t: Timeline, ref: str) -> int:

@@ -74,7 +74,8 @@ def make(segments: dict, n_segments: int = 4, size_log2: int = K) -> records.Buf
             i += 1
         closed = d.get("closed", True)
         if closed:
-            rec[i] = (int(t0 + (d["end"] - c0) * rate), records.TAG_CLOSE, d.get("sm", 0))
+            # in integers: t0 may be ns since the epoch, beyond what a float holds exactly
+            rec[i] = (t0 + int((d["end"] - c0) * rate), records.TAG_CLOSE, d.get("sm", 0))
             rec[i + 1] = (d["end"], records.TAG_CLOCK, 0)
             i += 2
         header[segment, :4] = [records.STATE_CLOSED if closed else records.STATE_OPEN, i, 1, 0]
@@ -272,3 +273,222 @@ def test_a_wait_inside_a_waiting_region_is_not_counted_twice():
     consumer = next(g for g in s["groups"] if "consumer" in g["name"])
     assert consumer["waiting_pct"] == 29.0
     assert all(type(g["covered_pct"]) is float for g in s["groups"])
+
+
+# Review-13: what real records do that the first tests did not make.
+
+
+def test_a_full_segment_has_no_exit_anchor_and_keeps_its_last_records():
+    """A full segment is marked closed, but its destructor wrote no exit anchor
+    (only lost += 2): the last two records are probes, not anchors."""
+    raw = np.zeros(records.buffer_bytes(K, 2), np.uint8)
+    body = raw[: 2 * 16 << K]
+    rows = body.view(records.RECORD).reshape(2, 1 << K)
+    header = body.view("<u4").reshape(2, -1)
+    rec = rows[0]
+    rec[1], rec[2] = (1000, records.TAG_OPEN, 0), (100, records.TAG_CLOCK, 0)
+    n = (1 << K) - 1  # the last usable index is 2^K - 2: count stops at 2^K - 1
+    tags = [A, A_] * ((n - 3) // 2)
+    for i, tag in enumerate(tags):
+        rec[3 + i] = (110 + 10 * i, tag, 0)
+    header[0, :4] = [records.STATE_CLOSED, 3 + len(tags), 1, 9]
+    other = make({1: {"records": [(110, A, 0), (120, A_, 0)], "end": 200, "rate": 2.0}}, 2)
+    rows[1] = other.records[1]
+    header[1, :4] = [records.STATE_CLOSED, 7, 1, 0]
+    t = decode.timeline_of(records.split(raw.tobytes(), K, 2), 2, PLAN)
+    assert not t.warps["closed"][0] and t.warps["lost"][0] == 9
+    assert (t.spans["/regions/0"]["segment"] == 0).sum() == len(tags) // 2  # every pair kept
+    assert t.spans["/regions/0"][0]["end"] - t.spans["/regions/0"][0]["start"] == 20.0  # rate 2
+
+
+def test_global_timer_in_ns_since_the_epoch_keeps_nanoseconds():
+    epoch = 1_764_000_000_123_456_789  # about 1.76e18
+    buffer = make(
+        {
+            0: {"records": [(110, A, 0), (120, A_, 0)], "end": 200, "t0": epoch},
+            1: {"records": [(110, A, 0), (120, A_, 0)], "end": 200, "t0": epoch + 37},
+        }
+    )
+    t = decode.timeline_of(buffer, 2, PLAN)
+    assert list(t.warps["start"]) == [0.0, 37.0]
+    assert list(t.spans["/regions/0"]["start"]) == [20.0, 57.0]
+
+
+def shared_wait_plan():
+    """Two async operations waited for at one point: one probe, marks for both."""
+    sites = (
+        site(7, 14, True, (SiteKind.ISSUE, "/async/0/issue")),
+        site(10, 15, True, (SiteKind.ISSUE, "/async/1/issue")),
+        site(
+            8,
+            26,
+            True,
+            (SiteKind.WAIT_BEGIN, "/async/0/wait/0"),
+            (SiteKind.WAIT_BEGIN, "/async/1/wait/0"),
+        ),
+        site(
+            9,
+            26,
+            False,
+            (SiteKind.WAIT_END, "/async/0/wait/0"),
+            (SiteKind.WAIT_END, "/async/1/wait/0"),
+        ),
+    )
+    probe = ProbeSpec.model_validate(
+        {
+            "kernel": "k",
+            "sources": {"k.cu": "sha256:" + "0" * 64},
+            "async": [
+                {
+                    "name": "a",
+                    "issue": {"file": "k.cu", "line": 14},
+                    "wait": [{"file": "k.cu", "line": 26}],
+                },
+                {
+                    "name": "b",
+                    "issue": {"file": "k.cu", "line": 15},
+                    "wait": [{"file": "k.cu", "line": 26}],
+                },
+            ],
+        }
+    )
+    return InjectionPlan("cuda_cpp", sites, (), {}), probe
+
+
+def test_a_wait_shared_by_two_operations_is_counted_once():
+    plan, probe = shared_wait_plan()
+    buffer = make(
+        {
+            0: {"records": [(110, ISSUE, 0), (111, 10, 0)], "end": 200},
+            1: {"records": [(120, WAIT, 0), (170, WAIT_, 0)], "end": 200},  # 100 of 200 ns
+        }
+    )
+    s = decode.summarize(decode.timeline_of(buffer, 2, plan), plan, probe, None)
+    (group,) = s["groups"]  # neither warp runs a region: one group of both
+    assert group["warps"] == "0-1" and group["waiting_pct"] == 25.0  # 100 of 400 ns, once
+
+
+def test_a_waiting_region_two_levels_inside_another_is_counted_once():
+    """drain (waiting) holds step, which holds poll (waiting): the time of poll
+    is already in drain's."""
+    plan = InjectionPlan(
+        "cuda_cpp",
+        tuple(
+            site(i + 1, line, before, (kind, f"/regions/{i // 2}"))
+            for i, (line, before, kind) in enumerate(
+                [
+                    (10, True, SiteKind.REGION_BEGIN),
+                    (40, False, SiteKind.REGION_END),
+                    (20, True, SiteKind.REGION_BEGIN),
+                    (30, False, SiteKind.REGION_END),
+                    (22, True, SiteKind.REGION_BEGIN),
+                    (24, False, SiteKind.REGION_END),
+                ]
+            )
+        ),
+        (),
+        {},
+    )
+    probe = ProbeSpec.model_validate(
+        {
+            "kernel": "k",
+            "sources": {"k.cu": "sha256:" + "0" * 64},
+            "regions": [
+                {"name": "drain", "file": "k.cu", "lines": [10, 40], "waiting": True},
+                {"name": "step", "file": "k.cu", "lines": [20, 30]},
+                {"name": "poll", "file": "k.cu", "lines": [22, 24], "waiting": True},
+            ],
+        }
+    )
+    buffer = make(
+        {
+            0: {
+                "records": [
+                    (105, 1, 0),
+                    (110, 3, 0),
+                    (120, 5, 0),
+                    (130, 6 | END, 0),
+                    (140, 4 | END, 0),
+                    (150, 2 | END, 0),
+                ],
+                "end": 200,
+            }
+        }
+    )
+    s = decode.summarize(decode.timeline_of(buffer, 1, plan), plan, probe, None)
+    (group,) = s["groups"]
+    assert group["waiting_pct"] == 45.0  # drain only: 45 cycles = 90 of 200 ns
+
+
+def test_nesting_and_counting_stay_exact_with_many_warps():
+    """Segment numbers in the ten thousands: keys made of floats would round."""
+    n = 20_002
+    buffer = make(
+        {
+            20_000: {"records": [(110, ISSUE, 0)], "end": 200},
+            20_001: {"records": [(109, WAIT, 0), (111, WAIT_, 0)], "end": 200},  # 2 ns before it
+        },
+        n_segments=n,
+    )
+    s = decode.summarize(decode.timeline_of(buffer, 2, PLAN), PLAN, PROBE, None)
+    (consumer,) = s["async"][0]["consumers"]
+    # CTA 10000: a key cta * 1e13 + time is near 1e17, where floats are 16 apart: 18 and 20 ns
+    # would become one value and the issue would count as before the wait.
+    assert consumer["in_flight"] == {"mean": 0.0, "max": 0}
+
+
+def test_records_with_ids_not_in_the_plan_are_counted():
+    buffer = make({0: {"records": [(110, A, 0), (115, 99, 0), (120, A_, 0)], "end": 200}})
+    assert decode.timeline_of(buffer, 2, PLAN).unknown_tags == 1
+
+
+def test_a_segment_left_open_is_read_to_its_last_record():
+    """A kernel stopped by trap leaves the segment open, its count where it was
+    last handed over (3 if nothing was wrapped). The buffer was cleared before
+    the call, so the records end at the first all-zero one."""
+    buffer = make(
+        {0: {"records": [(110, A, 0), (120, A_, 0), (130, A, 0), (140, A_, 0)], "closed": False}}
+    )
+    raw = np.frombuffer(bytearray(buffer.records.tobytes()), np.uint8)
+    rows = raw.view(records.RECORD).reshape(buffer.records.shape)
+    words = raw.view("<u4").reshape(len(rows), -1)
+    words[0, 1] = 3  # the count as the recorder left it
+    full = bytes(raw) + bytes(4 * 6)
+    t = decode.timeline_of(records.split(full, K, 4), 2, PLAN)
+    assert len(t.spans["/regions/0"]) == 2 and not t.warps["closed"][0]
+
+
+def test_groups_with_the_same_roles_but_different_regions_stay_apart():
+    probe = PROBE.model_copy(
+        update={"regions": tuple(r.model_copy(update={"role": "consumer"}) for r in PROBE.regions)}
+    )
+    buffer = make(
+        {
+            0: {"records": [(110, A, 0), (120, A_, 0)], "end": 200},
+            1: {"records": [(110, B, 0), (120, B_, 0)], "end": 200},
+        }
+    )
+    s = decode.summarize(decode.timeline_of(buffer, 2, PLAN), PLAN, probe, None)
+    names = [g["name"] for g in s["groups"]]
+    assert len(names) == len(set(names)) == 2
+
+
+def test_in_flight_is_left_out_when_warps_take_turns():
+    """Two consumer warps each wait for half of the issues (pingpong): the
+    issue count minus a warp's own waits means nothing then."""
+    buffer = make(
+        {
+            0: {
+                "records": [(110, ISSUE, 0), (111, ISSUE, 0), (112, ISSUE, 0), (113, ISSUE, 0)],
+                "end": 200,
+            },
+            1: {
+                "records": [(120, WAIT, 0), (121, WAIT_, 0), (130, WAIT, 0), (131, WAIT_, 0)],
+                "end": 200,
+            },
+        },
+        n_segments=4,
+    )
+    s = decode.summarize(decode.timeline_of(buffer, 4, PLAN), PLAN, PROBE, None)
+    (consumer,) = s["async"][0]["consumers"]
+    assert consumer["in_flight"] is None and consumer["waits"] == 2
