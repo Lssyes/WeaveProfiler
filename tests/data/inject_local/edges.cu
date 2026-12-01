@@ -69,6 +69,10 @@ void more_prefixes(int n) {
     for (int i = 0; i < n; i++) {       // lower_for_begin
         y += i;
     }                                   // lower_for_end
+    __UNROLL
+    for (int i = 0; i < n; i++) {       // under_for_begin
+        y += i;
+    }                                   // under_for_end
     helper(y);                          // before_note
     /* a comment
     NOTE
@@ -78,4 +82,28 @@ void more_prefixes(int n) {
 STRING_LINE
 )";
     helper(2);                          // after_raw
+}
+
+void call_line_as_body(int lane, int n) {
+    if (lane == 0)
+        trace_event()                   // if_body_call
+    helper(lane);                       // after_if_body_call
+    for (int i = 0; i < n; i++)
+        trace_event()
+    helper(n);                          // after_for_body_call
+    while (n > 0)
+        trace_event()
+    helper(n);                          // after_while_body_call
+    if (lane == 0)
+        helper(0);
+    else
+        trace_event()
+    helper(1);                          // after_else_body_call
+    if (lane == 0)                      // macro_body_if
+        TRACE_EVENT()
+    helper(2);                          // after_if_body_macro
+    if (lane == 0) {
+        trace_event()
+    }
+    helper(3);                          // after_braced_call
 }
