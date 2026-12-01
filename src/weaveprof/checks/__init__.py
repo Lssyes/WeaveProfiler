@@ -10,42 +10,39 @@ anything again, or changing any input.
 No check assumes a kind of kernel: none requires particular regions or a
 particular number of CTAs (Spec 13).
 
-Not implemented yet.
+One module per check. A check is a function named after its word in
+`vocab.Check`, marked `@_blocking`, in a module imported here: that is all
+it takes to list it in CHECKS, in the order of the words. It returns what
+goes under its name in summary.json's `checks`, its problems, and the
+`next` sentence for when it fails; whether it passed is whether it found
+problems.
+
+Structure and occupancy are not implemented yet (PR 11).
 """
 
 from collections.abc import Callable
-from dataclasses import dataclass
 from typing import Any
 
+from weaveprof.checks._common import CheckResult, Evidence, Process, Run, _registered
+from weaveprof.checks._output import output
+from weaveprof.checks._overhead import LIMIT_PCT, overhead
+from weaveprof.checks._records import records
+from weaveprof.formats.vocab import Check
 
-@dataclass(frozen=True)
-class Evidence:
-    """Everything the checks look at, gathered from the runs of one profile call."""
-
-
-@dataclass(frozen=True)
-class CheckResult:
-    """What one check found."""
-
-
-def output(evidence: Evidence) -> CheckResult:
-    """Instrumented outputs equal the original's, bit for bit or within the declared tolerance.
-
-    Tells "the call is stateful" apart from "the kernel is not deterministic"
-    (UI 1.6).
-    """
-    raise NotImplementedError("checks.output is not implemented yet")
-
-
-def records(evidence: Evidence) -> CheckResult:
-    """Every begin has an end, no segment is full, every started warp has both anchors,
-    and everything declared in probe.json executed at least once."""
-    raise NotImplementedError("checks.records is not implemented yet")
-
-
-def overhead(evidence: Evidence) -> CheckResult:
-    """The kernel's steady-state duration changed by less than the limit, in either direction."""
-    raise NotImplementedError("checks.overhead is not implemented yet")
+__all__ = [
+    "CHECKS",
+    "LIMIT_PCT",
+    "CheckResult",
+    "Evidence",
+    "Process",
+    "Run",
+    "occupancy",
+    "output",
+    "overhead",
+    "records",
+    "stack_flags",
+    "structure",
+]
 
 
 def structure(evidence: Evidence) -> CheckResult:
@@ -60,7 +57,10 @@ def occupancy(evidence: Evidence) -> CheckResult:
 
 # The blocking checks the pipeline runs, in order. A check is listed here by
 # the change that implements it, and no call may pass before all five are.
-CHECKS: tuple[Callable[[Evidence], CheckResult], ...] = ()
+# In the order of their words in vocab.Check.
+CHECKS: tuple[Callable[[Evidence], CheckResult], ...] = tuple(
+    sorted(_registered, key=lambda check: list(Check).index(Check(check.__name__)))
+)
 
 
 def stack_flags(evidence: Evidence) -> tuple[dict[str, Any], ...]:
