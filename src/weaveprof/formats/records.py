@@ -11,7 +11,7 @@ and a test compares the two.
     slot s           starts at byte s * 16 * 2**slot_log2; one per warp
       record 0       the header: four u32: state and flags, count, launches, lost
       record 1..     16 bytes each: u64 clock, u32 tag, u32 aux
-    after the slots  eight u32: grid x y z, block x y z, two unused
+    after the slots  six u32: grid x y z, block x y z
 """
 
 from dataclasses import dataclass
@@ -32,7 +32,7 @@ TAG_OPEN = 0x4000_0000  # entry anchor: clock is the global timer in ns, aux the
 TAG_CLOSE = 0x0800_0000  # exit anchor: the same
 TAG_CLOCK = 0x1000_0000  # follows each anchor: the cycle counter at that moment
 
-_INFO_WORDS = 8
+_INFO_WORDS = 6
 
 
 def buffer_bytes(slot_log2: int, n_slots: int) -> int:

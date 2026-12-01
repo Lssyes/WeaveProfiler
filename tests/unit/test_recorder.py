@@ -67,7 +67,7 @@ def test_split_takes_a_buffer_apart_by_slot():
     words[2, 0] = [records.STATE_CLOSED | records.FLAG_UNWRAPPED, records.HANDED | 7, 1, 0]
     words[1, 1] = [0x89ABCDEF, 0x01234567, records.TAG_OPEN, 68]
     words[1, 2] = [7, 0, records.TAG_END | 9, 4]
-    raw[3 * 4 * 16 :].view("<u4")[:6] = [78, 1, 1, 384, 1, 1]
+    raw[3 * 4 * 16 :].view("<u4")[:] = [78, 1, 1, 384, 1, 1]
 
     buffer = records.split(raw.tobytes(), slot_log2=2, n_slots=3)
     assert list(buffer.state) == [0, records.STATE_CLOSED, records.STATE_CLOSED]
@@ -87,4 +87,4 @@ def test_split_reads_a_counting_buffer_as_headers_alone():
     raw[: 4 * 16].view("<u4").reshape(4, 4)[2] = [records.STATE_CLOSED, 519, 1, 0]
     buffer = records.split(raw.tobytes(), slot_log2=0, n_slots=4)
     assert list(buffer.count) == [0, 0, 519, 0] and buffer.records.shape == (4, 1)
-    assert records.buffer_bytes(0, 4) == 4 * 16 + 32
+    assert records.buffer_bytes(0, 4) == 4 * 16 + 24
