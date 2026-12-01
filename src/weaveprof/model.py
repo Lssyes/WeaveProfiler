@@ -39,7 +39,9 @@ class Timeline:
 
     warps_per_cta: int
     # One row per warp that opened: segment, cta, warp, sm, start, end (ns),
-    # closed (it wrote its exit anchor), lost (records that did not fit).
+    # closed (it wrote its exit anchor), lost (records that did not fit),
+    # start_cycles (its entry cycle count), rate (ns per cycle) and rate_from
+    # (where the rate came from: decode.RATE_OWN, RATE_SM_FIT, RATE_OTHERS, RATE_NONE).
     warps: Any
     # Per declaration of probe.json, by its pointer ("/regions/3",
     # "/async/0/wait/1"): one row per execution: segment, start, end (ns),

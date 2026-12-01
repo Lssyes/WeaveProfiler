@@ -492,3 +492,63 @@ def test_in_flight_is_left_out_when_warps_take_turns():
     s = decode.summarize(decode.timeline_of(buffer, 4, PLAN), PLAN, PROBE, None)
     (consumer,) = s["async"][0]["consumers"]
     assert consumer["in_flight"] is None and consumer["waits"] == 2
+
+
+# --- the rate of a warp without its exit anchor (capacity-64 run) -----------------
+
+
+def entries(n, sm=0, rate=0.5, spread_ns=5000, full=True, closed=False, first=0):
+    """n one-warp CTAs on one SM, entering spread_ns apart, each running region A for
+    200 cycles. The SM's cycle counter runs at `rate` ns per cycle: warps on one SM
+    share it, so their entry anchors lie on one line."""
+    out = {}
+    for i in range(n):
+        t0 = 1000 + (first + i) * spread_ns
+        c0 = 100 + int((t0 - 1000) / rate)
+        d = {
+            "t0": t0,
+            "c0": c0,
+            "rate": rate,
+            "sm": sm,
+            "end": c0 + 400,
+            "closed": closed,
+            "records": [(c0 + 100, A, 0), (c0 + 300, A_, 0)],
+        }
+        if full:
+            d |= {"full": True, "lost": 2}
+        out[first + i] = d
+    return out
+
+
+def test_with_every_segment_full_the_rate_comes_from_the_entry_anchors_of_the_sm():
+    """Capacity 64 on H20: no warp had an exit anchor and times came out 1.95x too long."""
+    t = decode.timeline_of(make(entries(4), 4), 1, PLAN)
+    assert not t.warps["closed"].any()
+    spans = t.spans["/regions/0"]
+    assert np.allclose(spans["end"] - spans["start"], 100.0)  # 200 cycles at 0.5 ns
+    assert list(t.warps["rate_from"]) == [decode.RATE_SM_FIT] * 4
+
+
+def test_on_warps_with_both_anchors_the_sm_fit_agrees_with_them():
+    t = decode.timeline_of(make(entries(4, full=False, closed=True), 4), 1, PLAN)
+    assert list(t.warps["rate_from"]) == [decode.RATE_OWN] * 4
+    fit, reliable = decode._sm_rates(t.warps["sm"], t.warps["start"], t.warps["start_cycles"])
+    assert reliable.all() and np.allclose(fit, 0.5)
+
+
+def test_an_sm_with_too_few_warps_to_fit_is_marked_unreliable():
+    """Two warps without exit anchors alone on SM 1: their rate is the other warps'
+    median, and the summary says how many warps got such a rate."""
+    segments = entries(4, sm=0, full=False, closed=True) | entries(2, sm=1, first=4)
+    t = decode.timeline_of(make(segments, 6), 1, PLAN)
+    assert list(t.warps["rate_from"]) == [decode.RATE_OWN] * 4 + [decode.RATE_OTHERS] * 2
+    rates = decode.summarize(t, PLAN, PROBE, None)["rates"]
+    assert rates["warps_by_source"] == {"own_anchors": 4, "sm_fit": 0, "other_warps": 2, "none": 0}
+    assert rates["unreliable_warps"] == 2 and rates["ns_per_cycle"] == 0.5
+
+
+def test_with_nothing_to_measure_the_rate_is_said_to_be_missing():
+    t = decode.timeline_of(make(entries(1), 1), 1, PLAN)
+    assert list(t.warps["rate_from"]) == [decode.RATE_NONE]
+    rates = decode.summarize(t, PLAN, PROBE, None)["rates"]
+    assert rates["warps_by_source"]["none"] == 1 and rates["ns_per_cycle"] is None
