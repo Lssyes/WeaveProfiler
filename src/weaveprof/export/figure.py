@@ -60,7 +60,27 @@ def write(
 ) -> None:
     """Write overview.png. `sm_count` is the GPU's number of SMs, so that SMs that ran
     no CTA show too; the records only name the SMs that did."""
-    _draw(layout(timelines[0], probe, shown, sm_count), probe, capture, path)
+    panels = layout(timelines[0], probe, shown, sm_count)
+    _draw(panels, probe, capture, path, notes(timelines[0]))
+
+
+def notes(timeline: Timeline) -> list[str]:
+    """What the reader must know to read the picture right, from the records themselves."""
+    w = timeline.warps
+    found = []
+    full = int((w["lost"] > 0).sum())
+    if full:
+        found.append(
+            f"{full} warps filled their records and lost {int(w['lost'].sum())}: what is drawn "
+            "ends where each one filled, so the window and the regions are lower bounds"
+        )
+    if "rate_from" in (w.dtype.names or ()):
+        unsure = int((w["rate_from"] >= 2).sum())  # decode.RATE_OTHERS and RATE_NONE
+        if unsure:
+            found.append(
+                f"{unsure} warps have no measured ns per cycle: their times are unreliable"
+            )
+    return found
 
 
 def layout(
@@ -82,17 +102,27 @@ def _every_sm(ctas: np.ndarray, window: tuple[float, float], sm_count: int | Non
     row: a grid smaller than the GPU leaves SMs idle, which is worth seeing. Without the
     GPU's SM count, the rows go up to the highest SM that ran a CTA."""
     ran = np.unique(ctas["sm"])
-    top = max(sm_count or 0, int(ran.max()) + 1 if len(ran) else 0)
+    top = int(ran.max()) + 1 if len(ran) else 0
     bars = np.zeros(len(ctas), BAR)
-    bars["row"] = ctas["sm"]
     bars["start"], bars["end"] = ctas["start"] / 1e3, ctas["end"] / 1e3
     bars["kind"] = WAIT - 1  # not a region: drawn plain
-    rows = tuple(f"SM {sm}" for sm in range(top))
-    of = (
-        f"{len(ran)} of {sm_count} SMs ran a CTA"
-        if sm_count
-        else (f"{len(ran)} SMs ran a CTA (the SM count of the GPU not given)")
-    )
+    if sm_count and top > sm_count:
+        # %smid is not promised to be contiguous: numbers past the GPU's count mean gaps, so
+        # the idle SMs cannot be placed. One row per SM seen, and the title says so.
+        rows = tuple(f"SM {sm}" for sm in ran)
+        bars["row"] = np.searchsorted(ran, ctas["sm"])
+        of = (
+            f"{len(ran)} SMs ran a CTA; their numbers go past the GPU's {sm_count}, so the "
+            f"{max(sm_count - len(ran), 0)} idle ones cannot be placed"
+        )
+    else:
+        rows = tuple(f"SM {sm}" for sm in range(max(sm_count or 0, top)))
+        bars["row"] = ctas["sm"]
+        of = (
+            f"{len(ran)} of {sm_count} SMs ran a CTA"
+            if sm_count
+            else f"{len(ran)} SMs ran a CTA (the SM count of the GPU not given)"
+        )
     return Panel(f"{of}: when a CTA ran on each", rows, bars, _no_ticks(), window)
 
 
@@ -200,23 +230,28 @@ def _no_ticks() -> np.ndarray:
     return np.zeros(0, TICK)
 
 
-def _draw(panels: list[Panel], probe: ProbeSpec, capture: CaptureData | None, path: Path) -> None:
+def _draw(
+    panels: list[Panel],
+    probe: ProbeSpec,
+    capture: CaptureData | None,
+    path: Path,
+    notes: Sequence[str] = (),
+) -> None:
     """Draw the panels under a hardware panel. Imported here: only drawing needs it."""
     from matplotlib.figure import Figure  # only drawing needs it
     from matplotlib.patches import Patch
 
-    heights = [0.5] + [max(1.5, min(6.0, 0.18 * len(p.rows))) for p in panels]
+    heights = [0.5 + 0.2 * len(notes)] + [max(1.5, min(6.0, 0.18 * len(p.rows))) for p in panels]
     figure = Figure(figsize=(14, sum(heights) + 1.2), layout="constrained")
     axes = figure.subplots(len(heights), 1, height_ratios=heights, squeeze=False)[:, 0]
     axes[0].axis("off")
-    axes[0].text(
-        0.0,
-        0.5,
+    lines = [
         "hardware curves: not collected in this run"
         if capture is None
         else "hardware curves: collected, not drawn yet",
-        va="center",
-    )
+        *(f"note: {n}" for n in notes),
+    ]
+    axes[0].text(0.0, 0.5, "\n".join(lines), va="center", fontsize=9)
     colours = _colours(len(probe.regions))
     for ax, panel in zip(axes[1:], panels, strict=True):
         _draw_panel(ax, panel, probe, colours)
@@ -231,12 +266,13 @@ def _draw(panels: list[Panel], probe: ProbeSpec, capture: CaptureData | None, pa
 
 
 def _colours(n: int) -> list:
-    """A colour for each region, all different up to 40: tab20 with its strong half first
-    (ten clearly different hues), then its light half, then tab20b."""
+    """A colour for each region, all different up to 38: tab20 with its strong half first
+    (clearly different hues), then its light half, then tab20b; without tab20's two greys,
+    which are the CTAs on an SM and the waits on async operations."""
     from matplotlib import colormaps
 
-    strong = colormaps["tab20"].colors
-    pool = [*strong[0::2], *strong[1::2], *colormaps["tab20b"].colors]
+    tab20 = [c for c in colormaps["tab20"].colors if not (c[0] == c[1] == c[2])]
+    pool = [*tab20[0::2], *tab20[1::2], *colormaps["tab20b"].colors]
     return [pool[i % len(pool)] for i in range(n)]
 
 

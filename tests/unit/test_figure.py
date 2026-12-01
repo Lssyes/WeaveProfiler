@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from tests.unit.test_decode import PLAN, PROBE, make, two_warps
+from tests.unit.test_decode import A_, B_, PLAN, PROBE, A, B, make, two_warps
 from weaveprof import decode, export
 from weaveprof.export import Selection, figure
 
@@ -104,4 +104,43 @@ def test_without_the_sm_count_the_title_says_it_is_unknown():
 def test_eleven_regions_get_eleven_colours_and_forty_get_forty():
     pytest.importorskip("matplotlib")
     assert len(set(figure._colours(11))) == 11  # the complete MegaMoE example
-    assert len(set(figure._colours(40))) == 40
+    assert len(set(figure._colours(38))) == 38  # tab20 without its two greys, then tab20b
+
+
+# --- review-17 ------------------------------------------------------------------
+
+
+def test_the_figure_says_when_warps_filled_their_records():
+    """A full warp stops recording where its segment filled: what is drawn ends there."""
+    full = make(
+        {
+            0: {
+                "records": [(110, A, 0), (130, A_, 0)],
+                "end": 200,
+                "closed": False,
+                "full": True,
+                "lost": 5,
+            },
+            1: {"records": [(105, B, 0), (170, B_, 0)], "end": 200},
+        },
+        2,
+    )
+    notes = figure.notes(decode.timeline_of(full, 2, PLAN))
+    assert any("1 warps filled" in n and "lower bounds" in n for n in notes)
+    assert figure.notes(decode.timeline_of(two_warps(), 2, PLAN)) == []
+
+
+def test_sm_numbers_past_the_gpus_count_are_drawn_as_seen_not_as_rows_up_to_them():
+    """%smid is not promised to be contiguous (it was 0-77 on H20): when the numbers seen go
+    past the GPU's SM count, draw a row per SM seen and say idle ones cannot be placed."""
+    panel = figure.layout(five_ctas(), PROBE, Selection((1,), (3,)), sm_count=2)[0]
+    assert panel.rows == ("SM 0", "SM 1", "SM 2")
+    assert "past" in panel.title
+
+
+def test_no_grey_among_the_region_colours():
+    """Grey is the CTAs on an SM and the waits on async operations."""
+    pytest.importorskip("matplotlib")
+    colours = figure._colours(38)
+    assert len(set(colours)) == 38
+    assert all(not (abs(r - g) < 0.02 and abs(g - b) < 0.02) for r, g, b in colours)
