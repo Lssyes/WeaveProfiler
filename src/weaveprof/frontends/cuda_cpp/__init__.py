@@ -7,15 +7,17 @@ Not responsible for: the recorder itself (recorders), building or running.
 
     tree   the syntax tree of one file, and how lines map onto it
     local  where probes go, as far as one function can tell
+    scope  what probes need between functions: scope objects and call sites
 
-Not implemented yet: `plan`, which also needs what probes require between
-functions; `write`; `find_binaries`.
+Not implemented yet: `write` and `find_binaries`.
 """
 
 from pathlib import Path
 
 from weaveprof.formats.probe import ProbeSpec
 from weaveprof.frontends.base import InjectionPlan, RecorderConstants
+from weaveprof.frontends.cuda_cpp import local, scope
+from weaveprof.frontends.cuda_cpp.tree import parse_files
 
 
 class CudaCpp:
@@ -25,7 +27,9 @@ class CudaCpp:
     suffixes += (".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".tpp")
 
     def plan(self, probe: ProbeSpec, source_dir: Path) -> InjectionPlan:
-        raise NotImplementedError("cuda_cpp.plan is not implemented yet")
+        sources = parse_files(probe.sources, source_dir)
+        sites = local.place(probe, sources)
+        return InjectionPlan(self.name, sites, scope.scopes(probe, sources, sites))
 
     def write(self, plan: InjectionPlan, copy_dir: Path, constants: RecorderConstants) -> None:
         raise NotImplementedError("cuda_cpp.write is not implemented yet")

@@ -9,11 +9,12 @@ ever read.
 
 The same input always gives the same instrumented text.
 
-Not implemented yet.
+Not implemented yet: `write` and `diff`.
 """
 
 from pathlib import Path
 
+from weaveprof import frontends
 from weaveprof.formats.probe import ProbeSpec
 from weaveprof.frontends.base import InjectionPlan, RecorderConstants
 
@@ -24,7 +25,7 @@ def plan(probe: ProbeSpec, source_dir: Path) -> InjectionPlan:
     Raises Rejected when a location is not legal (UI 2.4); each problem
     names the nearest legal location.
     """
-    raise NotImplementedError("inject.plan is not implemented yet")
+    return frontends.for_sources(probe.sources).plan(probe, source_dir)
 
 
 def write(plan: InjectionPlan, copy_dir: Path, constants: RecorderConstants) -> None:

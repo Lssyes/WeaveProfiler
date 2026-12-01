@@ -13,7 +13,6 @@ nearest range of whole statements as a suggestion when there is one.
 """
 
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 from tree_sitter import Node
@@ -30,13 +29,12 @@ from weaveprof.frontends.cuda_cpp.tree import (
     block_around,
     first_error,
     lost_structure,
-    parse,
     stray_conditional,
     touched,
 )
 
 
-class _Illegal(Exception):
+class Illegal(Exception):
     """A declared location that breaks a rule. Becomes one problem."""
 
     def __init__(self, what: str, to: dict[str, Any] | None = None, **measured: Any) -> None:
@@ -56,7 +54,7 @@ class _Illegal(Exception):
 
 
 @dataclass(frozen=True)
-class _Spot:
+class Spot:
     """A declared location, resolved to whole statements of one block."""
 
     source: Source
@@ -83,16 +81,16 @@ class _Sites:
     def __init__(self) -> None:
         self._drafts: dict[tuple[str, int, bool], _Draft] = {}
 
-    def add(self, file: str, spot: _Spot, before: bool, mark: Mark, slot: str | None) -> None:
+    def add(self, file: str, spot: Spot, before: bool, mark: Mark, slot: str | None) -> None:
         source = spot.source
         line = source.lifted(spot.lines[0]) if before else spot.lines[1]
         reason = source.cannot_insert_before(line if before else line + 1)
         if reason is not None:
             side = "before" if before else "after"
-            raise _Illegal(f"a probe cannot be put {side} line {line}: {reason}")
+            raise Illegal(f"a probe cannot be put {side} line {line}: {reason}")
         draft = self._drafts.setdefault((file, line, before), _Draft(loops=_loops(spot)))
         if slot is not None and draft.slot not in (None, slot):
-            raise _Illegal(
+            raise Illegal(
                 "two async operations share this probe but name different slots",
                 slots=[draft.slot, slot],
             )
@@ -106,13 +104,12 @@ class _Sites:
         )
 
 
-def place(probe: ProbeSpec, source_dir: Path) -> tuple[ProbeSite, ...]:
+def place(probe: ProbeSpec, sources: dict[str, Source]) -> tuple[ProbeSite, ...]:
     """Check every location of probe.json and return the probe sites they need.
 
     The same input always gives the same sites with the same ids. Raises
     Rejected listing every location that breaks a rule.
     """
-    sources = {name: parse((source_dir / name).read_bytes()) for name in probe.sources}
     sites = _Sites()
     problems = _place_regions(probe, sources, sites) + _place_async(probe, sources, sites)
     if problems:
@@ -128,16 +125,16 @@ def _place_regions(probe: ProbeSpec, sources: dict[str, Source], sites: _Sites) 
         ref = pointer("regions", index)
         try:
             spot = _range(source, first, last)
-            _check(spot, must_leave_at_end=True)
+            check(spot, must_leave_at_end=True)
             for file, other in placed:
                 if file == region.file and _cross(other, spot.lines):
-                    raise _Illegal("this region and another one cross", other=list(other))
+                    raise Illegal("this region and another one cross", other=list(other))
             begin = Mark(SiteKind.REGION_BEGIN, ref, _echo(spot, before=True))
             end = Mark(SiteKind.REGION_END, ref, _echo(spot, before=False))
             sites.add(region.file, spot, True, begin, None)
             sites.add(region.file, spot, False, end, None)
             placed.append((region.file, spot.lines))
-        except _Illegal as illegal:
+        except Illegal as illegal:
             problems.append(illegal.problem(f"{ref}/lines", f"{region.file}:{first}-{last}"))
     return problems
 
@@ -146,25 +143,25 @@ def _place_async(probe: ProbeSpec, sources: dict[str, Source], sites: _Sites) ->
     problems = []
     for index, op in enumerate(probe.async_ops):
         points = [("issue", op.issue)] + [(f"wait/{j}", wait) for j, wait in enumerate(op.wait)]
-        for part, point in points:
-            source, ref = sources[point.file], f"{pointer('async', index)}/{part}"
+        for part, location in points:
+            source, ref = sources[location.file], f"{pointer('async', index)}/{part}"
             try:
-                spot = _point(source, point.line)
-                _check(spot, must_leave_at_end=part != "issue")
+                spot = point(source, location.line)
+                check(spot, must_leave_at_end=part != "issue")
                 if part == "issue":
                     issue = Mark(SiteKind.ISSUE, ref, _echo(spot, before=True))
-                    sites.add(point.file, spot, True, issue, op.slot)
+                    sites.add(location.file, spot, True, issue, op.slot)
                 else:
                     begin = Mark(SiteKind.WAIT_BEGIN, ref, _echo(spot, before=True))
                     end = Mark(SiteKind.WAIT_END, ref, _echo(spot, before=False))
-                    sites.add(point.file, spot, True, begin, op.slot)
-                    sites.add(point.file, spot, False, end, op.slot)
-            except _Illegal as illegal:
-                problems.append(illegal.problem(f"{ref}/line", f"{point.file}:{point.line}"))
+                    sites.add(location.file, spot, True, begin, op.slot)
+                    sites.add(location.file, spot, False, end, op.slot)
+            except Illegal as illegal:
+                problems.append(illegal.problem(f"{ref}/line", f"{location.file}:{location.line}"))
     return problems
 
 
-def _echo(spot: _Spot, before: bool) -> str:
+def _echo(spot: Spot, before: bool) -> str:
     """The source text of the line a probe goes in front of, or after: what the
     agent checks its declaration against. In front of a statement this can be
     a prefix line above it, such as `#pragma unroll`."""
@@ -172,29 +169,29 @@ def _echo(spot: _Spot, before: bool) -> str:
     return source.text(source.lifted(spot.lines[0]) if before else spot.lines[1])
 
 
-def _range(source: Source, first: int, last: int) -> _Spot:
+def _range(source: Source, first: int, last: int) -> Spot:
     """Rule 1: the lines are consecutive whole statements of one block."""
     if last > source.line_count:
-        raise _Illegal(f"the file has only {source.line_count} lines")
+        raise Illegal(f"the file has only {source.line_count} lines")
     span = source.span(first, last)
     if span is None and any(n in source.prefixes for n in range(first, last + 1)):
-        raise _Illegal("these lines belong to the statement below them and hold nothing else")
+        raise Illegal("these lines belong to the statement below them and hold nothing else")
     if span is None:
-        raise _Illegal("these lines contain no code")
+        raise Illegal("these lines contain no code")
     block = block_around(span, source)
     found = touched(block, span, source)
     if found and all(touch.whole for touch in found):
-        spot = _Spot(source, block, tuple(touch.node for touch in found))
+        spot = Spot(source, block, tuple(touch.node for touch in found))
         _ends_before_a_prefix(spot, first, last)
         return spot
     if any(touch.node.type in MACROS for touch in found):
-        raise _Illegal("these lines are inside a macro definition")
-    raise _Illegal(
+        raise Illegal("these lines are inside a macro definition")
+    raise Illegal(
         "these lines are not whole statements of one block", to=_widened(source, first, last)
     )
 
 
-def _ends_before_a_prefix(spot: _Spot, first: int, last: int) -> None:
+def _ends_before_a_prefix(spot: Spot, first: int, last: int) -> None:
     """A `#pragma`, or a macro name on a line of its own, belongs to the
     statement below it: a range cannot end with one (the probe after the
     range would come between the two)."""
@@ -204,7 +201,7 @@ def _ends_before_a_prefix(spot: _Spot, first: int, last: int) -> None:
         kept = [s for s in spot.statements if source.lines(s)[1] < trailing[0]]
         to = {"lines": [first, source.lines(kept[-1])[1]]} if kept else None
         what = f"line {trailing[0]} belongs to the statement after these lines, not to them"
-        raise _Illegal(what, to=to)
+        raise Illegal(what, to=to)
 
 
 def _widened(source: Source, first: int, last: int) -> dict[str, Any] | None:
@@ -226,48 +223,48 @@ def _widened(source: Source, first: int, last: int) -> dict[str, Any] | None:
         first, last = wider
 
 
-def _point(source: Source, line: int) -> _Spot:
+def point(source: Source, line: int) -> Spot:
     """Rule 2: exactly one statement starts on this line, and it ends its last line."""
     if line > source.line_count:
-        raise _Illegal(f"the file has only {source.line_count} lines")
+        raise Illegal(f"the file has only {source.line_count} lines")
     if line in source.prefixes:
-        raise _Illegal(
+        raise Illegal(
             "this line looks like a macro that belongs to the statement below it (a pragma, "
             "an if, a for): point at that statement. If the macro is a statement of its own, "
             "a probe cannot be put after it: point at a statement next to it"
         )
     span = source.span(line, line)
     if span is None:
-        raise _Illegal("this line contains no code")
+        raise Illegal("this line contains no code")
     start = span.code_start
     first_byte = Span(start, start + 1, start, start + 1)
     block = block_around(first_byte, source)
     found = touched(block, first_byte, source)
     node, is_statement = found[0].node, found[0].is_statement
     if node.type in MACROS:
-        raise _Illegal("this line is inside a macro definition")
+        raise Illegal("this line is inside a macro definition")
     if is_statement and node.type.startswith("preproc"):
-        raise _Illegal("this line is a preprocessor directive, not a statement")
+        raise Illegal("this line is a preprocessor directive, not a statement")
     if node.type == "labeled_statement":
-        raise _Illegal("this line is a label; point at a statement that is not a jump target")
+        raise Illegal("this line is a label; point at a statement that is not a jump target")
     if not is_statement or node.start_byte != start:
         to = {"line": source.lines(node)[0]} if is_statement else None
-        raise _Illegal("no statement starts on this line", to=to)
+        raise Illegal("no statement starts on this line", to=to)
     rest = source.rest_of_line(node)
     is_comment = rest.startswith("//") or (rest.startswith("/*") and rest.endswith("*/"))
     if rest and (not is_comment or rest.count("*/") > 1):
-        raise _Illegal("something follows the statement on the line it ends on", follows=rest)
-    return _Spot(source, block, (node,))
+        raise Illegal("something follows the statement on the line it ends on", follows=rest)
+    return Spot(source, block, (node,))
 
 
-def _check(spot: _Spot, must_leave_at_end: bool) -> None:
+def check(spot: Spot, must_leave_at_end: bool) -> None:
     """Rules 6, 8 and 10, and that the spot is inside a function at all."""
     _readable(spot)
     function = _enclosing_function(spot)
     _entered_and_left_in_order(spot, function, must_leave_at_end)
 
 
-def _readable(spot: _Spot) -> None:
+def _readable(spot: Spot) -> None:
     """Rule 10, inside the spot: the parser read every part of it. The
     semicolon a call-like prefix line lacks is not counted: it lacks it on
     purpose."""
@@ -277,10 +274,10 @@ def _readable(spot: _Spot) -> None:
             error = first_error(statement.children[0])
         if error is not None:
             line = spot.source.lines(error)[0]
-            raise _Illegal("the parser cannot read part of these lines", line=line)
+            raise Illegal("the parser cannot read part of these lines", line=line)
 
 
-def _enclosing_function(spot: _Spot) -> Node:
+def _enclosing_function(spot: Spot) -> Node:
     """Rules 6 and 10, around the spot: it is in a function whose braces and
     `#if` nesting the parser followed, and can reach that function's recorder."""
     source, above = spot.source, _ancestors(spot.block)
@@ -288,7 +285,7 @@ def _enclosing_function(spot: _Spot) -> Node:
     # followed by a braced block reads as a function definition of its own.
     functions = [i for i, node in enumerate(above) if node.type == "function_definition"]
     if not functions:
-        raise _Illegal("these lines are not inside a function body")
+        raise Illegal("these lines are not inside a function body")
     function = above[functions[-1]]
     lost = stray_conditional(function, source)
     for node in above[: functions[-1]]:
@@ -296,46 +293,46 @@ def _enclosing_function(spot: _Spot) -> Node:
         for child in node.children:
             lost = lost or lost_structure(child)
         if node.type == "lambda_expression" and not _captures_by_reference(node, source):
-            raise _Illegal(
+            raise Illegal(
                 "these lines are in a lambda that does not capture by reference ([&])",
                 line=source.lines(node)[0],
             )
         if node.type == "function_definition" and node.parent.type == "field_declaration_list":
-            raise _Illegal(
+            raise Illegal(
                 "these lines are in a member function of a local class, which cannot "
                 "reach the recorder of the function around it",
                 line=source.lines(node)[0],
             )
     if lost is not None:
-        raise _Illegal(
+        raise Illegal(
             "the parser lost track of the braces or the #if nesting in this function",
             line=source.lines(lost)[0],
         )
     return function
 
 
-def _entered_and_left_in_order(spot: _Spot, function: Node, must_leave_at_end: bool) -> None:
+def _entered_and_left_in_order(spot: Spot, function: Node, must_leave_at_end: bool) -> None:
     """Rule 8 and its mirror image: nothing jumps out of the spot before its
     end, and nothing jumps into it past the probe in front of it."""
     source = spot.source
     if any(statement.type == "case_statement" for statement in spot.statements):
-        raise _Illegal("a case label is jumped to by its switch, past the probe in front of it")
+        raise Illegal("a case label is jumped to by its switch, past the probe in front of it")
     jump = _jump_in(spot, function)
     if jump is not None:
-        raise _Illegal(
+        raise Illegal(
             "a goto outside these lines jumps into them, past the probe in front of them",
             line=source.lines(jump)[0],
         )
     jump = _jump_out(spot.statements, source) if must_leave_at_end else None
     if jump is not None:
-        raise _Illegal(
+        raise Illegal(
             "a statement here jumps out before the last line is reached",
             line=source.lines(jump)[0],
             statement=source.text(source.lines(jump)[0]),
         )
 
 
-def _jump_in(spot: _Spot, function: Node) -> Node | None:
+def _jump_in(spot: Spot, function: Node) -> Node | None:
     """A goto elsewhere in the function to a label inside the spot."""
     labels = {
         node.child_by_field_name("label").text
@@ -410,7 +407,7 @@ def _cross(one: tuple[int, int], other: tuple[int, int]) -> bool:
     return a < c <= b < d
 
 
-def _loops(spot: _Spot) -> tuple[tuple[int, int], ...]:
+def _loops(spot: Spot) -> tuple[tuple[int, int], ...]:
     """Line ranges of the loops around this spot, innermost first, within its function."""
     found = []
     node = spot.block

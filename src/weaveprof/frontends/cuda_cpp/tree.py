@@ -12,7 +12,9 @@ ERROR node there and reads on (UI 5).
 
 import re
 from bisect import bisect_right
+from collections.abc import Iterable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import tree_sitter
 import tree_sitter_cpp
@@ -248,6 +250,11 @@ def _starts_in_text(source: Source, line: int) -> bool:
     return leaf.type in _IN_TEXT or (leaf.child_count == 0 and leaf.start_byte < start)
 
 
+def parse_files(names: Iterable[str], source_dir: Path) -> dict[str, Source]:
+    """Parse each named file of the source directory, keeping the order of the names."""
+    return {name: parse((source_dir / name).read_bytes()) for name in names}
+
+
 def block_around(span: Span, source: Source) -> Node:
     """The innermost block the code of `span` lies in; the file itself if none.
 
@@ -299,6 +306,11 @@ def is_statement(block: Node, index: int) -> bool:
     brace, an `#else`, the condition of an `#if`, or a comment."""
     child = block.children[index]
     return child.is_named and child.type != "comment" and block.field_name_for_child(index) is None
+
+
+def statements(block: Node) -> list[Node]:
+    """The statements of a block, in order."""
+    return [child for index, child in enumerate(block.children) if is_statement(block, index)]
 
 
 def touched(block: Node, span: Span, source: Source) -> list[Touch]:

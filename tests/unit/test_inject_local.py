@@ -16,7 +16,7 @@ from weaveprof.formats.probe import ProbeSpec
 from weaveprof.formats.vocab import Action
 from weaveprof.frontends.base import SiteKind
 from weaveprof.frontends.cuda_cpp import local
-from weaveprof.frontends.cuda_cpp.tree import parse
+from weaveprof.frontends.cuda_cpp.tree import parse, parse_files
 
 CASES = DATA / "inject_local"
 HASH = "sha256:" + "0" * 64
@@ -52,7 +52,8 @@ def spec(file: str, regions=(), ops=()) -> ProbeSpec:
 
 
 def place(file: str, **what):
-    return local.place(spec(file, **what), CASES)
+    declared = spec(file, **what)
+    return local.place(declared, parse_files(declared.sources, CASES))
 
 
 def problems(file: str, **what):
@@ -328,7 +329,7 @@ def test_lines_are_counted_as_grep_and_sed_count_them(tmp_path):
             ],
         }
     )
-    sites = local.place(declared, tmp_path)
+    sites = local.place(declared, parse_files(declared.sources, tmp_path))
     assert [(site.line, site.before) for site in sites] == [
         (n, before) for n in (3, 4, 5, 6, 7) for before in (True, False)
     ]
@@ -402,7 +403,7 @@ def test_every_location_of_the_gemm_examples_is_legal(example):
     from weaveprof.formats import probe
 
     declared = probe.load(DATA / "examples" / example, DATA / "kernels")
-    sites = local.place(declared, DATA / "kernels")
+    sites = local.place(declared, parse_files(declared.sources, DATA / "kernels"))
     marks = [mark for site in sites for mark in site.marks]
     waits = sum(len(op.wait) for op in declared.async_ops)
     assert len(marks) == 2 * len(declared.regions) + len(declared.async_ops) + 2 * waits
@@ -416,7 +417,7 @@ def test_every_location_of_the_megamoe_example_is_legal():
 
     checkout = Path(os.environ["WEAVEPROF_DEEPGEMM_DIR"])
     declared = probe.load(DATA / "examples" / "03-megamoe", checkout)
-    sites = local.place(declared, checkout)
+    sites = local.place(declared, parse_files(declared.sources, checkout))
     # 11 regions, 2 issue points, and one wait line shared by both operations.
     assert len(sites) == 11 * 2 + 2 + 2
     shared = [site for site in sites if len(site.marks) == 2]

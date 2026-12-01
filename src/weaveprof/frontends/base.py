@@ -50,8 +50,45 @@ class ProbeSite:
 
 
 @dataclass(frozen=True)
+class ScopeSite:
+    """A function that needs the recorder's scope object (UI 2.4).
+
+    `function` is a name only, and overloads share it: the function is the one
+    in `file` whose definition spans `lines`.
+    """
+
+    function: str
+    file: str
+    line: int  # the object is placed before this line
+    is_kernel_entry: bool
+    # Statements in this function that call another function with a scope
+    # object, as (line to save before, line to restore after).
+    call_sites: tuple[tuple[int, int], ...]
+    lines: tuple[int, int]  # first and last line of the function: which probes it holds
+    called_from: int  # how many of all the call sites above call this function
+
+
+@dataclass(frozen=True)
 class InjectionPlan:
-    """Everything needed to write the instrumented copy. Same input, same plan."""
+    """Everything needed to write the instrumented copy. Same input, same plan.
+
+    How to write it:
+    - Start from the file as it is, never from what the parser was shown
+      (`tree.Source.raw`, not `data`).
+    - Several things can go in front of the same line, and after it. In front:
+      the scope object, then the probes, then the save of a wrapped call.
+      After: the restore of a wrapped call, then the probes. "After line 9"
+      comes before "in front of line 10".
+    - The recorder's text goes at the top of every instrumented file, below
+      `#pragma once` or the opening of an include guard if there is one. Two
+      instrumented files may be included in one compilation unit: the text
+      guards itself against a second inclusion, and its `#define`s are the
+      same in every file.
+    """
+
+    frontend: str
+    sites: tuple[ProbeSite, ...]
+    scopes: tuple[ScopeSite, ...]
 
 
 @dataclass(frozen=True)
