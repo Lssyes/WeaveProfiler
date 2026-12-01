@@ -82,3 +82,26 @@ def test_the_figure_is_written(tmp_path):
     path = tmp_path / "overview.png"
     figure.write([t], PROBE, None, export.select([t], Selection(None, None)), path)
     assert path.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+# --- review-16 ------------------------------------------------------------------
+
+
+def test_every_sm_of_the_gpu_has_a_row_even_one_that_ran_no_cta():
+    """Example 48 runs 56 CTAs on a GPU of 78 SMs: the idle ones must show, as empty rows."""
+    panel = figure.layout(five_ctas(), PROBE, Selection((1,), (3,)), sm_count=5)[0]
+    assert panel.rows == ("SM 0", "SM 1", "SM 2", "SM 3", "SM 4")
+    assert sorted(panel.bars["row"]) == [0, 1, 1, 1, 2]
+    assert panel.title.startswith("3 of 5 SMs ran a CTA")
+
+
+def test_without_the_sm_count_the_title_says_it_is_unknown():
+    panel = figure.layout(five_ctas(), PROBE, Selection((1,), (3,)))[0]
+    assert panel.rows == ("SM 0", "SM 1", "SM 2")
+    assert "SM count of the GPU not given" in panel.title
+
+
+def test_eleven_regions_get_eleven_colours_and_forty_get_forty():
+    pytest.importorskip("matplotlib")
+    assert len(set(figure._colours(11))) == 11  # the complete MegaMoE example
+    assert len(set(figure._colours(40))) == 40

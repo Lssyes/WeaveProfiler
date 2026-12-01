@@ -56,16 +56,20 @@ def write(
     capture: CaptureData | None,
     shown: Selection,
     path: Path,
+    sm_count: int | None = None,
 ) -> None:
-    """Write overview.png."""
-    _draw(layout(timelines[0], probe, shown), probe, capture, path)
+    """Write overview.png. `sm_count` is the GPU's number of SMs, so that SMs that ran
+    no CTA show too; the records only name the SMs that did."""
+    _draw(layout(timelines[0], probe, shown, sm_count), probe, capture, path)
 
 
-def layout(timeline: Timeline, probe: ProbeSpec, shown: Selection) -> list[Panel]:
+def layout(
+    timeline: Timeline, probe: ProbeSpec, shown: Selection, sm_count: int | None = None
+) -> list[Panel]:
     """The three software panels: every SM, the warps of the shown SM, the shown CTA."""
     ctas = cta_spans(timeline)
     window = (0.0, float(ctas["end"].max()) / 1e3 if len(ctas) else 0.0)
-    panels = [_every_sm(ctas, window)]
+    panels = [_every_sm(ctas, window, sm_count)]
     if shown.sms:
         panels.append(_one_sm(timeline, probe, ctas, shown.sms[0], window))
     if shown.ctas:
@@ -73,15 +77,23 @@ def layout(timeline: Timeline, probe: ProbeSpec, shown: Selection) -> list[Panel
     return panels
 
 
-def _every_sm(ctas: np.ndarray, window: tuple[float, float]) -> Panel:
-    """One row per SM: when a CTA ran on it."""
-    sms = np.unique(ctas["sm"])
+def _every_sm(ctas: np.ndarray, window: tuple[float, float], sm_count: int | None) -> Panel:
+    """One row per SM of the GPU: when a CTA ran on it. An SM that ran none is an empty
+    row: a grid smaller than the GPU leaves SMs idle, which is worth seeing. Without the
+    GPU's SM count, the rows go up to the highest SM that ran a CTA."""
+    ran = np.unique(ctas["sm"])
+    top = max(sm_count or 0, int(ran.max()) + 1 if len(ran) else 0)
     bars = np.zeros(len(ctas), BAR)
-    bars["row"] = np.searchsorted(sms, ctas["sm"])
+    bars["row"] = ctas["sm"]
     bars["start"], bars["end"] = ctas["start"] / 1e3, ctas["end"] / 1e3
     bars["kind"] = WAIT - 1  # not a region: drawn plain
-    rows = tuple(f"SM {sm}" for sm in sms)
-    return Panel(f"every SM ({len(sms)}): when a CTA ran on it", rows, bars, _no_ticks(), window)
+    rows = tuple(f"SM {sm}" for sm in range(top))
+    of = (
+        f"{len(ran)} of {sm_count} SMs ran a CTA"
+        if sm_count
+        else (f"{len(ran)} SMs ran a CTA (the SM count of the GPU not given)")
+    )
+    return Panel(f"{of}: when a CTA ran on each", rows, bars, _no_ticks(), window)
 
 
 def _one_sm(
@@ -205,7 +217,7 @@ def _draw(panels: list[Panel], probe: ProbeSpec, capture: CaptureData | None, pa
         else "hardware curves: collected, not drawn yet",
         va="center",
     )
-    colours = [f"C{i % 10}" for i in range(len(probe.regions))]
+    colours = _colours(len(probe.regions))
     for ax, panel in zip(axes[1:], panels, strict=True):
         _draw_panel(ax, panel, probe, colours)
     handles = [
@@ -218,7 +230,17 @@ def _draw(panels: list[Panel], probe: ProbeSpec, capture: CaptureData | None, pa
     figure.savefig(path, dpi=100)
 
 
-def _draw_panel(ax, panel: Panel, probe: ProbeSpec, colours: list[str]) -> None:
+def _colours(n: int) -> list:
+    """A colour for each region, all different up to 40: tab20 with its strong half first
+    (ten clearly different hues), then its light half, then tab20b."""
+    from matplotlib import colormaps
+
+    strong = colormaps["tab20"].colors
+    pool = [*strong[0::2], *strong[1::2], *colormaps["tab20b"].colors]
+    return [pool[i % len(pool)] for i in range(n)]
+
+
+def _draw_panel(ax, panel: Panel, probe: ProbeSpec, colours: list) -> None:
     """Regions as bars (nested ones thinner, on top), waits as thin dark bars on top of
     those, issues as ticks."""
     bars = panel.bars
