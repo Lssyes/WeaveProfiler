@@ -190,6 +190,9 @@ def _nest(nested: list[tuple[int, np.ndarray, np.ndarray]]) -> np.ndarray:
     closes = np.concatenate([pairs[:, 1] for _, pairs, _ in nested])
     n = len(table)
     # Events in record order; at one record, outer begins first and inner ends first.
+    # Two executions meet at one record only when they share a probe (UI 2.5): on a
+    # shared begin the one that closes later is outer, so begins sort by -close; on a
+    # shared end the one that opened later is inner, so ends sort by -open.
     position = np.concatenate([opens, closes])
     kind = np.concatenate([np.zeros(n), np.ones(n)])
     tie = np.concatenate([-closes, -opens])
