@@ -11,6 +11,7 @@ Each record gets its fields from the change that first produces one.
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -53,4 +54,29 @@ class CaptureData:
 
 @dataclass(frozen=True)
 class Timeline:
-    """Decoded records of the profiled launch on one GPU."""
+    """Decoded records of the profiled launch on one GPU.
+
+    Times are nanoseconds from the earliest entry anchor on this GPU: each
+    warp's cycle counter is mapped to the global timer by its two anchors.
+    Arrays are numpy structured arrays, one row per warp or per execution.
+    """
+
+    warps_per_cta: int
+    # One row per warp that opened: segment, cta, warp, sm, start, end (ns),
+    # closed (it wrote its exit anchor), lost (records that did not fit),
+    # start_cycles (its entry cycle count), rate (ns per cycle) and rate_from
+    # (where the rate came from: decode.RATE_OWN, RATE_SM_FIT, RATE_OTHERS, RATE_NONE).
+    warps: Any
+    # Per declaration of probe.json, by its pointer ("/regions/3",
+    # "/async/0/wait/1"): one row per execution: segment, start, end (ns),
+    # parent (row in `nested` of the region it is directly inside, -1 if none).
+    spans: dict[str, Any]
+    # The same executions of every region, in one table, for nesting:
+    # ref (index into `refs`), segment, start, end, parent.
+    nested: Any
+    refs: tuple[str, ...]
+    # Per async operation ("/async/0"): its issues: segment, time (ns), slot.
+    issues: dict[str, Any]
+    unpaired: dict[str, int]  # per declaration: begins or ends that did not pair up
+    out_of_order: int  # records whose time is before the one before them in the same warp
+    unknown_tags: int  # probe records whose id is not in the plan (a damaged or wrong build)
