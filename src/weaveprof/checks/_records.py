@@ -57,10 +57,14 @@ def records(evidence: Evidence) -> _Found:
     for gpu, t in gpus.items():
         _launch_shape(problem, gpu, t)
 
+    full = {gpu: w[w["lost"] > 0] for gpu, w in warps.items()}
+    n_full = sum(len(w) for w in full.values())
     never = []
     for ref, label in _declared(probe):
         if not any(_executions(t, ref) for t in gpus.values()):
             never.append(ref)
+            if n_full:  # its records may just be among those lost: said with the full segments
+                continue
             problem(
                 f"{label} was declared but never executed: move it to a line that runs in "
                 "this call, or remove it",
@@ -150,18 +154,23 @@ def records(evidence: Evidence) -> _Found:
             measured={"records": unknown},
         )
 
-    full = {gpu: w[w["lost"] > 0] for gpu, w in warps.items()}
-    n_full = sum(len(w) for w in full.values())
     if n_full:
+        lost = sum(int(w["lost"].sum()) for w in full.values())
+        none = (
+            "; some declarations have no records, which may only be because their records were "
+            "the ones lost: give the buffer more room first, then look again"
+            if never
+            else ""
+        )
         problem(
-            f"{n_full} warps filled their part of the record buffer and lost "
-            f"{sum(int(w['lost'].sum()) for w in full.values())} records",
+            f"{n_full} warps filled their part of the record buffer and lost {lost} records{none}",
             Action.WIDEN,
             measured={
                 "records": _total(warps),
                 "full_warps": n_full,
                 "most_lost": _listed(full, "lost"),
                 "most_records": _busiest(evidence, gpus),
+                **({"no_records": [f"probe.json:{ref}" for ref in never]} if never else {}),
             },
         )
     cut = {gpu: w[~w["closed"] & (w["lost"] == 0)] for gpu, w in warps.items()}

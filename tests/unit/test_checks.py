@@ -717,3 +717,21 @@ def test_waits_with_no_issue_mention_issues_from_another_cta(tmp_path):
     }
     result = checks.records(evidence(tmp_path, gpus={"0": timeline({0: PRODUCER, 1: consumer})}))
     assert "another CTA" in result.problems[0].what
+
+
+def test_with_full_segments_declarations_without_records_are_named_in_that_problem(tmp_path):
+    """Capacity 64 on H20: `store` comes last, so its records were the ones lost. That is
+    not a reason to move it: say so in the full-segment problem instead of apart."""
+    full = make(
+        {
+            0: {**PRODUCER, "closed": False, "full": True, "lost": 6},
+            1: {"records": [(105, B, 0), (170, B_, 0)], "end": 200},
+        },
+        2,
+    )
+    result = checks.records(evidence(tmp_path, gpus={"0": decode.timeline_of(full, 2, PLAN)}))
+    (problem,) = result.problems
+    assert problem.action == Action.WIDEN
+    assert "no records" in problem.what and "lost" in problem.what
+    assert problem.measured["no_records"] == ["probe.json:/regions/2", "probe.json:/async/0/wait/0"]
+    assert result.summary["never_executed"] == ["/regions/2", "/async/0/wait/0"]
