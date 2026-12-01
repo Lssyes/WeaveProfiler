@@ -114,12 +114,16 @@ def records(evidence: Evidence) -> _Found:
             problem(
                 f"{n} issues of {op.name!r} came right after another issue on the same slot "
                 "with no wait on it ending in between: the issue point runs more often than "
-                "the slot is filled",
+                "the slot is filled; or a place that waits for it is not declared in `wait` "
+                "(such as a first wait before the main loop); or `slot` does not tell the "
+                "slots apart (a phase bit instead of the stage)",
                 Action.MOVE,
                 where=f"probe.json:{ref}/issue",
                 measured={
                     "back_to_back": n,
                     "issued": sum(_executions(t, f"{ref}/issue") for t in gpus.values()),
+                    "issued_per_cta": _spread(_per(gpus, ref, "issue")),
+                    "waits_per_warp": _spread(_per(gpus, ref, "wait", len(op.wait))),
                     "issue_loops": _loops(evidence.plan, f"{ref}/issue"),
                 },
             )
@@ -264,6 +268,35 @@ def _launch_shape(problem: Callable[..., None], gpu: str, t: Timeline) -> None:
         )
 
 
+def _per(gpus: Mapping[str, Timeline], ref: str, side: str, waits: int = 0) -> np.ndarray:
+    """Issues of an async operation per CTA, or its waits (all wait points) per warp."""
+    counts = []
+    for t in gpus.values():
+        if side == "issue":
+            issue = t.issues.get(ref)
+            if issue is not None and len(issue):
+                counts.append(np.unique(issue["segment"] // t.warps_per_cta, return_counts=True)[1])
+        else:
+            found = [
+                t.spans[f"{ref}/wait/{j}"] for j in range(waits) if f"{ref}/wait/{j}" in t.spans
+            ]
+            segments = np.concatenate([span["segment"] for span in found]) if found else []
+            if len(segments):
+                counts.append(np.unique(segments, return_counts=True)[1])
+    return np.concatenate(counts) if counts else np.zeros(0, np.int64)
+
+
+def _spread(counts: np.ndarray) -> dict[str, float] | None:
+    if not len(counts):
+        return None
+    median = float(np.median(counts))
+    return {
+        "min": int(counts.min()),
+        "median": int(median) if median.is_integer() else median,
+        "max": int(counts.max()),
+    }
+
+
 def _issued_more_often(evidence: Evidence) -> list[dict[str, Any]]:
     """Async operations without a `slot` whose issue point looks like it runs too
     often: issues per CTA a whole multiple (2 or more) of waits per warp, and a loop
@@ -274,21 +307,11 @@ def _issued_more_often(evidence: Evidence) -> list[dict[str, Any]]:
         ref = f"/async/{index}"
         if op.slot:
             continue
-        issue_ctas, wait_warps = [], []
-        for t in evidence.records.values():
-            issue = t.issues.get(ref)
-            if issue is not None and len(issue):
-                issue_ctas.append(
-                    np.unique(issue["segment"] // t.warps_per_cta, return_counts=True)[1]
-                )
-            for j in range(len(op.wait)):
-                span = t.spans.get(f"{ref}/wait/{j}")
-                if span is not None and len(span):
-                    wait_warps.append(np.unique(span["segment"], return_counts=True)[1])
-        if not issue_ctas or not wait_warps:
+        issue_ctas = _per(evidence.records, ref, "issue")
+        wait_warps = _per(evidence.records, ref, "wait", len(op.wait))
+        if not len(issue_ctas) or not len(wait_warps):
             continue
-        issued = float(np.median(np.concatenate(issue_ctas)))
-        waited = float(np.median(np.concatenate(wait_warps)))
+        issued, waited = float(np.median(issue_ctas)), float(np.median(wait_warps))
         around_wait = {
             tuple(loop)
             for j in range(len(op.wait))

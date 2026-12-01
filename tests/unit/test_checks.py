@@ -568,6 +568,10 @@ def test_two_issues_on_one_slot_with_no_wait_between_fail(tmp_path):
     assert problem.where == "probe.json:/async/0/issue" and problem.action == Action.MOVE
     assert problem.measured["back_to_back"] == 1 and problem.measured["issued"] == 2
     assert result.summary["back_to_back_issues"] == 1
+    # Review-15 recheck: two other causes, and the counts that tell them apart.
+    assert "not declared in `wait`" in problem.what and "tell the slots apart" in problem.what
+    assert problem.measured["issued_per_cta"] == {"min": 2, "median": 2, "max": 2}
+    assert problem.measured["waits_per_warp"] == {"min": 1, "median": 1, "max": 1}
 
 
 def test_consumers_taking_turns_refill_a_slot_only_after_a_wait(tmp_path):
