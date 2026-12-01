@@ -732,6 +732,9 @@ def test_with_full_segments_declarations_without_records_are_named_in_that_probl
     result = checks.records(evidence(tmp_path, gpus={"0": decode.timeline_of(full, 2, PLAN)}))
     (problem,) = result.problems
     assert problem.action == Action.WIDEN
-    assert "no records" in problem.what and "lost" in problem.what
+    assert "without records" in problem.what and "lost" in problem.what
+    # Review-17: capacity is the tool's, sized from the counting run; say what the agent can do.
+    assert "counting run" in problem.what and "out of that loop" in problem.what
+    assert "more room" not in problem.what
     assert problem.measured["no_records"] == ["probe.json:/regions/2", "probe.json:/async/0/wait/0"]
     assert result.summary["never_executed"] == ["/regions/2", "/async/0/wait/0"]
