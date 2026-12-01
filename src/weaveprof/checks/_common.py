@@ -11,7 +11,8 @@ from weaveprof.formats.probe import ProbeSpec
 from weaveprof.formats.run import Tolerance
 from weaveprof.formats.vocab import Action, Check, Who
 from weaveprof.frontends.base import InjectionPlan
-from weaveprof.model import Timeline
+from weaveprof.model import Instance, Timeline
+from weaveprof.platforms.base import Platform
 
 _SHOWN = 5  # how many warps or probes a problem lists by name
 
@@ -40,6 +41,13 @@ class Evidence:
     original: tuple[Run, Run]  # runs 1 and 5 (UI 1.5)
     instrumented: tuple[Run, Run]  # runs 3 and 4
     records: Mapping[str, Timeline]  # GPU label -> its decoded records (run 6)
+    platform: Platform
+    # The profiled kernel as each build compiled it: original, instrumented
+    # (`compiled_kernel` finds them).
+    kernel: tuple[Instance, Instance]
+    # Bytes of shared memory the launch adds per CTA, from the collector's trace;
+    # None without one. The same for both builds; not in the compiled file.
+    dynamic_shared: int | None
 
 
 @dataclass(frozen=True)

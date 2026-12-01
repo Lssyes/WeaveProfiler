@@ -17,7 +17,7 @@ def test_h20_description_loads_and_names_its_vendor():
 def test_unknown_device_and_vendor_say_what_is_wrong():
     with pytest.raises(ValueError, match="no device description named 'b300'"):
         platforms.load("b300")
-    orphan = platforms.Platform(name="X1", vendor="acme")
+    orphan = platforms.load("h20").model_copy(update={"name": "X1", "vendor": "acme"})
     with pytest.raises(ValueError, match="names vendor 'acme'; known: \\['nvidia'\\]"):
         platforms.vendor_of(orphan)
 
