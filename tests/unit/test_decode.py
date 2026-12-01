@@ -59,7 +59,8 @@ PROBE = ProbeSpec.model_validate(
 
 def make(segments: dict, n_segments: int = 4, size_log2: int = K) -> records.Buffer:
     """segments: segment -> dict(t0 (ns), c0 (cycles), rate (ns per cycle), sm,
-    records [(cycles, tag, aux)], end (cycles), closed)."""
+    records [(cycles, tag, aux)], end (cycles), closed, and for the header: full,
+    flags, launches, lost)."""
     raw = np.zeros(records.buffer_bytes(size_log2, n_segments), np.uint8)
     body = raw[: n_segments * 16 << size_log2]
     rows = body.view(records.RECORD).reshape(n_segments, 1 << size_log2)
@@ -72,13 +73,15 @@ def make(segments: dict, n_segments: int = 4, size_log2: int = K) -> records.Buf
         for cycles, tag, aux in d["records"]:
             rec[i] = (cycles, tag, aux)
             i += 1
-        closed = d.get("closed", True)
+        closed = d.get("closed", True)  # with its exit anchor
         if closed:
             # in integers: t0 may be ns since the epoch, beyond what a float holds exactly
             rec[i] = (t0 + int((d["end"] - c0) * rate), records.TAG_CLOSE, d.get("sm", 0))
             rec[i + 1] = (d["end"], records.TAG_CLOCK, 0)
             i += 2
-        header[segment, :4] = [records.STATE_CLOSED if closed else records.STATE_OPEN, i, 1, 0]
+        # A full segment is closed without an exit anchor ("full"); flags go into the state word.
+        state = records.STATE_CLOSED if closed or d.get("full") else records.STATE_OPEN
+        header[segment, :4] = [state | d.get("flags", 0), i, d.get("launches", 1), d.get("lost", 0)]
     return records.split(raw.tobytes(), size_log2, n_segments)
 
 
