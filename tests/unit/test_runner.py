@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import sys
 import time
 from contextlib import contextmanager
@@ -344,3 +345,20 @@ def test_xauthority_is_a_path_not_a_secret(tmp_path):
     log.write_text("display auth in /home/me/.Xauthority\n")
     environ = {"XAUTHORITY": "/home/me/.Xauthority", "GH_AUTH": "/home/me/.Xauthority"}
     assert runner.leaked([log], environ) == ("GH_AUTH",)
+
+
+def test_the_programs_group_is_taken_once_so_a_reused_process_number_is_never_killed(copy):
+    """Review-14 recheck: once the program has ended, the number in `started`
+    may belong to another process. The group is noted once, while the program
+    runs; a later number there (here: written on purpose) is never acted on."""
+    decoy = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    out = copy.parent / "g1"
+    try:
+        script = f"sleep 0.6; echo {decoy.pid} > {out / 'started'}; sleep 0.6"
+        outcome = runner.run(
+            copy, spec(run=("/bin/sh", "-c", script)), RunPlan(calls=1), [], {}, out
+        )
+        assert outcome.exit_code == 0 and decoy.poll() is None
+    finally:
+        decoy.kill()
+        decoy.wait()

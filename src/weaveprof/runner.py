@@ -141,8 +141,8 @@ def run(
     command on this machine, its arguments as they are ("$@").
 
     When the run ends, whatever is left of the command's process group and
-    of the program's is killed. The program's group is known only if it was
-    still running at one of the checks (every 0.2 s).
+    of the program's is killed. The program's group is noted once, at the
+    first check (every 0.2 s) that finds it running, and never read again.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     work_dir = copy_dir.parent
@@ -171,8 +171,12 @@ def run(
             start_new_session=True,
         )
         groups = {process.pid}  # start_new_session: the command leads a group of its own
+        program: set[int] = set()
         while process.poll() is None:
-            groups |= _group_of(started)
+            # Noted once, while the program runs: after it ends, the number in `started`
+            # may be another process's, whose group must never be killed.
+            program = program or _group_of(started)
+            groups |= program
             if started.exists() and time.time() - started.stat().st_mtime > spec.timeout_s:
                 timed_out = True
                 _stop(process, groups)
