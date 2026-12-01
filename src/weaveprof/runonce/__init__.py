@@ -35,6 +35,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -44,6 +45,9 @@ from typing import Any
 
 PLAN = "WEAVEPROF_RUNONCE"
 _SOURCE = Path(__file__).with_name("wp_runonce.c")
+# An output's name becomes part of a file name: letters, digits, _ - . only, not first a dot.
+_OUTPUT_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*")
+_ran = False  # wp.run runs once per process
 
 
 class RunOnceError(RuntimeError):
@@ -58,7 +62,17 @@ def run(call: Callable[[], None], outputs: Mapping[str, Any]) -> None:
     (UI 1.2). `outputs` maps a name to each device array `call` writes: a
     torch tensor, or anything with `__cuda_array_interface__`; contiguous.
     """
+    global _ran
+    if _ran:
+        raise RunOnceError("wp.run was called a second time in this process; call it once")
     plan = _plan()
+    bad = [name for name in outputs if not _OUTPUT_NAME.fullmatch(str(name))]
+    if bad:
+        raise RunOnceError(
+            f"output names {bad} cannot be file names: use letters, digits, _ - and ., "
+            "not starting with a dot"
+        )
+    _ran = True
     out = Path(plan["out_dir"]) / f"process-{os.getpid()}"
     out.mkdir(parents=True, exist_ok=True)
     result: dict[str, Any] = {"pid": os.getpid(), "call_us": [], "outputs": {}}
@@ -96,7 +110,7 @@ def _one_call(call, outputs, plan, core, out: Path, number: int, result: dict) -
         core.mark(True)
     start = time.perf_counter_ns()
     call()
-    core.sync(f"in call {number}")
+    core.sync(f"in call {number} (or did `call` switch to another GPU?)")
     took = time.perf_counter_ns() - start
     if marked:
         core.mark(False)
@@ -159,12 +173,9 @@ class _Core:
         self.lib = library
         library.wp_error.restype = ctypes.c_char_p
         library.wp_base.restype = ctypes.c_ulonglong
-        for name in ("wp_map", "wp_read", "wp_copy"):
-            getattr(library, name).argtypes = {
-                "wp_map": [ctypes.c_ulonglong],
-                "wp_read": [ctypes.c_void_p, ctypes.c_ulonglong, ctypes.c_ulonglong],
-                "wp_copy": [ctypes.c_void_p, ctypes.c_ulonglong, ctypes.c_ulonglong],
-            }[name]
+        library.wp_map.argtypes = [ctypes.c_ulonglong]
+        library.wp_read.argtypes = [ctypes.c_void_p, ctypes.c_ulonglong, ctypes.c_ulonglong]
+        library.wp_copy.argtypes = [ctypes.c_void_p, ctypes.c_ulonglong, ctypes.c_ulonglong]
 
     def _check(self, code: int, context: str = "") -> None:
         if code != 0:
@@ -228,8 +239,12 @@ def build(lib_dir: Path) -> Path:
     if compiler is None or include is None:
         raise RunOnceError(
             "cannot compile the helper's C core: "
-            + ("no C compiler (cc or gcc) on PATH" if compiler is None else "cuda.h not found")
-            + "; it needs a C compiler and the CUDA toolkit's headers"
+            + (
+                "no C compiler (CC, cc or gcc) on PATH"
+                if compiler is None
+                else "cuda.h and cudaProfiler.h not found together"
+            )
+            + "; it needs a C compiler and the CUDA toolkit's headers (set CUDA_HOME)"
         )
     lib_dir.mkdir(parents=True, exist_ok=True)
     partial = lib_dir / f".{target.name}.{os.getpid()}"
@@ -242,12 +257,18 @@ def build(lib_dir: Path) -> Path:
 
 
 def _cuda_include() -> Path | None:
-    """The CUDA toolkit's include directory: CUDA_HOME, CUDA_PATH, next to
-    nvcc on PATH, or /usr/local/cuda."""
+    """The CUDA toolkit's include directory, holding both headers the core
+    needs: under CUDA_HOME, CUDA_PATH, next to nvcc on PATH, or
+    /usr/local/cuda; in each, `include` or (a conda toolkit)
+    `targets/x86_64-linux/include`."""
     nvcc = shutil.which("nvcc")
-    candidates = [os.environ.get("CUDA_HOME"), os.environ.get("CUDA_PATH")]
-    candidates += [str(Path(nvcc).resolve().parent.parent) if nvcc else None, "/usr/local/cuda"]
-    for root in candidates:
-        if root and (Path(root) / "include" / "cuda.h").is_file():
-            return Path(root) / "include"
+    roots = [os.environ.get("CUDA_HOME"), os.environ.get("CUDA_PATH")]
+    roots += [str(Path(nvcc).resolve().parent.parent) if nvcc else None, "/usr/local/cuda"]
+    for root in filter(None, roots):
+        for include in (
+            Path(root) / "include",
+            Path(root) / "targets" / "x86_64-linux" / "include",
+        ):
+            if (include / "cuda.h").is_file() and (include / "cudaProfiler.h").is_file():
+                return include
     return None

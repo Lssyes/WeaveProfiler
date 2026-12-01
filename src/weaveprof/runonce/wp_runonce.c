@@ -78,12 +78,18 @@ unsigned long long wp_base(void) { return WP_BASE; }
  * context is made current: the one torch would use, so the two share it. */
 int wp_open(int* ordinal, char uuid[33], char bus[32]) {
     if (!g_driver) {
-        g_driver = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);
-        if (!g_driver) return fail(CUDA_SUCCESS, "cannot open libcuda.so.1: %s", dlerror());
+        /* Kept only once every function is found: after a failure the next
+         * call tries again instead of calling a missing function. */
+        void* driver = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);
+        if (!driver) return fail(CUDA_SUCCESS, "cannot open libcuda.so.1: %s", dlerror());
 #define WP_LOAD(f)                                                                       \
-        p_##f = (__typeof__(&f))dlsym(g_driver, WP_NAME(f));                             \
-        if (!p_##f) return fail(CUDA_SUCCESS, "libcuda.so.1 has no %s", WP_NAME(f));
+        p_##f = (__typeof__(&f))dlsym(driver, WP_NAME(f));                               \
+        if (!p_##f) {                                                                    \
+            dlclose(driver);                                                             \
+            return fail(CUDA_SUCCESS, "libcuda.so.1 has no %s", WP_NAME(f));             \
+        }
         WP_FUNCTIONS(WP_LOAD)
+        g_driver = driver;
     }
     WP_CHECK(p_cuInit(0), "cuInit failed");
     CUcontext context = NULL;
@@ -127,9 +133,12 @@ int wp_map(unsigned long long bytes) {
     size_t size = (size_t)((bytes + granularity - 1) / granularity * granularity);
     CUdeviceptr got = 0;
     CUresult r = p_cuMemAddressReserve(&got, size, WP_ALIGN, (CUdeviceptr)WP_BASE, 0);
-    if (r != CUDA_SUCCESS || got != (CUdeviceptr)WP_BASE) {
-        if (r == CUDA_SUCCESS) p_cuMemAddressFree(got, size);
-        return fail(r == CUDA_SUCCESS ? CUDA_ERROR_INVALID_VALUE : r,
+    if (r != CUDA_SUCCESS)
+        return fail(r, "cannot reserve %llu bytes of device addresses for the record buffer",
+                    (unsigned long long)size);
+    if (got != (CUdeviceptr)WP_BASE) {
+        p_cuMemAddressFree(got, size);
+        return fail(CUDA_ERROR_INVALID_VALUE,
                     "the record buffer must be at device address 0x%llx, but %llu bytes could not be "
                     "reserved there (the driver offered 0x%llx): something else in this process "
                     "already uses that address range",
