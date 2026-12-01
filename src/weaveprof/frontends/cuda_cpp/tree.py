@@ -56,6 +56,18 @@ _MACRO_LINE = re.compile(
 )
 _CALL = re.compile(rb"([A-Za-z_]\w*)\s*\(")
 _IN_TEXT = frozenset({"comment", "string_content", "raw_string_content", "escape_sequence"})
+# Statements whose body need not be in braces.
+_UNBRACED_PARENTS = frozenset(
+    {
+        "if_statement",
+        "else_clause",
+        "for_statement",
+        "for_range_loop",
+        "while_statement",
+        "do_statement",
+        "labeled_statement",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -88,7 +100,7 @@ class Source:
         """The line that something placed in front of the statement on `line`
         goes before: above the prefix lines that belong to that statement."""
         above = line - 1
-        while above >= 1 and (above in self.prefixes or self.span(above, above) is None):
+        while above >= 1 and (self._crossable(above) or self.span(above, above) is None):
             if above in self.prefixes:
                 line = above
             above -= 1
@@ -101,10 +113,37 @@ class Source:
             return None
         if self.data[self.line_starts[line - 2] : byte].rstrip().endswith(b"\\"):
             return "the line above ends in a backslash"
+        above = line - 1
+        while above > 1 and self.span(above, above) is None:
+            above -= 1
+        if self._unbraced_body(above):
+            return (
+                f"line {above} is a call with no semicolon that the parser reads as the body "
+                "of an unbraced if, for, while or else; whether it is that body or a macro "
+                "that belongs to the statement below cannot be told, and a new line between "
+                "the two would change which statement the if or loop controls"
+            )
         node = self.root.descendant_for_byte_range(byte - 1, byte)
         if node.child_count == 0 and node.start_byte < byte < node.end_byte:
             return "that is in the middle of a comment or a string"
         return None
+
+    def _crossable(self, line: int) -> bool:
+        """Whether something lifted above the statement below may pass this line."""
+        return line in self.prefixes and not self._unbraced_body(line)
+
+    def _unbraced_body(self, line: int) -> bool:
+        """Whether this line is a call-like prefix line (the third kind) that
+        the parser reads as the body of an unbraced if, for, while or else."""
+        span = self.span(line, line)
+        if line not in self.prefixes or span is None:
+            return False
+        node = self.root.descendant_for_byte_range(span.code_start, span.code_start)
+        while node.parent is not None and not (
+            node.type == "expression_statement" and node.start_byte in self.prefix_calls
+        ):
+            node = node.parent
+        return node.parent is not None and node.parent.type in _UNBRACED_PARENTS
 
     def span(self, first: int, last: int) -> "Span | None":
         """The bytes these lines cover, whitespace trimmed; None if they hold no code."""

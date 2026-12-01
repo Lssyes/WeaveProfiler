@@ -128,6 +128,10 @@ LEGAL = [
     # A word alone in a comment or a string is not a prefix line.
     ("edges.cu", "after_note", "after_note", "after_note", "after_note", []),
     ("edges.cu", "after_raw", "after_raw", "after_raw", "after_raw", []),
+    ("edges.cu", "under_for_begin", "under_for_end", "under_for_begin-1", "under_for_end", []),
+    # A call-like line at the end of a braced block is not lifted over.
+    ("edges.cu", "after_braced_call", "after_braced_call", "after_braced_call",
+     "after_braced_call", []),
 ]
 
 # file, first, last, part of the message, the suggested range (or None)
@@ -195,6 +199,14 @@ REFUSED = [
      ("more_decl", "more_decl")),
     ("edges.cu", "more_decl", "lower_for_begin-1", "belongs to the statement after",
      ("more_decl", "op_pragma_for_end")),
+    # A call with no semicolon read as the body of an unbraced if or loop is
+    # either that body or a macro of the statement below: no probe between.
+    ("edges.cu", "after_if_body_call", "after_if_body_call", "body of an unbraced", None),
+    ("edges.cu", "after_for_body_call", "after_for_body_call", "body of an unbraced", None),
+    ("edges.cu", "after_while_body_call", "after_while_body_call", "body of an unbraced", None),
+    ("edges.cu", "after_else_body_call", "after_else_body_call", "body of an unbraced", None),
+    ("edges.cu", "after_if_body_macro", "after_if_body_macro", "not whole statements",
+     ("macro_body_if", "after_if_body_macro")),
 ]
 
 
@@ -264,6 +276,7 @@ POINTS = [
     ("broken.cu", "shared_body", "lost track", None),
     ("edges.cu", "bare_for_begin-1", "belongs to the statement below it", None),
     ("edges.cu", "after_comment_tail", "middle of a comment", None),
+    ("edges.cu", "after_if_body_call", "body of an unbraced", None),
     ("jumps.cu", "in_label", "is a label", None),
 ]
 
