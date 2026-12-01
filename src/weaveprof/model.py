@@ -11,6 +11,7 @@ Each record gets its fields from the change that first produces one.
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -48,7 +49,18 @@ class RunOutcome:
 
 @dataclass(frozen=True)
 class CaptureData:
-    """Kernel windows and hardware counters collected around one run."""
+    """Kernel windows and hardware counters collected around one run.
+
+    Kernels are the launches inside the captured range (the call the helper
+    marked), from every process of the run, on the collector's one time axis.
+    """
+
+    source: str  # what collected them, as the vendor names it
+    visible_devices: str | None  # the vendor's visible-devices variable, seen inside the run
+    # One row per kernel launch: pid, device (as the process numbered it), start and
+    # end (ns on the collector's clock, shared by all processes), name (index into names).
+    kernels: Any
+    names: tuple[str, ...]
 
 
 @dataclass(frozen=True)

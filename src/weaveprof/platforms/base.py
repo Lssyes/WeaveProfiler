@@ -35,6 +35,9 @@ class Vendor(Protocol):
     # engine's environment, passed through the runner's allow-list. A name
     # ending in "_" stands for every variable that starts with it.
     environment: tuple[str, ...]
+    # The variable that says which devices a program sees: the launcher reads it inside
+    # the run, after `wrap` (a lock) has set it (UI 1.4).
+    devices_variable: str
 
     def collector_command(
         self, mode: HardwareMode, trace_only: bool, env: Mapping[str, str], raw_dir: Path
@@ -48,8 +51,9 @@ class Vendor(Protocol):
         counters; the timed runs use it to measure kernel durations (UI 1.7).
         """
 
-    def read(self, raw_dir: Path, platform: Platform) -> CaptureData:
-        """Kernel windows and hardware data from what the collector wrote."""
+    def read(self, raw_dir: Path, platform: Platform, visible_devices: str | None) -> CaptureData:
+        """Kernel windows and hardware data from what the collector wrote; then delete it.
+        `visible_devices` is what the launcher saw inside the run."""
 
     def available(self, mode: HardwareMode) -> tuple[bool, str]:
         """Whether this mode works on this machine right now, and why not (UI 3.4)."""
