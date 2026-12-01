@@ -38,7 +38,7 @@ def output(evidence: Evidence) -> CheckResult:
 
 
 def records(evidence: Evidence) -> CheckResult:
-    """Every begin has an end, no slot is full, every started warp has both anchors,
+    """Every begin has an end, no segment is full, every started warp has both anchors,
     and everything declared in probe.json executed at least once."""
     raise NotImplementedError("checks.records is not implemented yet")
 

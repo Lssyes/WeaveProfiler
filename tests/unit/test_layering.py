@@ -88,6 +88,14 @@ def test_no_device_or_frontend_names_above_the_descriptions(path):
     assert SPECIFIC_NAMES.findall(path.read_text()) == []
 
 
+@pytest.mark.parametrize(
+    "path", _files({"recorders", "runonce"}), ids=lambda p: str(p.relative_to(ROOT))
+)
+def test_in_kernel_layer_imports_nothing_of_weaveprof(path):
+    """The lowest layer: nothing below it to take from."""
+    assert _imported(path) == set()
+
+
 def test_helper_library_uses_only_the_standard_library():
     tree = ast.parse((ROOT / "runonce" / "__init__.py").read_text())
     modules = set()

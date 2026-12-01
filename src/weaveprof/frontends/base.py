@@ -99,6 +99,12 @@ class RecorderConstants:
     again with different constants and rebuilding.
     """
 
+    counting: bool  # true: probes only count, nothing is recorded
+    n_segments: int  # segments the host maps, one per warp; an upper bound in the counting build
+    launch: int  # which launch of the kernel records, counted from 0
+    segment_log2: int  # a segment holds 2 ** segment_log2 records; not used by the counting build
+    warps_per_cta: int  # not used by the counting build, which reads it off the block size
+
 
 class Frontend(Protocol):
     name: str
