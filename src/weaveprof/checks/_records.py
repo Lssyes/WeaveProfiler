@@ -1,0 +1,226 @@
+"""The records check (Spec 4.4; UI appendix 29, 30, 47, 48)."""
+
+from collections.abc import Callable, Mapping
+from typing import Any
+
+import numpy as np
+
+from weaveprof.checks._common import (
+    _SHOWN,
+    Evidence,
+    _blocking,
+    _busiest,
+    _declared,
+    _executions,
+    _Found,
+    _loops,
+    _problem,
+)
+from weaveprof.formats.feedback import Problem
+from weaveprof.formats.records import TAG_END
+from weaveprof.formats.vocab import Action, Check, Who
+from weaveprof.frontends.base import InjectionPlan
+
+
+@_blocking
+def records(evidence: Evidence) -> _Found:
+    """Every begin has an end, no segment is full, every started warp has both anchors,
+    and everything declared in probe.json executed at least once.
+
+    Also fails on what the recorder flags in a segment's header: a call it saw
+    that was not wrapped, a caller writing while a callee held its cursor (UI
+    appendix 29, 30); on records out of time order, on ids this build did not
+    plant; and, when probe.json names an `entry`, on warps that saw different
+    numbers of launches. Counted over all GPUs of the call.
+    """
+    probe, gpus = evidence.probe, evidence.records
+    found: list[Problem] = []
+    problem = _records_problem(found)
+    warps = {gpu: t.warps for gpu, t in gpus.items()}
+
+    never = []
+    for ref, label in _declared(probe):
+        if not any(_executions(t, ref) for t in gpus.values()):
+            never.append(ref)
+            problem(
+                f"{label} was declared but never executed: move it to a line that runs in "
+                "this call, or remove it",
+                Action.MOVE,
+                where=f"probe.json:{ref}",
+                measured={"executions": 0},
+            )
+    unpaired = {
+        ref: sum(t.unpaired.get(ref, 0) for t in gpus.values()) for ref, _ in _declared(probe)
+    }
+    for ref, label in _declared(probe):
+        if unpaired[ref]:
+            problem(
+                f"{unpaired[ref]} begin or end records of {label} did not pair up",
+                Action.MOVE,
+                where=f"probe.json:{ref}",
+                measured={
+                    "unpaired": unpaired[ref],
+                    "executions": sum(_executions(t, ref) for t in gpus.values()),
+                },
+            )
+    without_issue = 0
+    for index, op in enumerate(probe.async_ops):
+        ref = f"/async/{index}"
+        n = sum(t.waits_without_issue.get(ref, 0) for t in gpus.values())
+        without_issue += n
+        if n:
+            problem(
+                f"{n} waits on {op.name!r} have no issue to pair with in their CTA",
+                Action.MOVE,
+                where=f"probe.json:{ref}/issue",
+                measured={
+                    "issued": sum(_executions(t, f"{ref}/issue") for t in gpus.values()),
+                    "waits": sum(
+                        _executions(t, f"{ref}/wait/{j}")
+                        for t in gpus.values()
+                        for j in range(len(op.wait))
+                    ),
+                    "without_issue": n,
+                    "issue_loops": _loops(evidence.plan, f"{ref}/issue"),
+                },
+            )
+    backwards = sum(t.out_of_order for t in gpus.values())
+    if backwards:
+        first = next(t.first_out_of_order for t in gpus.values() if t.first_out_of_order)
+        problem(
+            f"{backwards} records are earlier than the record before them in the same "
+            "warp: usually a call the tool did not see, so put the region around the call",
+            Action.MOVE,
+            measured={
+                "records": backwards,
+                "first_between": [_site_of(evidence.plan, t) for t in first],
+            },
+        )
+    unknown = sum(t.unknown_tags for t in gpus.values())
+    if unknown:
+        problem(
+            f"{unknown} records carry probe ids this build was not planned with: the kernel "
+            "that ran is not the one built from this probe.json",
+            Action.NONE,
+            "user",
+            measured={"records": unknown},
+        )
+
+    full = {gpu: w[w["lost"] > 0] for gpu, w in warps.items()}
+    n_full = sum(len(w) for w in full.values())
+    if n_full:
+        problem(
+            f"{n_full} warps filled their part of the record buffer and lost "
+            f"{sum(int(w['lost'].sum()) for w in full.values())} records",
+            Action.WIDEN,
+            measured={
+                "records": _total(warps),
+                "full_warps": n_full,
+                "most_lost": _listed(full, "lost"),
+                "most_records": _busiest(evidence, gpus),
+            },
+        )
+    cut = {gpu: w[~w["closed"] & (w["lost"] == 0)] for gpu, w in warps.items()}
+    n_cut = sum(len(w) for w in cut.values())
+    if n_cut:
+        problem(
+            f"{n_cut} warps have no exit anchor: the kernel may end those threads itself "
+            "(trap, exit)",
+            Action.NONE,
+            "user",
+            measured={"warps": n_cut, "first": _listed(cut, None)},
+        )
+    flagged = {
+        key: sum(int(w[key].sum()) for w in warps.values()) for key in ("unwrapped", "stale")
+    }
+    if flagged["unwrapped"]:
+        problem(
+            f"{flagged['unwrapped']} warps entered a function with probes through a call the "
+            "tool did not wrap (a function pointer, a macro, a constructor): put the region "
+            "around that call instead of inside the function",
+            Action.MOVE,
+            measured={
+                "warps": flagged["unwrapped"],
+                "functions": sorted(
+                    {s.function for s in evidence.plan.scopes if not s.is_kernel_entry}
+                ),
+            },
+        )
+    if flagged["stale"]:
+        problem(
+            f"{flagged['stale']} warps wrote with a caller's cursor while a function it "
+            "called held it: move the probe out of the lambda passed to that function",
+            Action.MOVE,
+            measured={"warps": flagged["stale"]},
+        )
+    if probe.entry:
+        seen = {}
+        for gpu, w in warps.items():
+            launches, n = np.unique(w["launches"], return_counts=True)
+            seen[gpu] = {str(int(k)): int(v) for k, v in zip(launches, n, strict=True)}
+        if any(len(counts) > 1 for counts in seen.values()):
+            problem(
+                "warps saw different numbers of launches: `entry` does not run exactly once "
+                "per launch on every thread",
+                Action.FIX_INPUT,
+                where="probe.json:/entry",
+                measured={"warps_by_launches": seen},
+            )
+
+    summary = {
+        "total": _total(warps),
+        "unpaired": sum(unpaired.values()) + without_issue,
+        "full_warps": n_full,
+        "warps_without_exit_anchor": n_cut,
+        "never_executed": never,
+        "out_of_order": backwards,
+        "unknown": unknown,
+        "unwrapped_warps": flagged["unwrapped"],
+        "stale_warps": flagged["stale"],
+    }
+    if any(p.who == "user" for p in found):
+        then = (
+            "Stop and show the user the problems marked who: user; changing probe.json will "
+            "not fix them."
+        )
+    else:
+        then = "Change probe.json as each problem says and call again."
+        if never and probe.entry:
+            then += " Check also that the specialisation `entry` names runs in this call."
+    return summary, found, then
+
+
+def _records_problem(found: list[Problem]) -> Callable[..., None]:
+    def add(what: str, action: Action, who: Who = "agent", **fields: Any) -> None:
+        found.append(_problem(Check.RECORDS, what, action, who, **fields))
+
+    return add
+
+
+def _site_of(plan: InjectionPlan, tag: int) -> str:
+    """Which probe wrote a record: its place and what it marks."""
+    for site in plan.sites:
+        if site.id == tag & ~TAG_END:
+            marks = ", ".join(f"{m.kind.value} {m.ref}" for m in site.marks)
+            return f"{site.file}:{site.line} ({marks})"
+    return f"unknown id {tag:#x}"
+
+
+def _total(warps: Mapping[str, np.ndarray]) -> int:
+    return sum(int(w["records"].sum()) for w in warps.values())
+
+
+def _listed(warps: Mapping[str, np.ndarray], by: str | None) -> list[dict[str, int | str]]:
+    """The first few warps, or the ones with the most of `by`: GPU, CTA, warp (and `by`)."""
+    rows = [(gpu, w) for gpu, ws in warps.items() for w in ws]
+    if by:
+        rows.sort(key=lambda row: -int(row[1][by]))
+    return [
+        {
+            "gpu": gpu,
+            "cta": int(w["cta"]),
+            "warp": int(w["warp"]),
+            **({by: int(w[by])} if by else {}),
+        }
+        for gpu, w in rows[:_SHOWN]
+    ]
