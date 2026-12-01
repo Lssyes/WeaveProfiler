@@ -559,3 +559,14 @@ def test_with_nothing_to_measure_the_rate_is_said_to_be_missing():
     assert list(t.warps["rate_from"]) == [decode.RATE_NONE]
     rates = decode.summarize(t, PLAN, PROBE, None)["rates"]
     assert rates["warps_by_source"]["none"] == 1 and rates["ns_per_cycle"] is None
+
+
+def test_with_full_segments_the_summary_says_its_numbers_cover_only_what_was_recorded():
+    """Review-17: a full warp's records stop where its segment filled, so the window, the
+    counts and times of regions and the SMs' busy time are lower bounds. Say so."""
+    full = make({0: {**entries(1)[0]}, 1: {"records": [(110, A, 0), (130, A_, 0)], "end": 200}}, 2)
+    s = decode.summarize(decode.timeline_of(full, 2, PLAN), PLAN, PROBE, None)
+    assert s["partial"]["full_warps"] == 1 and s["partial"]["lost_records"] == 2
+    assert "before" in s["partial"]["covers"]
+    whole = decode.summarize(decode.timeline_of(two_warps(), 2, PLAN), PLAN, PROBE, None)
+    assert whole["partial"] is None
