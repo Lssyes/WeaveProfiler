@@ -11,9 +11,12 @@ writing anything (write).
 Calls are matched by name alone: the tree knows no types. Every call
 spelled with the name of a function on the chain is wrapped, whichever
 overload it reaches; that costs a little and breaks nothing. A call made
-through a pointer or from inside a macro cannot be seen. If that is the
-only way to a probe the probe is refused; if a visible call exists too, the
-unseen one is missed and the records come out of order (UI 2.4 rule 12).
+through a pointer, a call the macro expands to, or a constructor called by
+a declaration cannot be seen. If that is the only way to a probe the probe
+is refused. If a visible call exists too, the unseen one is not wrapped and
+nothing here notices: the callee then writes over the caller's records
+without breaking their format. The recorder catches that at run time and
+the records check fails (UI 2.4 rule 12; appendix 29).
 
 Functions that are not on the chain are left alone, another kernel that
 calls the same probed function included.
@@ -278,45 +281,139 @@ def _lambdas_passed_to_calls(
     wrapped: dict[_Function, list[tuple[str, Spot]]],
     blame_callee: Callable[[str], str],
 ) -> list[Problem]:
-    """A lambda defined earlier, holding a probe or a wrapped call, and named in
-    a wrapped statement: `auto body = [&] { ... }; run_with(n, body);`. While
-    the callee runs it may call the lambda, which records with the caller's
-    stale position, as in `_probes_inside_calls`."""
+    """A lambda that records, defined earlier and named in a wrapped statement:
+    `auto body = [&] { ... }; run_with(n, body);`. While the callee runs it may
+    call the lambda, which records with the caller's stale position, as in
+    `_probes_inside_calls`. A lambda that records and is kept in a way not
+    followed here makes every wrapped statement of its function refused."""
     problems = []
     for function, calls in wrapped.items():
-        lambdas = _named_lambdas(function)
-        inner = [s.line for s in sites if s.file == function.file] + [
-            spot.lines[0] for _, spot in calls
-        ]
-        recording = {name: lines for name, lines in lambdas.items() if _within(inner, lines)}
+        if not calls:
+            continue
+        inner = [s.line for s in sites if s.file == function.file]
+        inner += [spot.lines[0] for _, spot in calls]
+        holders, loose = _recording(function, inner)
+
         for name, spot in calls:
-            for used in _identifiers(spot.statements[0]) & recording.keys():
-                line = spot.lines[0]
+            line = spot.lines[0]
+            for used in sorted(_identifiers(spot.statements[0]) & holders.keys()):
+                first, last = holders[used]
                 what = (
-                    f"{function.file}:{line}: the call to {name} is given the lambda {used}, "
-                    f"which records (lines {recording[used][0]}-{recording[used][1]}); while "
-                    f"{name} runs, the lambda would write over its records"
+                    f"{function.file}:{line}: the call to {name} is given {used}, which is or "
+                    f"leads to a lambda that records (lines {first}-{last}); while {name} runs, "
+                    "that lambda would write over its records"
                 )
-                inside = [s.marks[0].ref for s in sites if _within([s.line], recording[used])]
-                inner_calls = [c for c, s in calls if _within([s.lines[0]], recording[used])]
-                ref = inside[0] if inside else blame_callee(inner_calls[0])
+                ref = _blame_lambda(holders[used], function, sites, calls, blame_callee)
                 problems.append(_problem(what, ref, Action.MOVE, line=line, lambda_=used))
+            for first, last in loose:
+                what = (
+                    f"{function.file}:{line}: the call to {name} cannot be checked: the lambda "
+                    f"at lines {first}-{last} records and is kept in a way the tool does not "
+                    "follow (not called on the spot, passed to a call, or given a name); while "
+                    f"{name} runs it might be called and write over its records"
+                )
+                ref = _blame_lambda((first, last), function, sites, calls, blame_callee)
+                problems.append(_problem(what, ref, Action.MOVE, line=line))
     return problems
 
 
-def _named_lambdas(function: _Function) -> dict[str, tuple[int, int]]:
-    """Lambdas in a function that are given a name: `auto body = [&] {...};`."""
-    found = {}
+def _blame_lambda(
+    lines: tuple[int, int],
+    function: _Function,
+    sites: tuple[ProbeSite, ...],
+    calls: list[tuple[str, Spot]],
+    blame_callee: Callable[[str], str],
+) -> str:
+    """The declaration to blame for a lambda that records: a probe inside it,
+    else the declaration below a wrapped call inside it."""
+    inside = [s.marks[0].ref for s in sites if s.file == function.file and _within([s.line], lines)]
+    inner_calls = [name for name, spot in calls if _within([spot.lines[0]], lines)]
+    return inside[0] if inside else blame_callee(inner_calls[0])
+
+
+def _recording(
+    function: _Function, inner: list[int]
+) -> tuple[dict[str, tuple[int, int]], list[tuple[int, int]]]:
+    """The names in a function that may hold a lambda that records, each with
+    the lines of that lambda; and the lambdas that record but are kept where
+    no name can be followed. A lambda records if a probe or a wrapped call is
+    inside it, or if it names a holder. A name holds one if it is declared or
+    assigned with a value that holds one: the lambda itself, in braces, behind
+    a reference, or another holder copied or moved (calling a holder is not
+    holding it). Grown until nothing is added."""
+    source = function.source
+    lambdas, bindings = [], []
     stack = [function.node.child_by_field_name("body")]
     while stack:
         node = stack.pop()
         stack.extend(node.children)
-        value = node.child_by_field_name("value")
-        name = node.child_by_field_name("declarator")
-        if node.type == "init_declarator" and value is not None and name is not None:
-            if value.type == "lambda_expression" and name.type == "identifier":
-                found[name.text.decode()] = function.source.lines(value)
+        if node.type == "lambda_expression":
+            lambdas.append(node)
+        elif node.type == "init_declarator":
+            bindings.append((node.child_by_field_name("declarator"), node))
+        elif node.type == "assignment_expression":
+            left = node.child_by_field_name("left")
+            while left is not None and left.type in ("field_expression", "subscript_expression"):
+                left = left.child_by_field_name("argument")  # `box.f = ...` holds in `box`
+            bindings.append((left, node.child_by_field_name("right")))
+    key = lambda node: (node.start_byte, node.end_byte)  # noqa: E731
+    origin = {key(f): source.lines(f) for f in lambdas if _within(inner, source.lines(f))}
+    holders: dict[str, tuple[int, int]] = {}
+    grown = True
+    while grown:
+        grown = False
+        for lambda_ in lambdas:
+            used = sorted(_identifiers(lambda_) & holders.keys())
+            if key(lambda_) not in origin and used:
+                origin[key(lambda_)] = holders[used[0]]
+                grown = True
+        for target, value in bindings:
+            if target is None or value is None:
+                continue
+            if value.type == "init_declarator":  # the value side: all but the name
+                value = value.child_by_field_name("value")
+                if value is None:
+                    continue
+            held = [origin[key(f)] for f in _descendants(value, "lambda_expression")
+                    if key(f) in origin]
+            held += [holders[n] for n in sorted(_held_names(value) & holders.keys())]
+            for name in _identifiers(target) - holders.keys() if held else ():
+                holders[name] = held[0]
+                grown = True
+    loose = [origin[key(f)] for f in lambdas if key(f) in origin and not _followed(f)]
+    return holders, loose
+
+
+def _descendants(node: Node, kind: str) -> list[Node]:
+    found, stack = [], [node]
+    while stack:
+        current = stack.pop()
+        stack.extend(current.children)
+        if current.type == kind:
+            found.append(current)
     return found
+
+
+def _held_names(node: Node) -> set[str]:
+    """Identifiers in an expression, except those only called."""
+    def called(name: Node) -> bool:
+        call = name.parent
+        return call.type == "call_expression" and call.child_by_field_name("function") == name
+
+    return {n.text.decode() for n in _descendants(node, "identifier") if not called(n)}
+
+
+def _followed(lambda_: Node) -> bool:
+    """Whether a lambda is called on the spot, passed to a call, or given a
+    name: the uses `_recording` follows."""
+    node = lambda_.parent
+    while node is not None and node.type not in BLOCKS:
+        if node.type in ("call_expression", "init_declarator", "assignment_expression"):
+            return True
+        if node.type.endswith("statement") or node.type == "declaration":
+            return False
+        node = node.parent
+    return False
 
 
 def _identifiers(node: Node) -> set[str]:
