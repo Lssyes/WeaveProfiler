@@ -344,6 +344,22 @@ def _kernel_window(facts: _Facts) -> list[float]:
     return [0.0, round(float(end.max()) / 1e3, 3) if len(end) else 0.0]
 
 
+def _partial(facts: _Facts) -> dict | None:
+    """When warps filled their segments: what the other numbers cover. A full warp's records
+    stop where its segment filled, so the window, the regions' counts and times, the groups'
+    shares and the SMs' busy time count only what came before: they are lower bounds."""
+    w = facts.timeline.warps
+    full = w["lost"] > 0
+    if not full.any():
+        return None
+    return {
+        "full_warps": int(full.sum()),
+        "lost_records": int(w["lost"].sum()),
+        "covers": "only what each full warp recorded before its segment filled: the window, "
+        "counts, times and shares here are lower bounds",
+    }
+
+
 def _rate_rows(facts: _Facts) -> dict:
     """How each warp's cycles became ns: the median rate, and how many warps got their
     rate from each source. Warps of the last two sources have an unreliable time line."""
@@ -628,6 +644,7 @@ def _starts(keys: np.ndarray) -> np.ndarray:
 
 METRICS: dict[str, Callable[[_Facts], Any]] = {
     "kernel_window_us": _kernel_window,
+    "partial": _partial,
     "rates": _rate_rows,
     "groups": _group_rows,
     "phases": _phase_rows,
