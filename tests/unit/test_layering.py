@@ -23,6 +23,7 @@ DESCRIPTIONS = {"formats", "model", "frontends", "platforms"}
 CAPABILITIES = {"inject", "runner", "capture", "decode", "checks", "export", "seal"}
 ORCHESTRATION = {"pipeline", "doctor"}
 ACCESS = {"cli", "mcp_server", "install", "hooks"}
+IN_KERNEL = {"recorders", "runonce"}
 
 # Names of devices, vendors, vendor tools and kernel languages: the ones in
 # use now and the ones on the roadmap (Spec 4.2). Short ones match as words.
@@ -61,13 +62,12 @@ def _files(layer: set[str]) -> list[Path]:
 
 def test_every_module_belongs_to_a_layer():
     present = {path.stem for path in ROOT.iterdir() if not path.name.startswith("_")}
-    in_kernel = {"recorders", "runonce"}
-    assert present == DESCRIPTIONS | CAPABILITIES | ORCHESTRATION | ACCESS | in_kernel
+    assert present == DESCRIPTIONS | CAPABILITIES | ORCHESTRATION | ACCESS | IN_KERNEL
 
 
 @pytest.mark.parametrize("path", _files(DESCRIPTIONS), ids=lambda p: str(p.relative_to(ROOT)))
-def test_descriptions_import_only_descriptions(path):
-    assert _imported(path) <= DESCRIPTIONS
+def test_descriptions_import_only_descriptions_and_the_layer_below(path):
+    assert _imported(path) <= DESCRIPTIONS | IN_KERNEL
 
 
 @pytest.mark.parametrize("path", _files(CAPABILITIES), ids=lambda p: p.stem)
@@ -89,7 +89,7 @@ def test_no_device_or_frontend_names_above_the_descriptions(path):
 
 
 @pytest.mark.parametrize(
-    "path", _files({"recorders", "runonce"}), ids=lambda p: str(p.relative_to(ROOT))
+    "path", _files(IN_KERNEL), ids=lambda p: str(p.relative_to(ROOT))
 )
 def test_in_kernel_layer_imports_nothing_of_weaveprof(path):
     """The lowest layer: nothing below it to take from."""

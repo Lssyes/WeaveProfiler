@@ -89,6 +89,9 @@ class InjectionPlan:
     frontend: str
     sites: tuple[ProbeSite, ...]
     scopes: tuple[ScopeSite, ...]
+    # Every file something goes into, as it was planned against (`raw`): the
+    # copy is always written from these, however often it is written.
+    originals: dict[str, bytes]
 
 
 @dataclass(frozen=True)
