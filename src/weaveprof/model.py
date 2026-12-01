@@ -65,7 +65,9 @@ class Timeline:
     # One row per warp that opened: segment, cta, warp, sm, start, end (ns),
     # closed (it wrote its exit anchor), lost (records that did not fit),
     # records (its probes' records), launches (of the kernel it saw), and the
-    # header's flags unwrapped and stale (UI appendix 29, 30).
+    # header's flags unwrapped and stale (UI appendix 29, 30),
+    # start_cycles (its entry cycle count), rate (ns per cycle) and rate_from
+    # (where the rate came from: decode.RATE_OWN, RATE_SM_FIT, RATE_OTHERS, RATE_NONE).
     warps: Any
     # Per declaration of probe.json, by its pointer ("/regions/3",
     # "/async/0/wait/1"): one row per execution: segment, start, end (ns),
