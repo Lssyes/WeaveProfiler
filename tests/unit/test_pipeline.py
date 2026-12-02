@@ -18,6 +18,9 @@ from weaveprof import checks, pipeline
 from weaveprof.formats import records
 from weaveprof.formats.vocab import Action, Check, ExitCode, HardwareMode
 from weaveprof.model import Instance
+from weaveprof.platforms.nvidia import Nvidia
+
+REAL_AVAILABLE = pipeline.capture.available  # before any test's stand-in
 
 SOURCE = """\
 __global__ void k(float* x) {
@@ -387,21 +390,51 @@ def test_the_leak_notices_say_where_once_for_all_runs():
     assert pipeline._leak_notices({}) == []
 
 
-def test_a_report_the_raised_collector_left_in_tmp_ends_the_call_with_code_2(call, monkeypatch):
-    """S1 on H20: blocked from its --output, a raised nsys wrote its report to /tmp, root's
-    and readable by all. Run 6 is then done again without hardware, and the call says where
-    that report is, for root to remove (who: user, code 2)."""
-    source, inputs, out, _ = call
-    stray = "/tmp/nsys-report-acf2.nsys-rep mode=664"
+def _sudo_available(monkeypatch):
+    """The sudo mode as available here (no trace for the timed runs), through the engine's
+    own `capture.available`, so that the off mark counts."""
+    monkeypatch.setattr(pipeline.capture, "available", REAL_AVAILABLE)
     monkeypatch.setattr(
-        pipeline.capture, "available", lambda p, mode, full=False: (mode != HardwareMode.OFF, "x")
+        Nvidia, "available", lambda self, mode, p, full=False: (mode != HardwareMode.OFF, "x")
     )
-    monkeypatch.setattr(pipeline.capture, "full_sudo", lambda p: True)
+
+
+def test_a_raised_run_that_fails_its_checks_ends_with_code_2_and_turns_sudo_off(call, monkeypatch):
+    """Review 24: root's new file under /tmp after run 6 (S1 on H20: the report nsys put
+    there when blocked from its --output). Run 6 is done again without hardware; the call
+    says which file, who may read it, that root must remove it (code 2, who: user); and the
+    sudo mode is off on this machine: the next call does not ask sudo at all."""
+    source, inputs, out, _ = call
+    stray = "/tmp/nsys-report-acf2.nsys-rep"
+    scans = iter([{}, {stray: (7, False, 1)}])
+    asked = []
+    _sudo_available(monkeypatch)
+    monkeypatch.setattr(pipeline.capture, "full_sudo", lambda p: asked.append(1) or True)
     monkeypatch.setattr(pipeline.capture, "command_prefix", lambda *a, **k: [])
-    monkeypatch.setattr(pipeline.capture, "stray_reports", lambda p, since: [stray])
+    monkeypatch.setattr(pipeline.capture, "root_entries", lambda skip: next(scans))
     result = pipeline.profile(source, inputs, HardwareMode.SUDO, out)
-    assert (result.code, result.who) == (ExitCode.STOP, "user")
+    assert (result.code, result.who) == (ExitCode.STOP, "user") and asked == [1]
     (problem,) = json.loads((out / "feedback.json").read_text())["problems"]
     assert problem["check"] == "environment" and stray in problem["what"]
+    assert "Someone with root must remove" in problem["what"]
+    mark = Path(problem["measured"]["sudo_off_mark"])
+    assert mark.exists() and stray in mark.read_text()
+    assert problem["measured"]["raised_run"][0]["path"] == stray
     summary = json.loads((out / "summary.json").read_text())
     assert summary["per_gpu"][0]["hardware"]["available"] is False
+    again = pipeline.profile(source, inputs, HardwareMode.SUDO, out.parent / "again")
+    assert again.code == ExitCode.STOP and asked == [1]  # off: sudo not asked
+    (problem,) = json.loads((out.parent / "again" / "feedback.json").read_text())["problems"]
+    assert "off on this machine" in problem["what"] and str(mark) in problem["what"]
+
+
+def test_a_raised_run_that_passes_its_checks_leaves_no_mark(call, monkeypatch):
+    source, inputs, out, _ = call
+    _sudo_available(monkeypatch)
+    monkeypatch.setattr(pipeline.capture, "full_sudo", lambda p: True)
+    monkeypatch.setattr(pipeline.capture, "command_prefix", lambda *a, **k: [])
+    monkeypatch.setattr(pipeline.capture, "root_entries", lambda skip: {})
+    result = pipeline.profile(source, inputs, HardwareMode.SUDO, out)
+    hardware = json.loads((out / "summary.json").read_text())["per_gpu"][0]["hardware"]
+    assert result.code == ExitCode.STOP and "holds no GPU metrics" in hardware["why"]
+    assert pipeline.capture.sudo_off() is None

@@ -36,6 +36,13 @@ def no_real_sudo(monkeypatch):
     monkeypatch.setattr(nvidia, "_sudo_listing", lambda: (1, ""))
 
 
+@pytest.fixture(autouse=True)
+def private_cache(tmp_path_factory, monkeypatch):
+    """The sudo mode's off mark (capture.turn_sudo_off) goes in the caller's cache
+    directory: in tests, a new one each time, never the real home's."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path_factory.mktemp("cache")))
+
+
 def _real_sudo_listing():
     from weaveprof.platforms import nvidia
 

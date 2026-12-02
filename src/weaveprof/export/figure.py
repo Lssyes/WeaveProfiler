@@ -70,14 +70,18 @@ def write(
     _draw(panels, probe, capture, path, notes(timelines[0]), hardware, hardware_why)
 
 
+WHY_CHARS = 160  # of the reason there are no curves, on the picture
+
+
 def header(capture: CaptureData | None, notes: list[str], why: str | None = None) -> list[str]:
     """The lines above the panels. Until hardware counters are collected (PR 14), a
     capture is the kernel trace alone: no curves were collected. When they are, the
     field of CaptureData that holds them must be called `hardware` (review 21), or
     this keeps saying they were not collected."""
     hardware = getattr(capture, "hardware", None)
-    if why:
-        first = f"hardware curves: {why}"
+    if why:  # one line on the picture; a long reason (a failed raised run) in feedback.json
+        short = why if len(why) <= WHY_CHARS else f"{why[:WHY_CHARS]}... (all of it: feedback.json)"
+        first = f"hardware curves: {short}"
     elif hardware is None:
         first = "hardware curves: not collected in this run"
     else:

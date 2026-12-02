@@ -12,11 +12,14 @@ The CUDA trace (kernel start and end times of every process of the run,
 limited to the calls the helper marks with cuProfilerStart and cuProfilerStop)
 and, when asked for, the GPU metrics of the devices the run uses, sampled by
 `nsys --gpu-metrics-*` (PR 14). Without elevation (`direct`) as the caller;
-with `sudo`, only `nsys` itself is raised: `sudo -n <nsys> profile
---run-as=<caller> ...`, so that `nsys` starts the program as the caller. Nothing
-else is ever run under sudo; the `nsys` it runs is the one the device
-description names, and the caller must not be able to change it or anything it
-loads (`_trust`). Reading compiled kernels with `cuobjdump` is done too.
+with `sudo`, only `nsys` itself is raised: `sudo -n TMPDIR=<raw>/tmp <nsys> profile
+--run-as=<caller> ...`, so that `nsys` starts the program as the caller and keeps
+its temporary files (the raw collection while it runs, and a report it could not
+put at --output) in the run's private directory (review 24). Nothing else is ever
+run under sudo; the `nsys` it runs is the one the device description names, and
+the caller must not be able to change it or anything it loads (`_trust`). What
+nsys prints says where it wrote (`raised_output`): anything outside the run's
+directory is a failure. Reading compiled kernels with `cuobjdump` is done too.
 """
 
 import os
@@ -39,9 +42,19 @@ import numpy as np
 from weaveprof.formats.records import TAG_CLOCK, TAG_CLOSE, TAG_OPEN
 from weaveprof.formats.vocab import HardwareMode
 from weaveprof.model import CaptureData, HardwareData, Instance
-from weaveprof.platforms.base import Platform
+from weaveprof.platforms.base import Platform, file_facts
 
 REPORT = "collect"  # the collector's file in the raw directory: collect.nsys-rep, collect.sqlite
+# A raised nsys's TMPDIR, inside the raw directory (0700, made by the caller before sudo):
+# sudo clears the caller's TMPDIR, so it is given on sudo's command line (review 24).
+SUDO_TMP = "tmp"
+# The sudo mode needs the caller to have full password-free sudo (review 24): only there is
+# root writing temporary files into a directory the caller (the program) may write no
+# step up. Elsewhere it is not offered.
+NEEDS_FULL_SUDO = (
+    "the sudo mode is offered only where the caller may run any command as root with sudo "
+    "without a password (review 24); the caller's sudo rules here are narrower"
+)
 KERNEL = np.dtype(
     [("pid", "<i8"), ("device", "<i8"), ("start", "<i8"), ("end", "<i8"), ("name", "<i8")]
 )
@@ -54,6 +67,7 @@ class Nvidia:
     # the runner leaves out any name that looks like a secret's, prefix or not.
     environment = ("CUDA_", "NVIDIA_")
     devices_variable = "CUDA_VISIBLE_DEVICES"
+    raised_temp = SUDO_TMP  # the raised collector's TMPDIR, inside the run's raw directory
     # What nsys sets in the environment of the program it starts (its injection): kept when
     # the program's own environment is put back after a raised nsys (capture.launch).
     # A name ending in "_" is a prefix; any other, the whole name (review 23: listed, fixed).
@@ -75,12 +89,24 @@ class Nvidia:
         platform: Platform,
         devices: Sequence[tuple[int, str]] = (),
         full_sudo: bool = False,
+        collector: str | None = None,
     ) -> list[str]:
+        """The collector's command. With sudo, `collector` is the nsys the launcher's one
+        check found (`collector_facts`, kept for the summary); without it, checked here.
+        The raised nsys's temporary directory is made here, the caller's, 0700."""
         command = [_nsys(), "profile"]
         if mode != HardwareMode.OFF and not trace_only:
             if mode == HardwareMode.SUDO:
-                nsys = _trusted_nsys(platform, full_sudo)[0]  # refuses unless out of reach
-                command = ["sudo", "-n", nsys, "profile", f"--run-as={_user()}"]
+                if not full_sudo:
+                    raise PermissionError(NEEDS_FULL_SUDO)
+                nsys = collector or _trusted_nsys(platform, full_sudo)[0]  # refuses if in reach
+                temp = raw_dir / SUDO_TMP
+                temp.mkdir(mode=0o700)  # a new one: not there before, whatever the umask
+                temp.chmod(0o700)
+                # On sudo's command line, not --preserve-env: sudo is setuid, and the dynamic
+                # loader drops TMPDIR from its environment before sudo sees it (review 24).
+                # A rule for ALL implies SETENV, which the sudo mode requires (full sudo).
+                command = ["sudo", "-n", f"TMPDIR={temp}", nsys, "profile", f"--run-as={_user()}"]
             command += [
                 f"--gpu-metrics-devices={','.join(str(index) for index, _ in devices)}",
                 f"--gpu-metrics-set={platform.metric_set}",
@@ -150,7 +176,7 @@ class Nvidia:
                 ],
                 check=True,
                 capture_output=True,
-                # As the caller, nsys must not create /tmp/nvidia: a raised one writes there.
+                # As the caller too, nsys keeps its temporary files in the run's directory.
                 env={**os.environ, "TMPDIR": str(raw_dir)},
             )
         kernels, names, mangled = _kernels(database)
@@ -160,8 +186,8 @@ class Nvidia:
     def full_sudo(self) -> bool:
         return _full_sudo()
 
-    def stray_reports(self, since: float) -> list[str]:
-        return stray_reports(since)
+    def raised_output(self, log: str, raw_dir: Path, output: str) -> list[dict[str, Any]]:
+        return raised_output(log, raw_dir, output)
 
     def available(
         self, mode: HardwareMode, platform: Platform, full_sudo: bool = False
@@ -169,6 +195,8 @@ class Nvidia:
         if mode == HardwareMode.SUDO:
             if not shutil.which("sudo"):
                 return False, "sudo is not on PATH"
+            if not full_sudo:
+                return False, NEEDS_FULL_SUDO
             try:
                 trusted, not_root, _, _ = _trusted_nsys(platform, full_sudo)
             except (PermissionError, FileNotFoundError) as error:
@@ -202,7 +230,9 @@ class Nvidia:
         self, mode: HardwareMode, platform: Platform, full_sudo: bool = False
     ) -> dict[str, Any]:
         """For summary.json's env.hardware: which collector, and for sudo the places on its
-        way that root does not own (user's decision 29: said, not hidden)."""
+        way that root does not own (user's decision 29: said, not hidden). For sudo this is
+        the one check of the call's raised run: the launcher keeps it (COLLECTOR_FILE) and
+        starts the nsys it names (review 23, third recheck)."""
         if mode == HardwareMode.SUDO:
             try:
                 path, not_root, waived, full = _trusted_nsys(platform, full_sudo)
@@ -217,7 +247,7 @@ class Nvidia:
             }
             if waived:
                 facts["path_checks_not_enforced"] = waived
-                facts["note"] = FULL_SUDO_NOTE
+            facts["note"] = FULL_SUDO_NOTE
             return facts
         return {"collector": shutil.which("nsys")}
 
@@ -348,31 +378,32 @@ def _literal(body: list[str], end: int, register: str, depth: int = 0) -> int | 
 
 def _trusted_nsys(platform: Platform, full_sudo: bool) -> tuple[str, list[str], list[str], bool]:
     """The nsys sudo may run: the one the device description names (never the first on
-    PATH: H20's CUDA toolkit has its own), when nothing it is or loads, nor the temporary
-    directory a raised nsys writes into (root's TMPDIR is cleared by sudo: /tmp/nvidia),
-    can be changed by the caller, whose program runs at the same time (`_Trust`; user's
-    decision 29, review 23 recheck).
+    PATH: H20's CUDA toolkit has its own), when nothing it is or loads can be changed by
+    anyone but the caller (`_Trust`; user's decisions 29 and 30, review 23 recheck).
 
-    Where the caller may already run anything with sudo, without a password (`full_sudo`,
-    asked once per call by the pipeline: `_full_sudo`),
-    these path checks are no boundary: the program runs as the caller and could do that
-    itself. There they are recorded, not enforced (user's decision 30); elsewhere they
-    refuse. Returns the real path, the places root does not own, what was recorded instead
-    of refused, and whether the caller has full sudo."""
+    Only where the caller may run any command as root with sudo, without a password
+    (`full_sudo`, asked once per call by the pipeline: `_full_sudo`; review 24): elsewhere
+    the sudo mode is refused. There, what the caller itself could change (its own files,
+    what it or its groups may write) is recorded, not refused: the program runs as the
+    caller and could do more with sudo itself (user's decision 30). What any user could
+    change is refused, unless the caller is the machine's only login user.
+
+    The raised nsys's temporary directory is not /tmp/nvidia any more but the run's own
+    (SUDO_TMP, on sudo's command line), so that is not checked here; whatever root leaves
+    under /tmp is found after the run (`capture.root_entries`). Returns the real path, the
+    places root does not own, what was recorded instead of refused, and full sudo."""
     if not platform.sudo_collector:
         raise FileNotFoundError(f"the description of {platform.name} names no collector for sudo")
+    if not full_sudo:
+        raise PermissionError(NEEDS_FULL_SUDO)
     given = Path(platform.sudo_collector)
     if not given.is_file():
         raise FileNotFoundError(f"{given} is not there")
     uid = os.getuid()
-    full = bool(full_sudo)
     alone = _only_login_user(uid)
-    trust = _Trust(uid, _caller_groups(uid), lenient=full, lenient_others=full and alone)
+    trust = _Trust(uid, _caller_groups(uid), lenient=True, lenient_others=alone)
     real = trust.collector(given)
-    for temp in SUDO_TEMP:
-        if os.path.lexists(temp):
-            trust.inside(Path(temp))
-    return str(real), sorted(trust.not_root.values()), trust.waived, full
+    return str(real), sorted(trust.not_root.values()), trust.waived, True
 
 
 def _full_sudo() -> bool:
@@ -415,11 +446,14 @@ def _grants_everything(listing: str) -> bool:
 
 
 FULL_SUDO_NOTE = (
-    "the caller may run any command as root with sudo, without a password (a NOPASSWD rule "
-    "for ALL); the program runs as the caller and could do more with sudo itself, so what "
-    "the caller could change (its own files, what it or its groups may write) is recorded "
-    "here, not refused (user's decision 30). What other users could change is refused, "
-    "unless the caller is the machine's only login user"
+    "the caller's sudo rules list one for any command, as root, tagged NOPASSWD (read from "
+    "sudo -n -l). Under that rule the program, which runs as the caller, could use sudo "
+    "itself, so the places on nsys's way that only the caller could change (its own files, "
+    "what it or its groups may write) are recorded here, not refused (user's decision 30); "
+    "places any user could change are refused, unless the caller is the machine's only "
+    "login user. The raised nsys kept its temporary files in the run's private directory "
+    "(TMPDIR on sudo's command line) and what it printed was checked to say so; this "
+    "assumes the program does not try on purpose to make nsys write elsewhere (review 24)"
 )
 
 
@@ -439,23 +473,56 @@ def _only_login_user(uid: int) -> bool:
     return True
 
 
-def stray_reports(since: float) -> list[str]:
-    """Reports a raised nsys wrote to /tmp instead of its --output (it does when it cannot
-    create that file: S1 on H20, nsys-report-XXXX.nsys-rep, root's, readable by all): the
-    ones root owns, changed since `since`. The caller cannot remove them."""
-    found = []
-    for p in Path("/tmp").glob("nsys-report-*"):
-        try:
-            st = p.lstat()
-        except OSError:
-            continue
-        if st.st_uid == 0 and st.st_mtime >= since:
-            found.append(f"{p} mode={oct(st.st_mode & 0o777)[2:]}")
-    return sorted(found)
+_GENERATING = re.compile(r"Generating '([^']+)'")
+_FAILED = re.compile(r"Failed to create\b.*")
 
 
-# Where a raised nsys keeps its temporary files: sudo clears TMPDIR (H20, S0: env_reset).
-SUDO_TEMP = ("/tmp/nvidia", "/tmp/nvidia/nsight_systems")
+def raised_output(log: str, raw_dir: Path, output: str) -> list[dict[str, Any]]:
+    """What a raised nsys's own words in the run's log say went wrong (review 24): every
+    file it names where it puts the raw collection (`Generating '<path>'`) and every file
+    under `Generated:` must be in the run's raw directory, the one generated must be
+    exactly --output's report, and it must not say `Failed to create`. No `Generating` or
+    no `Generated` line is a failure too: then nothing says where it wrote. Each finding:
+    `what`, and for a file outside, `path` (and what `lstat` shows of it now)."""
+    lines = [line.split("\r")[-1] for line in log.split("\n")]  # what a terminal shows
+    found: list[dict[str, Any]] = []
+    generating = [m[1] for line in lines if (m := _GENERATING.search(line))]
+    generated: list[str] = []
+    for i, line in enumerate(lines):
+        if line.strip().startswith("Generated:"):
+            rest = line.strip().removeprefix("Generated:").strip()
+            generated += [rest] if rest else []
+            for after in lines[i + 1 :]:
+                if not after[:1].isspace() or not after.strip():
+                    break
+                generated.append(after.strip())
+    for line in lines:
+        if failed := _FAILED.search(line):
+            found.append({"what": f"nsys says: {failed[0].strip()}"})
+    if not generating:
+        found.append({"what": "nsys did not say where it put the raw collection (no Generating)"})
+    if not generated:
+        found.append({"what": "nsys did not say it generated a report (no Generated line)"})
+    for path in dict.fromkeys(generating + generated):
+        if not _inside(path, raw_dir):
+            found.append({"what": f"nsys wrote {path}, outside the run's directory"} | _now(path))
+    expected = f"{output}.nsys-rep"
+    if generated and [os.path.normpath(p) for p in generated] != [os.path.normpath(expected)]:
+        found.append({"what": f"nsys generated {generated}, not {expected} alone"})
+    return found
+
+
+def _inside(path: str, top: Path) -> bool:
+    return Path(os.path.normpath(path)).is_relative_to(os.path.normpath(top))
+
+
+def _now(path: str) -> dict[str, Any]:
+    """`path` as `lstat` shows it now: owner, mode, and who may read it by its bits."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return {"path": path, "exists": False}
+    return {"path": path, "exists": True} | file_facts(st)
 
 
 class _Trust:

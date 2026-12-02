@@ -180,6 +180,7 @@ class _Call:
         self.full_sudo = False
         self.collector_facts: dict = {}
         self.hardware_why: str | None = None
+        self.hardware_measured: dict = {}  # what a failed run 6 with hardware found
 
     def run(self) -> ExitCode:
         spec = run_format.load(self.inputs)
@@ -193,7 +194,7 @@ class _Call:
         # else as usual, the call ends with code 2 saying what is missing (UI 3.4).
         hardware_why = None
         if self.hardware != HardwareMode.OFF:
-            if self.hardware == HardwareMode.SUDO:
+            if self.hardware == HardwareMode.SUDO and capture.sudo_off() is None:
                 self.full_sudo = capture.full_sudo(platform)  # the one listing of the call
             ok, why_not = capture.available(platform, self.hardware, self.full_sudo)
             hardware_why = None if ok else f"not collected: {why_not}"
@@ -251,6 +252,7 @@ class _Call:
             if mode == HardwareMode.OFF:
                 raise
             hardware_why = f"not collected: run 6 with the hardware counters failed: {failed}"
+            self.hardware_measured = {k: v for p in failed.problems for k, v in p.measured.items()}
             record = RunPlan(
                 calls=RECORD_CALL,
                 record_call=RECORD_CALL,
@@ -284,7 +286,7 @@ class _Call:
                 Problem(
                     check=Check.ENVIRONMENT,
                     what=f"hardware data was asked for ({self.hardware.value}) and {missing[0]}",
-                    measured={"hardware": self.hardware.value},
+                    measured={"hardware": self.hardware.value} | self.hardware_measured,
                     action=Action.NONE,
                     who="user",
                 )
@@ -412,26 +414,15 @@ class _Call:
             prefix = capture.command_prefix(platform, HardwareMode.OFF, True, out_dir)
         else:
             prefix = []
-        started_at = time.time()
+        raised = mode == HardwareMode.SUDO
+        before = capture.root_entries(self.work) if raised else {}
         outcome = runner.run(copy, spec, plan, prefix, {}, out_dir)
         self._keep(outcome.log, f"{name}.log")
-        if mode == HardwareMode.SUDO:
-            strays = capture.stray_reports(platform, started_at - 1)
-            if strays:  # root's, readable by others, out of reach: said, and not used
-                raise Rejected(
-                    [
-                        Problem(
-                            check=Check.ENVIRONMENT,
-                            what=f"{name}: the raised collector wrote its report outside the "
-                            f"working directory: {strays}; root's, readable by other users, "
-                            "the caller cannot remove it; it holds environments (secrets)",
-                            measured={"reports": strays},
-                            action=Action.NONE,
-                            who="user",
-                        )
-                    ],
-                    "Tell the user to have these reports removed by root at once.",
-                )
+        # Review 24: with a raised collector, what it printed must say it wrote only in the
+        # run's directory, nothing of root's may be new under /tmp or /var/tmp; then its raw
+        # directory must be removable. Otherwise nothing of the run is used, and the sudo
+        # mode is turned off on this machine.
+        findings = capture.after_raised(platform, out_dir, before, self.work) if raised else []
         if outcome.leaked:  # which files: the report is deleted, the rest may be kept
             raw = set(capture.raw_files(out_dir))
             own = [p for p in out_dir.rglob("*") if p.is_file() and p not in raw]
@@ -443,10 +434,18 @@ class _Call:
         if mode == HardwareMode.SUDO and facts.exists():  # found by the launcher in run 6
             self.collector_facts = json.loads(facts.read_text())
         data = None
-        if (traced or mode != HardwareMode.OFF) and (
-            out_dir / capture.RAW_DIR / capture.LAUNCH_FILE
-        ).exists():
-            data = capture.read(platform, out_dir)
+        try:
+            if (
+                not findings
+                and (traced or mode != HardwareMode.OFF)
+                and (out_dir / capture.RAW_DIR / capture.LAUNCH_FILE).exists()
+            ):
+                data = capture.read(platform, out_dir)
+        finally:
+            if raised:
+                findings += capture.remove_raw(out_dir)
+                if findings:
+                    raise _raised_failed(name, findings)
         errors = [p["error"] for p in outcome.processes if p.get("error")]
         if outcome.timed_out or outcome.exit_code != 0 or not outcome.processes or errors:
             raise _run_failed(name, outcome, errors, original)
@@ -792,6 +791,29 @@ def _with_kernel_times(runs, names, probe: ProbeSpec):
 
 def _replace(process: checks.Process, kernel_ns) -> checks.Process:
     return checks.Process(process.directory, process.result, kernel_ns)
+
+
+def _raised_failed(name: str, findings: Sequence[dict]) -> Rejected:
+    """A raised run that failed its checks (review 24): the sudo mode is turned off here, and
+    the problem says what was found, where, who may read it, what root must remove, and how
+    to turn the mode back on. code 2, who: user (run 6 is then done again, trace only)."""
+    mark = capture.turn_sudo_off(findings)
+    remove = [f["path"] for f in findings if f.get("root_must_remove")]
+    what = f"{name}: the raised collector's checks failed: " + "; ".join(
+        f["what"] + (f" (mode {f['mode']}, readable by {f['readable_by']})" if "mode" in f else "")
+        for f in findings
+    )
+    if remove:
+        what += f". Someone with root must remove {remove}"
+    what += f". The sudo mode is now off on this machine; delete {mark} to turn it back on"
+    problem = Problem(
+        check=Check.ENVIRONMENT,
+        what=what,
+        measured={"raised_run": list(findings), "sudo_off_mark": str(mark)},
+        action=Action.NONE,
+        who="user",
+    )
+    return Rejected([problem], "Tell the user what root must remove; nothing of this run is used.")
 
 
 def _run_failed(name: str, outcome, errors: Sequence[str], original: bool) -> Rejected:

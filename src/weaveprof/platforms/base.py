@@ -9,6 +9,7 @@ Adding a device of a known vendor is adding one JSON file. Adding a vendor is
 adding one module that implements Vendor.
 """
 
+import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Protocol
@@ -84,6 +85,8 @@ class Vendor(Protocol):
     # What the collector sets in the environment of the program it starts; kept when the
     # program's own environment is put back after a raised collector (a prefix ends in "_").
     collector_variables: tuple[str, ...]
+    # The raised collector's temporary directory, by name, inside the run's raw directory.
+    raised_temp: str
 
     def collector_command(
         self,
@@ -94,6 +97,7 @@ class Vendor(Protocol):
         platform: Platform,
         devices: Sequence[tuple[int, str]] = (),
         full_sudo: bool = False,
+        collector: str | None = None,
     ) -> list[str]:
         """The collector command to put in front of the tested program.
 
@@ -102,7 +106,8 @@ class Vendor(Protocol):
         because a lock inside `wrap` chooses them only then (UI 1.4).
         `trace_only` asks for kernel start and end times without hardware
         counters; the timed runs use it to measure kernel durations (UI 1.7).
-        Otherwise `devices` (from `hardware_devices`) are sampled, in `mode`.
+        Otherwise `devices` (from `hardware_devices`) are sampled, in `mode`;
+        a raised collector is `collector` (from `collector_facts`) when given.
         """
 
     def hardware_devices(self, env: Mapping[str, str]) -> list[tuple[int, str]]:
@@ -119,9 +124,10 @@ class Vendor(Protocol):
         deletes it). `visible_devices` is what the launcher saw inside the run;
         `devices`, the ones it asked to sample."""
 
-    def stray_reports(self, since: float) -> list[str]:
-        """Reports a raised collector wrote outside the run's directory since `since`
-        (the caller cannot remove them; they are said)."""
+    def raised_output(self, log: str, raw_dir: Path, output: str) -> list[dict]:
+        """What a raised collector's own output in the run's log says went wrong: a file
+        it wrote outside `raw_dir`, a report that is not `output`'s, a file it could not
+        create, or nothing said about where it wrote. Empty when nothing."""
 
     def full_sudo(self) -> bool:
         """Whether the caller may run any command with sudo without a password (asked once
@@ -141,3 +147,16 @@ class Vendor(Protocol):
         """Every kernel function compiled into the files, for every architecture
         they hold code for; a file with no device code gives none. The tags of
         the probes are read from the recorder's stores (UI 2.4 item 9)."""
+
+
+def file_facts(st: os.stat_result) -> dict:
+    """What a file's `lstat` says, for a person: owner, group, mode, and who may read it by
+    its mode bits (the directories above it may narrow that further)."""
+    mode = st.st_mode & 0o7777
+    if mode & 0o004:
+        readable = "every user of this machine (by its mode bits)"
+    elif mode & 0o040:
+        readable = f"its owner and group {st.st_gid}"
+    else:
+        readable = "its owner (and root)"
+    return {"uid": st.st_uid, "gid": st.st_gid, "mode": oct(mode)[2:], "readable_by": readable}

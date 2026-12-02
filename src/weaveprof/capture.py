@@ -5,7 +5,7 @@ reading back kernel windows and hardware data; deleting the raw collection
 once it has been read.
 Not responsible for: how any vendor's collector works (platforms); choosing
 GPUs; deciding whether to elevate: the mode is a parameter and nothing is
-remembered between calls (Spec 4.3).
+remembered between calls (Spec 4.3), but for the sudo mode's off mark (below).
 
 The collector is started from inside the run. The command this module hands
 out starts the engine's own small launcher; the launcher runs after the
@@ -22,13 +22,24 @@ raw directory) and becomes the collector, which runs the program.
 
 If hardware data was asked for and cannot be collected, that is an error.
 There is no silent downgrade and no synthetic curve.
+
+With `sudo` (review 24), after the raised run: what the collector printed must
+say it wrote only in the run's directory, nothing new of root's may be under
+/tmp or /var/tmp, and the run's raw directory must be removable by the caller
+(`after_raised`, `remove_raw`). If any of that fails, the run's results are not
+used and the sudo mode is turned off on this machine (`turn_sudo_off`): the one
+thing remembered between calls, in the caller's own 0700 cache directory, until
+a person deletes it.
 """
 
 import json
 import os
 import pwd
 import shutil
+import socket
+import stat
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, NoReturn
@@ -39,7 +50,7 @@ import weaveprof
 from weaveprof.formats.vocab import HardwareMode
 from weaveprof.model import CaptureData
 from weaveprof.platforms import vendor_of
-from weaveprof.platforms.base import Platform
+from weaveprof.platforms.base import Platform, file_facts
 
 LAUNCH_FILE = "launch.json"  # in the raw directory: what the launcher saw inside the run
 # In the run's out_dir (beside raw, which `read` deletes): what the launcher found about a
@@ -103,11 +114,15 @@ def launch(
     vendor = vendor_of(platform)
     hardware = mode != HardwareMode.OFF and not trace_only
     devices = vendor.hardware_devices(os.environ) if hardware else []
-    if hardware and mode == HardwareMode.SUDO:  # what the summary says about it, found now
+    raised = None
+    if hardware and mode == HardwareMode.SUDO:  # one check: the summary's, and what is run
         facts = vendor.collector_facts(mode, platform, full_sudo)
         (raw_dir.parent / COLLECTOR_FILE).write_text(json.dumps(facts, indent=1))
+        if "refused" in facts:
+            raise PermissionError(facts["refused"])
+        raised = facts["collector"]
     collector = vendor.collector_command(
-        mode, trace_only, os.environ, raw_dir, platform, devices, full_sudo
+        mode, trace_only, os.environ, raw_dir, platform, devices, full_sudo, raised
     )
     program = list(command)
     if hardware and mode == HardwareMode.SUDO:
@@ -295,13 +310,186 @@ def profiled_windows(data: CaptureData, mangled: str, pid: int) -> list[tuple[in
 
 
 def available(platform: Platform, mode: HardwareMode, full_sudo: bool = False) -> tuple[bool, str]:
-    """Whether `mode` works on this machine right now, and if not, why (UI 3.4)."""
+    """Whether `mode` works on this machine right now, and if not, why (UI 3.4). The sudo
+    mode is not, once a raised run here has failed its checks (`turn_sudo_off`)."""
+    if mode == HardwareMode.SUDO and (off := sudo_off()) is not None:
+        return False, sudo_off_text(off)
     return vendor_of(platform).available(mode, platform, full_sudo)
 
 
-def stray_reports(platform: Platform, since: float) -> list[str]:
-    """What a raised collector wrote outside the run's directory since `since`."""
-    return vendor_of(platform).stray_reports(since)
+# Where root's files are looked for after a raised run, and how deep (review 24): the
+# temporary directories every user can write, with the trees collectors keep in them.
+SCANNED = (("/tmp", 4), ("/var/tmp", 3))
+SCAN_LIMIT = 200_000  # entries per scan, at most: past that, the scan says it stopped
+SCAN_STOPPED = "(the scan stopped)"
+
+
+def root_entries(skip: Path, scanned=SCANNED, owner: int = 0) -> dict[str, tuple]:
+    """Every entry `owner` (root) owns under the scanned directories, to the depth given,
+    `skip` and what is under it left out (the run's own directory): path -> (inode, is a
+    directory, mtime in ns). Links are not followed; a directory this user may not list is
+    passed by (what is in it is not seen: a lower bound). Contents are never read."""
+    skip_real = os.path.realpath(skip)
+    found: dict[str, tuple] = {}
+    seen = 0
+    for top, depth in scanned:
+        todo = [(os.path.realpath(top), 0)]
+        while todo:
+            here, level = todo.pop()
+            try:
+                entries = list(os.scandir(here))
+            except OSError:
+                continue
+            for entry in entries:
+                seen += 1
+                if seen > SCAN_LIMIT:
+                    found[SCAN_STOPPED] = (seen, False, 0)
+                    return found
+                path = entry.path
+                if path == skip_real or path.startswith(skip_real + os.sep):
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                is_dir = stat.S_ISDIR(st.st_mode)
+                if st.st_uid == owner:
+                    found[path] = (st.st_ino, is_dir, st.st_mtime_ns)
+                if is_dir and level + 1 < depth:
+                    todo.append((path, level + 1))
+    return found
+
+
+def new_root_entries(before: dict[str, tuple], after: dict[str, tuple]) -> list[dict]:
+    """Root's entries that are new since `before` (a path not there, or another inode), and
+    root's files changed since: path, kind and what `lstat` shows; never their contents. A
+    directory that was there and only got new entries is not listed: they are."""
+    found = []
+    if SCAN_STOPPED in after or SCAN_STOPPED in before:
+        what = f"the search for root's new files stopped after {SCAN_LIMIT} entries"
+        found.append({"what": what})
+    for path, (ino, is_dir, mtime) in sorted(after.items()):
+        if path == SCAN_STOPPED:
+            continue
+        then = before.get(path)
+        new = then is None or then[0] != ino
+        if new or (not is_dir and then[2] != mtime):
+            try:
+                facts = file_facts(os.lstat(path))
+            except OSError:
+                facts = {}
+            kind = "directory" if is_dir else "file"
+            found.append(
+                {
+                    "what": f"{path}: root's {kind}, {'new' if new else 'changed'} since the run "
+                    "started (not necessarily this run's)",
+                    "path": path,
+                    "root_must_remove": True,
+                }
+                | facts
+            )
+    return found
+
+
+def after_raised(
+    platform: Platform, out_dir: Path, before: dict[str, tuple], skip: Path
+) -> list[dict]:
+    """The checks after a run with a raised collector (review 24), as findings (empty: none):
+    the run's raw directory and the collector's temporary directory in it are still the
+    caller's own directories, not links; what the collector printed says it wrote only in
+    the raw directory (when it was started: the launcher wrote launch.json just before);
+    and nothing of root's is new under /tmp or /var/tmp (`root_entries`, taken before, both
+    leaving out `skip`: the call's working directory)."""
+    raw_dir = out_dir / RAW_DIR
+    vendor = vendor_of(platform)
+    found: list[dict] = []
+    for d in (raw_dir, raw_dir / vendor.raised_temp):
+        try:
+            st = d.lstat()
+        except OSError:
+            continue  # the launcher did not get as far as making it
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            what = f"{d} is not the caller's directory any more (a link, or another owner's)"
+            found.append({"what": what, "path": str(d)} | file_facts(st))
+    launched = raw_dir / LAUNCH_FILE
+    if launched.is_file():
+        collector = json.loads(launched.read_text()).get("collector", [])
+        outputs = [a.removeprefix("--output=") for a in collector if a.startswith("--output=")]
+        log = out_dir / "run.log"
+        text = log.read_text(errors="replace") if log.exists() else ""
+        found += vendor.raised_output(text, raw_dir, outputs[0] if outputs else "")
+    found += new_root_entries(before, root_entries(skip))
+    return found
+
+
+def remove_raw(out_dir: Path) -> list[dict]:
+    """Delete the run's raw directory; what is left of it (root's, which the caller could
+    not remove), as findings."""
+    raw_dir = out_dir / RAW_DIR
+    shutil.rmtree(raw_dir, ignore_errors=True)
+    if not os.path.lexists(raw_dir):
+        return []
+    left = [raw_dir, *raw_dir.rglob("*")] if raw_dir.is_dir() else [raw_dir]
+    found = []
+    for p in left:
+        try:
+            facts = file_facts(p.lstat())
+        except OSError:
+            continue
+        what = f"{p} is left in the run's directory: the caller could not remove it"
+        found.append({"what": what, "path": str(p), "root_must_remove": True} | facts)
+    return found
+
+
+def sudo_off_mark() -> Path:
+    """The file that turns the sudo mode off on this machine: in the caller's own cache
+    directory (XDG_CACHE_HOME, else ~/.cache), per host name (a home may be shared by
+    several machines)."""
+    cache = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(cache) / "weaveprof" / f"sudo-off-{socket.gethostname()}.json"
+
+
+def sudo_off() -> dict | None:
+    """What the mark says, when there is one (a mark that cannot be read still counts)."""
+    mark = sudo_off_mark()
+    if not os.path.lexists(mark):
+        return None
+    try:
+        return json.loads(mark.read_text()) | {"mark": str(mark)}
+    except (OSError, ValueError):
+        return {"mark": str(mark), "since": "?", "why": ["the mark could not be read"]}
+
+
+def sudo_off_text(off: dict) -> str:
+    remove = off.get("root_must_remove") or []
+    return (
+        f"the sudo mode is off on this machine since {off.get('since')}: a raised run failed "
+        f"its checks ({'; '.join(off.get('why', []))})"
+        + (f"; someone with root must remove {remove}" if remove else "")
+        + f". Once a person has seen to that, delete {off['mark']} to turn it back on"
+    )
+
+
+def turn_sudo_off(findings: Sequence[dict]) -> Path:
+    """Write the mark (0600, in a 0700 directory) with what failed: paths, owners and modes
+    only. Returns where it is."""
+    mark = sudo_off_mark()
+    mark.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    mark.parent.chmod(0o700)
+    text = json.dumps(
+        {
+            "since": time.strftime("%Y-%m-%d %H:%M:%S %z"),
+            "host": socket.gethostname(),
+            "why": [f["what"] for f in findings],
+            "root_must_remove": [f["path"] for f in findings if f.get("root_must_remove")],
+            "to_turn_back_on": "delete this file, once a person has seen to the above",
+        },
+        indent=1,
+    )
+    handle = os.open(mark, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(handle, "w") as f:
+        f.write(text)
+    return mark
 
 
 def full_sudo(platform: Platform) -> bool:
