@@ -38,6 +38,7 @@ source = open("k.cu").read()
 instrumented = "WP_NSEGMENTS" in source
 inst_us = float(os.environ.get("INST_US", "102"))
 result = {"pid": os.getpid(), "device": {"ordinal": 0, "uuid": "u0"}, "outputs": {},
+          "uid": os.getuid() + int(os.environ.get("UID_SHIFT", "0")), "euid": os.geteuid(),
           "call_us": [500.0] * 3 + [inst_us if instrumented else 100.0] * (plan["calls"] - 3)}
 for call in plan.get("save_outputs") or ():
     file = f"x.{call}.bin"
@@ -170,12 +171,89 @@ def test_overhead_beyond_the_limit_fails_with_feedback_and_keeps_no_records(call
     assert not (out / "records.bin").exists()
 
 
-def test_hardware_counters_stop_the_call(call):
+def test_hardware_asked_for_and_not_possible_runs_through_and_ends_with_code_2(call, monkeypatch):
+    """UI 3.4 (PR 14, decided): no silent downgrade, and no early stop either: the
+    software timeline, the checks, the figure and the summary are all there, they say
+    why there are no curves, and the code says the hardware is missing (who: user)."""
     source, inputs, out, _ = call
+    why = "sudo -n may not run nsys here"
+
+    def available(platform, mode):  # no collector here at all; for sudo: not allowed
+        return False, why if mode == HardwareMode.SUDO else "no collector here"
+
+    monkeypatch.setattr(pipeline.capture, "available", available)
     result = pipeline.profile(source, inputs, HardwareMode.SUDO, out)
     assert (result.code, result.who) == (ExitCode.STOP, "user")
+    assert Check.ENVIRONMENT in result.failed
     (problem,) = json.loads((out / "feedback.json").read_text())["problems"]
-    assert problem["check"] == "environment"
+    assert problem["check"] == "environment" and why in problem["what"]
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["env"]["hardware"] == "sudo"
+    assert summary["per_gpu"][0]["hardware"] == {"available": False, "why": f"not collected: {why}"}
+    assert all(c["pass"] for c in summary["checks"].values())
+    assert (out / "overview.png").exists() and not (out / "records.bin").exists()
+
+
+def test_hardware_off_says_so_and_changes_nothing(call):
+    source, inputs, out, _ = call
+    result = pipeline.profile(source, inputs, HardwareMode.OFF, out)
+    hardware = json.loads((out / "summary.json").read_text())["per_gpu"][0]["hardware"]
+    assert result.code == ExitCode.PASS
+    assert hardware == {"available": False, "why": "not asked for (hardware off)"}
+
+
+def test_a_program_that_did_not_run_as_the_caller_is_refused(call):
+    """With the collector raised, the program must still be the caller (PR 14)."""
+    source, inputs, out, _ = call
+    run = json.loads((inputs / "run.json").read_text())
+    (inputs / "run.json").write_text(json.dumps(run | {"env": {"UID_SHIFT": "1"}}))
+    result = pipeline.profile(source, inputs, HardwareMode.OFF, out)
+    assert (result.code, result.who) == (ExitCode.STOP, "user")
+    (problem,) = json.loads((out / "feedback.json").read_text())["problems"]
+    assert problem["check"] == "environment" and "not as the caller" in problem["what"]
+    assert not (out / "records.bin").exists()
+
+
+def test_collected_hardware_is_placed_on_the_records_and_weighted_by_region(call, monkeypatch):
+    """Run 6 with hardware: the samples come back with the trace (here made up: no
+    collector), are placed on the records' axis, summarised per GPU and per region,
+    and drawn; the call passes. The stand-in's warps run 0-2010 ns after the first."""
+    import numpy as np
+
+    from weaveprof.model import CaptureData, HardwareData
+
+    source, inputs, out, _ = call
+    monkeypatch.setattr(pipeline.capture, "available", lambda platform, mode: (True, "here"))
+    real_run = pipeline._Call._run
+
+    def run(self, copy, spec, plan, name, platform, traced, original, mode=HardwareMode.OFF):
+        processes, _ = real_run(self, copy, spec, plan, name, platform, False, original)
+        if mode == HardwareMode.OFF:
+            return processes, None
+        (process,) = processes.values()
+        k0 = 7_000_000
+        kernels = np.zeros(
+            1,
+            [("pid", "<i8"), ("device", "<i8"), ("start", "<i8"), ("end", "<i8"), ("name", "<i8")],
+        )
+        kernels[0] = (process.result["pid"], 0, k0, k0 + 2010, 0)
+        samples = np.zeros(21, [("time", "<i8"), ("tensor_active_pct", "<f8")])
+        samples["time"] = k0 + np.arange(21) * 100
+        samples["tensor_active_pct"] = 70.0
+        hw = HardwareData("made up, 10 MHz", 10_000_000, {3: samples}, {3: "u0"}, ())
+        return processes, CaptureData("made up", "3", kernels, ("k",), ("_Z1kPf",), hw)
+
+    monkeypatch.setattr(pipeline._Call, "_run", run)
+    result = pipeline.profile(source, inputs, HardwareMode.SUDO, out)
+    assert result.code == ExitCode.PASS, json.loads((out / "feedback.json").read_text())
+    gpu = json.loads((out / "summary.json").read_text())["per_gpu"][0]
+    hardware = gpu["hardware"]
+    assert hardware["available"] and hardware["alignment_error_pct"] == 0.0
+    assert hardware["samples_in_window"] == 21
+    assert hardware["curves"] == {"tensor_active_pct": {"mean": 70.0, "peak": 70.0}}
+    (phase,) = gpu["phases"]
+    assert phase["hardware"] == {"tensor_active_pct": 70.0}
+    assert (out / "overview.png").exists()
 
 
 def test_a_bad_probe_json_is_reported_and_the_default_directory_used(call, tmp_path):

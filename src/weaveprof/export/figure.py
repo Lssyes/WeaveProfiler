@@ -57,25 +57,32 @@ def write(
     shown: Selection,
     path: Path,
     sm_count: int | None = None,
+    hardware: np.ndarray | None = None,
+    hardware_why: str | None = None,
 ) -> None:
     """Write overview.png. `sm_count` is the GPU's number of SMs, so that SMs that ran
-    no CTA show too; the records only name the SMs that did."""
+    no CTA show too; the records only name the SMs that did. `hardware` is the first
+    GPU's samples on the records' axis (`decode.align_hardware`): drawn as the top
+    panel, on the same time axis as the panels under it, so that what the warps do
+    and how busy the GPU is line up vertically. Without it the top says why
+    (`hardware_why`)."""
     panels = layout(timelines[0], probe, shown, sm_count)
-    _draw(panels, probe, capture, path, notes(timelines[0]))
+    _draw(panels, probe, capture, path, notes(timelines[0]), hardware, hardware_why)
 
 
-def header(capture: CaptureData | None, notes: list[str]) -> list[str]:
+def header(capture: CaptureData | None, notes: list[str], why: str | None = None) -> list[str]:
     """The lines above the panels. Until hardware counters are collected (PR 14), a
     capture is the kernel trace alone: no curves were collected. When they are, the
     field of CaptureData that holds them must be called `hardware` (review 21), or
     this keeps saying they were not collected."""
     hardware = getattr(capture, "hardware", None)
-    return [
-        "hardware curves: not collected in this run"
-        if hardware is None
-        else "hardware curves: collected, not drawn yet",
-        *(f"note: {n}" for n in notes),
-    ]
+    if why:
+        first = f"hardware curves: {why}"
+    elif hardware is None:
+        first = "hardware curves: not collected in this run"
+    else:
+        first = "hardware curves: collected, not placed on this GPU's records"
+    return [first, *(f"note: {n}" for n in notes)]
 
 
 def notes(timeline: Timeline) -> list[str]:
@@ -250,16 +257,23 @@ def _draw(
     capture: CaptureData | None,
     path: Path,
     notes: Sequence[str] = (),
+    hardware: np.ndarray | None = None,
+    hardware_why: str | None = None,
 ) -> None:
     """Draw the panels under a hardware panel. Imported here: only drawing needs it."""
     from matplotlib.figure import Figure  # only drawing needs it
     from matplotlib.patches import Patch
 
-    heights = [0.5 + 0.2 * len(notes)] + [max(1.5, min(6.0, 0.18 * len(p.rows))) for p in panels]
+    top = 2.2 + 0.2 * len(notes) if hardware is not None else 0.5 + 0.2 * len(notes)
+    heights = [top] + [max(1.5, min(6.0, 0.18 * len(p.rows))) for p in panels]
     figure = Figure(figsize=(14, sum(heights) + 1.2), layout="constrained")
     axes = figure.subplots(len(heights), 1, height_ratios=heights, squeeze=False)[:, 0]
-    axes[0].axis("off")
-    axes[0].text(0.0, 0.5, "\n".join(header(capture, notes)), va="center", fontsize=9)
+    if hardware is not None:
+        _draw_curves(axes[0], hardware, panels[0].span, list(notes))
+    else:
+        axes[0].axis("off")
+        lines = header(capture, list(notes), hardware_why)
+        axes[0].text(0.0, 0.5, "\n".join(lines), va="center", fontsize=9)
     colours = _colours(len(probe.regions))
     for ax, panel in zip(axes[1:], panels, strict=True):
         _draw_panel(ax, panel, probe, colours)
@@ -271,6 +285,20 @@ def _draw(
     handles.append(Patch(facecolor="white", edgecolor="black", label="| issue"))
     figure.legend(handles=handles, loc="outside upper center", ncols=min(len(handles), 5))
     figure.savefig(path, dpi=100)
+
+
+def _draw_curves(ax, samples: np.ndarray, span: tuple[float, float], notes: list[str]) -> None:
+    """The whole GPU's curves, in percent, on the panels' time axis (µs)."""
+    for name in samples.dtype.names:
+        if name == "time" or np.isnan(samples[name]).all():
+            continue
+        ax.plot(samples["time"] / 1e3, samples[name], linewidth=0.8, label=name)
+    ax.set_xlim(*span)
+    ax.set_ylim(0, 105)
+    ax.set_ylabel("% of the GPU", fontsize=8)
+    ax.legend(loc="upper right", fontsize=7, ncols=5)
+    title = "hardware curves (whole GPU), on the records' time axis"
+    ax.set_title("\n".join([title, *(f"note: {n}" for n in notes)]), loc="left", fontsize=9)
 
 
 def _colours(n: int) -> list:

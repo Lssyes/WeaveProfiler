@@ -153,3 +153,17 @@ def test_a_kernel_trace_alone_is_not_said_to_hold_hardware_curves():
     trace = CaptureData("nsys cuda trace", "0", np.zeros(0), (), ())
     assert figure.header(trace, [])[0] == "hardware curves: not collected in this run"
     assert figure.header(None, ["n"]) == ["hardware curves: not collected in this run", "note: n"]
+
+
+def test_the_hardware_curves_are_drawn_above_on_the_same_axis(tmp_path):
+    t = decode.timeline_of(two_warps(), 2, PLAN)
+    shown = export.select([t], Selection(None, None))
+    samples = np.zeros(5, [("time", "<i8"), ("tensor_active_pct", "<f8"), ("link_tx_pct", "<f8")])
+    samples["time"] = np.linspace(0, float(t.warps["end"].max()), 5).astype(int)
+    samples["tensor_active_pct"] = [10, 80, 90, 85, 20]
+    samples["link_tx_pct"] = np.nan  # not collected: not drawn
+    figure.write([t], PROBE, None, shown, tmp_path / "with.png", 4, samples)
+    assert (tmp_path / "with.png").stat().st_size > 0
+    why = "not collected: sudo may not run the collector"
+    figure.write([t], PROBE, None, shown, tmp_path / "without.png", 4, None, why)
+    assert figure.header(None, [], why)[0] == f"hardware curves: {why}"

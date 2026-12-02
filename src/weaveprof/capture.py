@@ -174,6 +174,15 @@ def profiled_launches(data: CaptureData, mangled: str, pids: Sequence[int]) -> d
     return {pid: (mine["end"] - mine["start"])[mine["pid"] == pid] for pid in sorted(set(pids))}
 
 
+def profiled_windows(data: CaptureData, mangled: str, pid: int) -> list[tuple[int, int]]:
+    """One process's launches of the profiled kernel in the traced range: (start, end), ns on
+    the collector's clock, in order. The hardware samples are on that clock too."""
+    named = [i for i, name in enumerate(data.mangled) if name == mangled]
+    mine = data.kernels[np.isin(data.kernels["name"], named) & (data.kernels["pid"] == pid)]
+    mine = np.sort(mine, order="start")
+    return [(int(s), int(e)) for s, e in zip(mine["start"], mine["end"], strict=True)]
+
+
 def available(platform: Platform, mode: HardwareMode) -> tuple[bool, str]:
     """Whether `mode` works on this machine right now, and if not, why (UI 3.4)."""
     return vendor_of(platform).available(mode)

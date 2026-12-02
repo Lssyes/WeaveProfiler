@@ -176,12 +176,6 @@ class _Call:
         self.leaks: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
 
     def run(self) -> ExitCode:
-        if self.hardware != HardwareMode.OFF:
-            raise _stop(
-                Check.ENVIRONMENT,
-                f"hardware counters ({self.hardware.value}) are not implemented yet: "
-                "call with hardware off",
-            )
         spec = run_format.load(self.inputs)
         probe = probe_format.load(self.inputs, self.source)
         shutil.copytree(self.inputs, self.artifacts / "input", dirs_exist_ok=True)
@@ -189,6 +183,12 @@ class _Call:
         traced, why = capture.available(platform, HardwareMode.OFF)
         if not traced:
             self.notices.append(f"no collector trace ({why}): overhead on the call basis")
+        # Hardware counters (PR 14): run 6 only; asked for and not possible: everything
+        # else as usual, the call ends with code 2 saying what is missing (UI 3.4).
+        hardware_why = None
+        if self.hardware != HardwareMode.OFF:
+            ok, why_not = capture.available(platform, self.hardware)
+            hardware_why = None if ok else f"not collected: {why_not}"
         plan = inject.plan(probe, self.source)
         frontend = frontend_of(plan.frontend)
         orig = runner.make_copy(self.source, self.inputs, self.work, "orig")
@@ -232,7 +232,24 @@ class _Call:
             mark_calls=(RECORD_CALL, RECORD_CALL) if traced else None,
             buffer_bytes=size,
         )
-        run6 = self._run(inst, spec, record, "run6-record", platform, traced, original=False)
+        mode = self.hardware if hardware_why is None else HardwareMode.OFF
+        try:
+            run6 = self._run(
+                inst, spec, record, "run6-record", platform, traced, original=False, mode=mode
+            )
+        except Rejected as failed:
+            if mode == HardwareMode.OFF:
+                raise
+            hardware_why = f"not collected: run 6 with the hardware counters failed: {failed}"
+            record = RunPlan(
+                calls=RECORD_CALL,
+                record_call=RECORD_CALL,
+                mark_calls=(RECORD_CALL, RECORD_CALL) if traced else None,
+                buffer_bytes=size,
+            )
+            run6 = self._run(
+                inst, spec, record, "run6-record-again", platform, traced, original=False
+            )
 
         vendor = vendor_of(platform)
         found = [
@@ -250,6 +267,18 @@ class _Call:
             gpu: decode.read_timeline(p.directory / "records.bin", final, plan)
             for gpu, p in run6[0].items()
         }
+        hardware_rows = self._hardware(run6, kernel[1].name, timelines, probe, hardware_why)
+        missing = [b["why"] for _, b in hardware_rows.values() if b.get("not_collected")]
+        if self.hardware != HardwareMode.OFF and missing:
+            extra.append(
+                Problem(
+                    check=Check.ENVIRONMENT,
+                    what=f"hardware data was asked for ({self.hardware.value}) and {missing[0]}",
+                    measured={"hardware": self.hardware.value},
+                    action=Action.NONE,
+                    who="user",
+                )
+            )
         evidence = checks.Evidence(
             probe=probe,
             plan=plan,
@@ -278,6 +307,8 @@ class _Call:
                 shown,
                 self.artifacts / "overview.png",
                 sm_count=platform.compute_units,
+                hardware=hardware_rows[min(hardware_rows, key=int)][0],
+                hardware_why=hardware_rows[min(hardware_rows, key=int)][1].get("why"),
             )
         except Exception as error:  # the numbers stand without the picture (review 21)
             self.notices.append(f"the figure could not be drawn: {type(error).__name__}: {error}")
@@ -300,12 +331,15 @@ class _Call:
             run6[1],
             {1: run1, 2: run2, 3: run3, 4: run4, 5: run5, 6: run6},
             shown,
+            hardware_rows,
         )
         (self.artifacts / "summary.json").write_text(json.dumps(summary, indent=1))
         if problems:
             nexts = [r.next for r in results if not r.passed and r.next]
-            if extra:
+            if any(p.check != Check.ENVIRONMENT for p in extra):
                 nexts.append(_LAUNCHES_NEXT)
+            if any(p.check == Check.ENVIRONMENT for p in extra):
+                nexts.append(_HARDWARE_NEXT)
             _write_feedback(self.artifacts, problems, " ".join(dict.fromkeys(nexts)))
         return code
 
@@ -357,10 +391,17 @@ class _Call:
         platform: Platform,
         traced: bool,
         original: bool,
+        mode: HardwareMode = HardwareMode.OFF,
     ) -> tuple[dict[str, checks.Process], CaptureData | None]:
-        """One run: its processes by GPU label, and the trace of it if it was traced."""
+        """One run: its processes by GPU label, and the trace of it if it was traced (with
+        the hardware counters, in `mode`, when that is not off)."""
         out_dir = self.work / "runs" / name
-        prefix = capture.command_prefix(platform, HardwareMode.OFF, True, out_dir) if traced else []
+        if mode != HardwareMode.OFF:  # hardware counters: run 6 only
+            prefix = capture.command_prefix(platform, mode, False, out_dir)
+        elif traced:
+            prefix = capture.command_prefix(platform, HardwareMode.OFF, True, out_dir)
+        else:
+            prefix = []
         outcome = runner.run(copy, spec, plan, prefix, {}, out_dir)
         self._keep(outcome.log, f"{name}.log")
         if outcome.leaked:  # which files: the report is deleted, the rest may be kept
@@ -371,11 +412,31 @@ class _Call:
                 runner.leaked(own, os.environ),
             )
         data = None
-        if traced and (out_dir / capture.RAW_DIR / capture.LAUNCH_FILE).exists():
+        if (traced or mode != HardwareMode.OFF) and (
+            out_dir / capture.RAW_DIR / capture.LAUNCH_FILE
+        ).exists():
             data = capture.read(platform, out_dir)
         errors = [p["error"] for p in outcome.processes if p.get("error")]
         if outcome.timed_out or outcome.exit_code != 0 or not outcome.processes or errors:
             raise _run_failed(name, outcome, errors, original)
+        me = os.getuid()
+        other = [p for p in outcome.processes if p.get("uid", me) != me or p.get("euid", me) != me]
+        if other:  # the program must run as the caller, never raised with the collector
+            p = other[0]
+            raise Rejected(
+                [
+                    Problem(
+                        check=Check.ENVIRONMENT,
+                        what=f"{name}: the program ran as uid {p.get('uid')}, "
+                        f"euid {p.get('euid')}, not as the caller (uid {me}); its results "
+                        "are not used",
+                        measured={"uid": p.get("uid"), "euid": p.get("euid"), "caller": me},
+                        action=Action.NONE,
+                        who="user",
+                    )
+                ],
+                "Tell the user the program did not run as the caller; nothing of this run is kept.",
+            )
         by_ordinal = sorted(
             outcome.processes, key=lambda p: ((p.get("device") or {}).get("ordinal", 0), p["pid"])
         )
@@ -384,6 +445,39 @@ class _Call:
             for i, p in enumerate(by_ordinal)
         }
         return processes, data
+
+    def _hardware(
+        self, run6, mangled: str, timelines, probe: ProbeSpec, why: str | None
+    ) -> dict[str, tuple[Any, dict[str, Any]]]:
+        """Per GPU label: its hardware samples on its records' axis (or None), and the
+        summary's `hardware` part. `not_collected` marks what makes a call that asked
+        for hardware end with code 2 (a curve that is collected but cannot be placed,
+        beyond the alignment limit, does not)."""
+        processes, data = run6
+        hw = data.hardware if data is not None else None
+        rows: dict[str, tuple[Any, dict[str, Any]]] = {}
+        for gpu, timeline in timelines.items():
+            if self.hardware == HardwareMode.OFF:
+                rows[gpu] = (None, {"available": False, "why": "not asked for (hardware off)"})
+                continue
+            if why or hw is None:
+                why_here = why or "not collected: the collection holds no GPU metrics"
+                rows[gpu] = (None, {"available": False, "why": why_here, "not_collected": True})
+                continue
+            result = processes[gpu].result
+            uuid = str((result.get("device") or {}).get("uuid", "")).replace("-", "").lower()
+            index = next((i for i, u in hw.uuids.items() if u.endswith(uuid) and uuid), None)
+            if index is None and len(hw.samples) == 1:
+                index = next(iter(hw.samples))
+            if index not in hw.samples:
+                found = {"available": False, "why": "not collected: no GPU metrics for this GPU"}
+                rows[gpu] = (None, found | {"not_collected": True})
+                continue
+            windows = capture.profiled_windows(data, mangled, int(result["pid"]))
+            launch = probe.launch or 0
+            window = windows[launch] if len(windows) > launch else None
+            rows[gpu] = decode.align_hardware(timeline, window, hw.samples[index], hw.source)
+        return rows
 
     def _keep(self, log: Path, name: str) -> None:
         if log.exists():
@@ -405,6 +499,7 @@ class _Call:
         trace,
         runs,
         shown,
+        hardware_rows,
     ) -> dict[str, Any]:
         run6_processes = runs[6][0]
         first = timelines[min(timelines, key=int)]
@@ -432,12 +527,14 @@ class _Call:
         }
         per_gpu = []
         for gpu in sorted(timelines, key=int):
-            row = {"gpu": int(gpu), **decode.summarize(timelines[gpu], plan, probe, trace)}
+            aligned, block = hardware_rows[gpu]
+            row = {"gpu": int(gpu), **decode.summarize(timelines[gpu], plan, probe, trace, aligned)}
             process = run6_processes.get(gpu)
             row["device"] = process.result.get("device") if process else None
+            row["hardware"] = {k: v for k, v in block.items() if k != "not_collected"}
             per_gpu.append(row)
         check_part = {r.check.value: r.summary for r in results}
-        for p in extra:
+        for p in (p for p in extra if p.check != Check.ENVIRONMENT):
             check_part.setdefault("launches", {"pass": False, "problems": []})
             check_part["launches"]["problems"].append(p.what)
         cards, by_run, moved = _gpus_used({n: r[0] for n, r in runs.items()})
@@ -582,6 +679,10 @@ def _keep_secrets_out(artifacts: Path, code: ExitCode) -> None:
         summary_file.write_text(json.dumps(summary, indent=1))
 
 
+_HARDWARE_NEXT = (
+    "Hardware data was asked for and not collected: everything else is in the artifacts. "
+    "Tell the user what is missing (see the problem); do not change the input for it."
+)
 _LAUNCHES_NEXT = (
     "The profiled kernel's launches in the trace do not fit the traced calls; read the "
     "problems: fix probe.json's launch if asked, otherwise tell the user."

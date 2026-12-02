@@ -340,22 +340,110 @@ class _Facts:
     probe: ProbeSpec
     group_of_warp: dict[int, str]
     warp_time: np.ndarray  # per row of timeline.warps: end - start
+    hardware: np.ndarray | None = None  # aligned samples (`align_hardware`), or None
 
 
 def summarize(
-    timeline: Timeline, plan: InjectionPlan, probe: ProbeSpec, capture: CaptureData | None
+    timeline: Timeline,
+    plan: InjectionPlan,
+    probe: ProbeSpec,
+    capture: CaptureData | None,
+    hardware: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """What summary.json says about one GPU from its records (UI 4.2): the
     kernel's window, the groups of warps, each region, each async operation,
-    and the SMs. Times, checks and hardware come from elsewhere."""
+    and the SMs. Times and checks come from elsewhere; given this GPU's hardware
+    samples aligned to the records (`align_hardware`), each region also gets the
+    curves while it ran (`region_hardware`)."""
     facts = _Facts(
         timeline,
         plan,
         probe,
         _groups(timeline, probe),
         timeline.warps["end"] - timeline.warps["start"],
+        hardware,
     )
     return {name: metric(facts) for name, metric in METRICS.items()}
+
+
+ALIGN_LIMIT_PCT = 1.0  # beyond this, the curves are not placed on the records' axis (PR 14)
+
+
+def align_hardware(
+    timeline: Timeline, window_ns: tuple[int, int] | None, samples: np.ndarray | None, source: str
+) -> tuple[np.ndarray | None, dict[str, Any]]:
+    """One GPU's hardware samples on the records' time axis (ns from the first warp's
+    start), within the kernel's window, and summary.json's `hardware` part for it.
+
+    The records' clock is the GPU's global timer; the samples and the kernel's launch are
+    on the collector's clock. The two differ by a constant: the kernel's start on the
+    collector's clock is taken as the first warp's start. How well that holds is
+    checked at the other end: the kernel's duration against the records' window. Beyond
+    ALIGN_LIMIT_PCT of the kernel's duration the samples are not placed, and why is said.
+    Nothing is stretched, only moved.
+    """
+    block: dict[str, Any] = {"available": False, "source": source}
+    if samples is None:
+        block["why"] = "no hardware samples for this GPU"
+        return None, block
+    if window_ns is None:
+        block["why"] = "the profiled launch is not in the collector's trace"
+        return None, block
+    start, end = window_ns
+    span = end - start
+    last = float(timeline.warps["end"].max()) if len(timeline.warps) else 0.0
+    error = abs(span - last) / span * 100 if span > 0 else float("inf")
+    block["alignment_error_pct"] = round(error, 3)
+    if error > ALIGN_LIMIT_PCT:
+        block["why"] = (
+            f"the records' window and the kernel's duration differ by {error:.2f}% of the "
+            f"kernel's duration, more than {ALIGN_LIMIT_PCT:g}%: the curves are not placed"
+        )
+        return None, block
+    t = samples["time"] - start
+    inside = (t >= 0) & (t <= span)
+    aligned = samples[inside].copy()
+    aligned["time"] = t[inside]
+    block.update(available=True, samples_in_window=int(inside.sum()))
+    block["curves"] = {
+        name: _curve_stats(aligned[name]) for name in aligned.dtype.names if name != "time"
+    }
+    return aligned, block
+
+
+def region_hardware(timeline: Timeline, aligned: np.ndarray) -> dict[str, dict[str, Any]]:
+    """Per region: each curve's mean while the region ran (question 3 of Spec 1).
+
+    The curves are the whole GPU's; a region runs on some warps at a time. So each
+    sample is weighted by the share of the region's warps that are inside it at that
+    moment: weight = warps inside now / warps that ever run it. A region that no
+    sample falls in gets None."""
+    found = {}
+    times = aligned["time"]
+    curves = [name for name in aligned.dtype.names if name != "time"]
+    for ref in timeline.refs:
+        span = timeline.spans[ref]
+        warps = len(np.unique(span["segment"]))
+        if not warps:
+            found[ref] = {name: None for name in curves}
+            continue
+        starts, ends = np.sort(span["start"]), np.sort(span["end"])
+        inside = np.searchsorted(starts, times, "right") - np.searchsorted(ends, times, "right")
+        weight = inside / warps
+        row = {}
+        for name in curves:
+            value = aligned[name]
+            ok = ~np.isnan(value) & (weight > 0)
+            total = weight[ok].sum()
+            row[name] = round(float((weight[ok] * value[ok]).sum() / total), 1) if total else None
+        found[ref] = row
+    return found
+
+
+def _curve_stats(values: np.ndarray) -> dict[str, float] | None:
+    if not len(values) or np.isnan(values).all():
+        return None
+    return {"mean": round(float(np.nanmean(values)), 1), "peak": round(float(np.nanmax(values)), 1)}
 
 
 def _groups(timeline: Timeline, probe: ProbeSpec) -> dict[int, str]:
@@ -500,6 +588,7 @@ def _region(facts: _Facts, ref: str):
 
 def _phase_rows(facts: _Facts) -> list[dict]:
     t, rows = facts.timeline, []
+    hardware_by_region = region_hardware(t, facts.hardware) if facts.hardware is not None else {}
     table = t.nested
     length = table["end"] - table["start"]
     inner = np.zeros(len(table))
@@ -536,6 +625,8 @@ def _phase_rows(facts: _Facts) -> list[dict]:
                 "flags": [],
             }
         )
+        if facts.hardware is not None:  # the whole GPU's curves, weighted by this region
+            rows[-1]["hardware"] = hardware_by_region[ref]
     return rows
 
 
