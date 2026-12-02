@@ -22,6 +22,7 @@ from weaveprof.platforms import load
 from weaveprof.platforms.nvidia import Nvidia
 
 H20 = load("h20")
+ON = {"protected_symlinks": 1, "protected_regular": 1}  # the protections, read already
 # Stands in for nsys: writes its arguments down, skips its own options, runs the program.
 FAKE_NSYS = """#!/bin/sh
 printf '%s\\n' "$@" > "$(dirname "$0")/nsys_args.txt"
@@ -228,13 +229,15 @@ def test_the_sudo_mode_runs_only_the_nsys_the_description_names(tools):
     """User's decision 29: not the first nsys on PATH (H20: the CUDA toolkit's), only the
     description's; when it is not there, the mode is not available and sudo is not asked.
     Review 24: without full password-free sudo it is not offered at all."""
-    ok, why = capture.available(H20, HardwareMode.SUDO)
+    ok, why = capture.available(H20, HardwareMode.SUDO, False, ON)
     assert not ok and "only where the caller may run any command" in why
-    ok, why = capture.available(H20, HardwareMode.SUDO, True)
+    with pytest.raises(ValueError, match="never starts sudo itself"):
+        capture.available(H20, HardwareMode.SUDO, True)  # the protections not read: refused
+    ok, why = capture.available(H20, HardwareMode.SUDO, True, ON)
     assert not ok and H20.sudo_collector in why and "not there" in why
     assert not (tools / "sudo_args.txt").exists()  # sudo was not even asked
     none = H20.model_copy(update={"sudo_collector": None})
-    assert "names no collector" in capture.available(none, HardwareMode.SUDO, True)[1]
+    assert "names no collector" in capture.available(none, HardwareMode.SUDO, True, ON)[1]
     facts = capture.collector_facts(H20, HardwareMode.SUDO, True)
     assert facts["collector"] == H20.sudo_collector and "not there" in facts["refused"]
 
@@ -636,7 +639,7 @@ def test_with_full_sudo_the_path_checks_are_recorded_not_enforced(tmp_path):
     described = H20.model_copy(update={"sudo_collector": str(nsys)})
     with pytest.raises(PermissionError, match="only where the caller may run any command"):
         nvidia._trusted_nsys(described, False)
-    assert not capture.available(described, HardwareMode.SUDO, False)[0]
+    assert not capture.available(described, HardwareMode.SUDO, False, ON)[0]
     path, _, waived, full = nvidia._trusted_nsys(described, True)
     assert path == str(nsys.resolve()) and full
     assert waived and all("the caller owns it" in w for w in waived)
@@ -952,9 +955,11 @@ def test_the_wait_is_for_this_runs_processes_only(tmp_path):
 
 
 def test_without_the_kernels_protections_the_sudo_mode_is_not_offered(tools, monkeypatch):
+    monkeypatch.setattr(Nvidia, "available", lambda self, mode, p, full=False: (True, "ready"))
     for value in ("0", "x"):
         Path(capture.PROTECTED[1]).write_text(value)
-        ok, why = capture.available(H20, HardwareMode.SUDO, True)
+        protected = capture.protected_status(H20, False)  # readable here: no sudo
+        ok, why = capture.available(H20, HardwareMode.SUDO, True, protected)
         assert not ok and "protected_regular" in why and "not offered" in why
     assert not (tools / "sudo_args.txt").exists()
 
@@ -982,7 +987,7 @@ def test_a_failed_raised_run_turns_the_sudo_mode_off_until_a_person_deletes_the_
     assert stat.S_IMODE(mark.stat().st_mode) == 0o600
     assert stat.S_IMODE(mark.parent.stat().st_mode) == 0o700
     assert Path(os.environ["XDG_CACHE_HOME"]) in mark.parents
-    ok, why = capture.available(H20, HardwareMode.SUDO, True)
+    ok, why = capture.available(H20, HardwareMode.SUDO, True, ON)
     assert not ok and "off on this machine" in why and "/tmp/x" in why and str(mark) in why
     assert not (tools / "sudo_args.txt").exists()
     mark.unlink()
@@ -1005,6 +1010,9 @@ def test_the_protections_are_read_with_sudo_only_where_the_caller_cannot(tmp_pat
     are read once with the description's sysctl, by its real path, checked like the collector:
     `sudo -n <sysctl> -n fs.protected_symlinks fs.protected_regular`, read only."""
     from weaveprof.platforms import nvidia
+
+    # What needs no sudo is ready: only the protections are judged here.
+    monkeypatch.setattr(Nvidia, "available", lambda self, mode, p, full=False: (True, "ready"))
 
     asked = []
 
@@ -1030,6 +1038,7 @@ def test_the_protections_are_read_with_sudo_only_where_the_caller_cannot(tmp_pat
     assert asked == [["sudo", "-n", real, "-n", "fs.protected_symlinks", "fs.protected_regular"]]
     assert (found["protected_symlinks"], found["protected_regular"]) == (1, 2)
     assert found["read_by"] == f"sudo -n {real} -n"
+    assert found["sysctl_path_checks_not_enforced"]  # the test's own file: recorded, said
     monkeypatch.setattr(nvidia, "_sudo_sysctl", lambda c: (1, "", "sudo: a password is required"))
     failed = capture.protected_status(described, True)
     assert failed["protected_regular"] is None and "a password is required" in failed["why"]

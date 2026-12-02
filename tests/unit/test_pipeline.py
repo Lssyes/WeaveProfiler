@@ -11,6 +11,7 @@ import hashlib
 import json
 import shutil
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -186,15 +187,17 @@ def test_hardware_asked_for_and_not_possible_runs_through_and_ends_with_code_2(c
         return False, why if mode == HardwareMode.SUDO else "no collector here"
 
     monkeypatch.setattr(pipeline.capture, "available", available)
+    monkeypatch.setattr(
+        pipeline.capture, "sudo_ready", lambda p, f: available(p, HardwareMode.SUDO)
+    )
     result = pipeline.profile(source, inputs, HardwareMode.SUDO, out)
     assert (result.code, result.who) == (ExitCode.STOP, "user")
     assert Check.ENVIRONMENT in result.failed
     (problem,) = json.loads((out / "feedback.json").read_text())["problems"]
     assert problem["check"] == "environment" and why in problem["what"]
     summary = json.loads((out / "summary.json").read_text())
-    hardware = dict(summary["env"]["hardware"])
-    assert hardware.pop("fs_protected")["read_by"] == "/proc/sys/fs"  # read once, said
-    assert hardware == {"mode": "sudo", "refused": why}
+    # Not ready without sudo: the protections were not read at all (review 24, fifth recheck).
+    assert summary["env"]["hardware"] == {"mode": "sudo", "refused": why}
     assert summary["per_gpu"][0]["hardware"] == {"available": False, "why": f"not collected: {why}"}
     assert all(c["pass"] for c in summary["checks"].values())
     assert (out / "overview.png").exists() and not (out / "records.bin").exists()
@@ -232,6 +235,7 @@ def test_collected_hardware_is_placed_on_the_records_and_weighted_by_region(call
     monkeypatch.setattr(
         pipeline.capture, "available", lambda platform, mode, full=False, prot=None: (True, "here")
     )
+    monkeypatch.setattr(pipeline.capture, "sudo_ready", lambda platform, full: (True, "here"))
     real_run = pipeline._Call._run
 
     def run(self, copy, spec, plan, name, platform, traced, original, mode=HardwareMode.OFF):
@@ -536,9 +540,49 @@ def test_a_listed_full_sudo_is_reused_when_given_and_said(call, monkeypatch):
     monkeypatch.setattr(pipeline.capture, "full_sudo", lambda p: asked.append(1) or True)
     monkeypatch.setattr(pipeline.capture, "command_prefix", lambda *a, **k: [])
     monkeypatch.setattr(pipeline.capture, "root_entries", lambda skip, *a, **k: {})
-    when = "2026-12-02 20:41 +0800 (S2)"
+    when = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="seconds")
     pipeline.profile(source, inputs, HardwareMode.SUDO, out, known_full_sudo=(True, when))
     summary = json.loads((out / "summary.json").read_text())
     assert asked == [] and summary["env"]["hardware"]["full_sudo_from"] == when
     assert any(f"the result of {when} is reused: full" in n for n in summary["notices"])
     assert summary["env"]["hardware"]["fs_protected"]["read_by"] == "/proc/sys/fs"
+
+
+@pytest.mark.parametrize(
+    ("when", "said"),
+    [
+        ("yesterday", "not an ISO 8601 time"),
+        ("2026-12-03 02:13:02", "needs offsets"),
+        ("2020-01-01T00:00:00+00:00", "must be from the last day"),
+        ("2999-01-01T00:00:00+00:00", "must be from the last day"),
+        ("a/b/c", "not a time or a <start>/<end> range"),
+    ],
+)
+def test_a_reused_sudo_answer_must_say_when_and_be_recent(call, when, said):
+    """Review 24, fifth recheck: for a person's own driver only; a time with its offset, or a
+    range, the latest at most a day ago; anything else fails the call (code 3)."""
+    source, inputs, out, _ = call
+    result = pipeline.profile(source, inputs, HardwareMode.SUDO, out, known_full_sudo=(True, when))
+    assert result.code == ExitCode.INTERNAL and said in result.error
+
+
+def test_a_reused_sudo_answer_may_be_a_range(call, monkeypatch):
+    source, inputs, out, _ = call
+    now = datetime.now(timezone.utc)
+    when = f"{(now - timedelta(minutes=3)).isoformat()}/{(now - timedelta(minutes=1)).isoformat()}"
+    pipeline._reused_when(when)  # no error
+    with pytest.raises(ValueError, match="start before end"):
+        pipeline._reused_when(f"{now.isoformat()}/{(now - timedelta(minutes=1)).isoformat()}")
+
+
+def test_the_protections_are_read_only_when_nothing_else_stands_in_the_way(call, monkeypatch):
+    """Review 24, fifth recheck: what needs no sudo is checked first; when it says no, the
+    protections are not read (no sudo sysctl spent)."""
+    source, inputs, out, _ = call
+    monkeypatch.setattr(pipeline.capture, "available", REAL_AVAILABLE)
+    monkeypatch.setattr(pipeline.capture, "full_sudo", lambda p: True)
+    read = []
+    monkeypatch.setattr(pipeline.capture, "protected_status", lambda p, f: read.append(1) or {})
+    monkeypatch.setattr(Nvidia, "available", lambda self, mode, p, full=False: (False, "no nsys"))
+    result = pipeline.profile(source, inputs, HardwareMode.SUDO, out)
+    assert result.code == ExitCode.STOP and read == []

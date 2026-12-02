@@ -457,7 +457,7 @@ def protected_by_sudo(platform: Platform, full_sudo: bool) -> dict[str, Any]:
     if not platform.sudo_sysctl:
         return found | {"read_by": None, "why": f"{platform.name}'s description names no sysctl"}
     try:
-        real, not_root = _trusted_reader(Path(platform.sudo_sysctl))
+        real, not_root, waived = _trusted_reader(Path(platform.sudo_sysctl))
     except (PermissionError, FileNotFoundError) as error:
         return found | {"read_by": None, "why": str(error)}
     command = ["sudo", "-n", real, "-n", *PROTECTED_NAMES]
@@ -465,6 +465,8 @@ def protected_by_sudo(platform: Platform, full_sudo: bool) -> dict[str, Any]:
     code, out, err = _sudo_sysctl(command)
     values = out.split()
     how = {"read_by": f"sudo -n {real} -n", "sysctl_not_root_owned": not_root}
+    if waived:
+        how["sysctl_path_checks_not_enforced"] = waived
     if code or len(values) != 2 or not all(v.isdigit() for v in values):
         why = f"sudo -n {real} -n ... gave exit {code}, {len(values)} values: {err.strip()[:200]}"
         return found | how | {"why": why}
@@ -477,18 +479,19 @@ def _sudo_sysctl(command: list[str]) -> tuple[int, str, str]:
     return done.returncode, done.stdout, done.stderr
 
 
-def _trusted_reader(given: Path) -> tuple[str, list[str]]:
+def _trusted_reader(given: Path) -> tuple[str, list[str], list[str]]:
     """The real path of a program sudo is to run for reading, and the places on its way root
     does not own: each directory and link hop on the way and the file itself, as for the
     collector (full sudo: what only the caller could change is recorded; what anyone could
-    change refused unless the caller logs in alone)."""
+    change refused unless the caller logs in alone). Also returns what was recorded instead
+    of refused. Its libraries are not checked: sudo loads the same system ones itself."""
     uid = os.getuid()
     trust = _Trust(uid, _caller_groups(uid), lenient=True, lenient_others=_only_login_user(uid))
     real = trust.resolve(given)
     if real is None or not real.is_file():
         raise FileNotFoundError(f"{given} does not lead to a file")
     trust.check(real, above=False)
-    return str(real), sorted(trust.not_root.values())
+    return str(real), sorted(trust.not_root.values()), trust.waived
 
 
 def _full_sudo() -> bool:
@@ -730,7 +733,7 @@ class _Trust:
             self.not_root[str(p)] = where
         refused = (own and not self.lenient) or (others and not self.lenient_others)
         if refused:
-            raise PermissionError(f"{where}: {(others or own)[0]}, nsys is not run under sudo")
+            raise PermissionError(f"{where}: {(others or own)[0]}; not run under sudo")
         if own or others:
             self.waived.append(f"{where}: {'; '.join(own + others)}")
 

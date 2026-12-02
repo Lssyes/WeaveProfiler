@@ -89,7 +89,10 @@ def profile(
 
     `known_full_sudo`, for the sudo mode: (whether the caller has full password-free sudo,
     when that was listed), from a `sudo -n -l` already asked on this machine for the same
-    approval; then it is not asked again, and the summary says whose answer it reused.
+    approval; then it is not asked again, and the summary says whose answer it reused. Only
+    for a person's own driver script: not on the command line or through MCP, never for an
+    agent. `when` is an ISO 8601 time with its offset, or `<start>/<end>`, the latest at
+    most a day ago (`_reused_when`); otherwise the call fails (code 3).
 
     `source_dir` is only read and copied. `input_dir` holds what the agent
     wrote and must be outside `source_dir`. `out_dir` defaults to a new
@@ -102,6 +105,8 @@ def profile(
     host = socket.gethostname()
     artifacts = work = call = None
     try:
+        if known_full_sudo is not None:
+            _reused_when(known_full_sudo[1])
         artifacts = _artifact_dir(input_dir, out_dir)
         work = runner.private_dir(Path(tempfile.mkdtemp(prefix="weaveprof-")))
         call = _Call(Path(source_dir), Path(input_dir), hardware, artifacts, work, known_full_sudo)
@@ -214,19 +219,26 @@ class _Call:
         # else as usual, the call ends with code 2 saying what is missing (UI 3.4).
         hardware_why = None
         if self.hardware != HardwareMode.OFF:
-            if self.hardware == HardwareMode.SUDO and capture.sudo_off() is None:
-                if self.known_full_sudo is not None:  # an answer already listed: not asked
-                    self.full_sudo, when = self.known_full_sudo
-                    said = "full" if self.full_sudo else "not full"
-                    self.notices.append(
-                        f"sudo -n -l not asked: the result of {when} is reused: {said}"
+            if self.hardware == HardwareMode.SUDO:
+                if capture.sudo_off() is None:
+                    if self.known_full_sudo is not None:  # an answer already listed: not asked
+                        self.full_sudo, when = self.known_full_sudo
+                        said = "full" if self.full_sudo else "not full"
+                        self.notices.append(
+                            f"sudo -n -l not asked: the result of {when} is reused: {said}"
+                        )
+                    else:
+                        self.full_sudo = capture.full_sudo(platform)  # the call's one listing
+                # What needs no sudo first; the protections (with sudo, where they must be)
+                # only when nothing else stands in the way (review 24, fifth recheck).
+                ok, why_not = capture.sudo_ready(platform, self.full_sudo)
+                if ok:
+                    self.protected = capture.protected_status(platform, self.full_sudo)
+                    ok, why_not = capture.available(
+                        platform, self.hardware, self.full_sudo, self.protected
                     )
-                else:
-                    self.full_sudo = capture.full_sudo(platform)  # the one listing of the call
-                self.protected = capture.protected_status(platform, self.full_sudo)
-            ok, why_not = capture.available(
-                platform, self.hardware, self.full_sudo, self.protected or None
-            )
+            else:
+                ok, why_not = capture.available(platform, self.hardware, self.full_sudo)
             hardware_why = None if ok else f"not collected: {why_not}"
             if not ok and self.hardware == HardwareMode.SUDO:
                 self.collector_facts = {"refused": why_not}
@@ -881,6 +893,29 @@ def _with_kernel_times(runs, names, probe: ProbeSpec):
 
 def _replace(process: checks.Process, kernel_ns) -> checks.Process:
     return checks.Process(process.directory, process.result, kernel_ns)
+
+
+REUSED_MAX_S = 24 * 3600  # how old a reused `sudo -n -l` answer may be
+
+
+def _reused_when(when: str) -> None:
+    """`known_full_sudo`'s time: one ISO 8601 time with its offset, or `<start>/<end>`; the
+    latest no more than a day ago, and not in the future. Raises ValueError otherwise."""
+    parts = [p.strip() for p in when.split("/")]
+    if len(parts) > 2:
+        raise ValueError(f"known_full_sudo: {when!r} is not a time or a <start>/<end> range")
+    try:
+        times = [datetime.fromisoformat(p) for p in parts]
+    except ValueError as error:
+        raise ValueError(f"known_full_sudo: {when!r} is not an ISO 8601 time: {error}") from None
+    if any(t.tzinfo is None for t in times) or (len(times) == 2 and times[0] > times[1]):
+        raise ValueError(f"known_full_sudo: {when!r} needs offsets, and start before end")
+    age = time.time() - times[-1].timestamp()
+    if age > REUSED_MAX_S or age < -300:
+        raise ValueError(
+            f"known_full_sudo: {when!r} is {age / 3600:.1f} h ago: a reused sudo -n -l answer "
+            "must be from the last day (ask again instead)"
+        )
 
 
 def _values(path: Path) -> tuple[tuple[str, ...], int]:

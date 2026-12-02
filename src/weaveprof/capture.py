@@ -319,13 +319,19 @@ def available(
     platform: Platform, mode: HardwareMode, full_sudo: bool = False, protected: dict | None = None
 ) -> tuple[bool, str]:
     """Whether `mode` works on this machine right now, and if not, why (UI 3.4). The sudo
-    mode is not, once a raised run here has failed its checks (`turn_sudo_off`), nor where
-    the kernel's protections of links and files in world-writable sticky directories are not
-    both known to be on (`protected_status`, read once: pass it when read already)."""
+    mode is not where `sudo_ready` says no, nor where the kernel's protections of links and
+    files in world-writable sticky directories are not both known to be on. For the sudo
+    mode `protected` (`protected_status`, read by the caller, last) must be given: this never
+    starts sudo itself (review 24, fifth recheck)."""
     if mode == HardwareMode.SUDO:
-        if (off := sudo_off()) is not None:
-            return False, sudo_off_text(off)
-        protected = protected if protected is not None else protected_status(platform, full_sudo)
+        if protected is None:
+            raise ValueError(
+                "available(sudo) needs the protections already read (protected_status): "
+                "it never starts sudo itself"
+            )
+        ready, why = sudo_ready(platform, full_sudo)
+        if not ready:
+            return False, why
         values = {k: protected.get(k) for k in PROTECTED_KEYS}
         if not all((v or 0) >= 1 for v in values.values()):
             if any(v is None for v in values.values()):
@@ -340,7 +346,17 @@ def available(
                 f"{why}: a raised collector makes files in /tmp and /dev/shm, which others "
                 "could then redirect or take first; the sudo mode is not offered (review 24)"
             )
+        return True, why
     return vendor_of(platform).available(mode, platform, full_sudo)
+
+
+def sudo_ready(platform: Platform, full_sudo: bool) -> tuple[bool, str]:
+    """All the sudo mode needs that is known without sudo: no off mark here (`sudo_off`), and
+    the vendor's own conditions (sudo on PATH, full sudo, the collector out of reach). Runs
+    no sudo: checked before the protections are read (with sudo, when they must be)."""
+    if (off := sudo_off()) is not None:
+        return False, sudo_off_text(off)
+    return vendor_of(platform).available(HardwareMode.SUDO, platform, full_sudo)
 
 
 PROTECTED_KEYS = ("protected_symlinks", "protected_regular")
