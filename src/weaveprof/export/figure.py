@@ -64,6 +64,20 @@ def write(
     _draw(panels, probe, capture, path, notes(timelines[0]))
 
 
+def header(capture: CaptureData | None, notes: list[str]) -> list[str]:
+    """The lines above the panels. Until hardware counters are collected (PR 14), a
+    capture is the kernel trace alone: no curves were collected. When they are, the
+    field of CaptureData that holds them must be called `hardware` (review 21), or
+    this keeps saying they were not collected."""
+    hardware = getattr(capture, "hardware", None)
+    return [
+        "hardware curves: not collected in this run"
+        if hardware is None
+        else "hardware curves: collected, not drawn yet",
+        *(f"note: {n}" for n in notes),
+    ]
+
+
 def notes(timeline: Timeline) -> list[str]:
     """What the reader must know to read the picture right, from the records themselves."""
     w = timeline.warps
@@ -245,13 +259,7 @@ def _draw(
     figure = Figure(figsize=(14, sum(heights) + 1.2), layout="constrained")
     axes = figure.subplots(len(heights), 1, height_ratios=heights, squeeze=False)[:, 0]
     axes[0].axis("off")
-    lines = [
-        "hardware curves: not collected in this run"
-        if capture is None
-        else "hardware curves: collected, not drawn yet",
-        *(f"note: {n}" for n in notes),
-    ]
-    axes[0].text(0.0, 0.5, "\n".join(lines), va="center", fontsize=9)
+    axes[0].text(0.0, 0.5, "\n".join(header(capture, notes)), va="center", fontsize=9)
     colours = _colours(len(probe.regions))
     for ax, panel in zip(axes[1:], panels, strict=True):
         _draw_panel(ax, panel, probe, colours)

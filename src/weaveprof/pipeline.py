@@ -2,22 +2,80 @@
 
 Responsible for: the order of steps: load the input, plan the injection,
 build the original and the instrumented copy, run each the planned number of
-times, decode, check, summarise, export, seal; turning the problems any
-step raises into feedback.json and the result line; the artifact directory.
+times, decode, check, summarise, export; turning the problems any step
+raises into feedback.json and the result line; the artifact directory.
 Not responsible for: how any step is done. Every step is one call into a
 capability module. This is the only module that calls more than one of them.
 
 The command line and the MCP server both end up here: there is one pipeline
 and one set of checks (UI 3.6).
 
-Not implemented yet.
+Three builds and six runs (UI 1.5), each run wrapped in run.json's `wrap`:
+
+    build  original; instrumented, counting (probes count, write nothing)
+    run 1  original, timed: 3 warm-up + 16 timed calls, outputs saved after calls 4, 5
+    run 2  counting: 3 calls; the records' headers give each warp's count and the
+           launch's size, which fix the capacity of a segment and their number
+    build  the same instrumented copy with those constants (final)
+    run 3  final, timed, outputs saved after calls 4, 5
+    run 4  final, timed
+    run 5  original, timed, outputs saved after calls 4, 5
+    run 6  final, records kept after call 4
+
+With the collector's trace available (only the trace: hardware counters come
+with PR 14), runs 1, 3, 4 and 5 are traced over their timed calls, for the
+profiled kernel's own durations (UI 1.7), and run 6 over call 4, for the
+kernel's window on each GPU.
+
+Every run's files stay in the working directory (a new one under the system's
+temporary directory, the owner's only), never in the artifact directory: the
+collector's report can hold other processes' environments. The working
+directory is removed at the end, whatever happened. Not done yet, and said in
+summary.json: the register-spill flags, the Perfetto file, the seal.
 """
 
+import hashlib
+import json
+import math
+import os
+import shutil
+import socket
+import tempfile
+import time
+from collections.abc import Sequence
+from datetime import datetime
 from pathlib import Path
+from typing import Any
 
-from weaveprof.export import Selection
+import weaveprof
+from weaveprof import capture, checks, decode, inject, runner
+from weaveprof.export import Selection, figure, select
+from weaveprof.formats import probe as probe_format
+from weaveprof.formats import records
+from weaveprof.formats import run as run_format
+from weaveprof.formats.feedback import Feedback, Problem, Rejected
+from weaveprof.formats.probe import ProbeSpec
 from weaveprof.formats.result import ProfileResult
-from weaveprof.formats.vocab import HardwareMode
+from weaveprof.formats.run import RunSpec
+from weaveprof.formats.vocab import Action, Check, ExitCode, HardwareMode
+from weaveprof.frontends import get as frontend_of
+from weaveprof.frontends.base import RecorderConstants
+from weaveprof.model import CaptureData, RunPlan
+from weaveprof.platforms import known, vendor_of
+from weaveprof.platforms import load as load_platform
+from weaveprof.platforms.base import Platform
+
+DEFAULT_RUNS = Path.home() / ".weaveprof" / "runs"
+WARMUP, TIMED = 3, 16
+SAVED = (4, 5)  # calls after which the outputs are saved (UI 1.6)
+COUNT_CALLS = 3
+RECORD_CALL = 4
+# Segments the counting build maps: 16 bytes each, so 16 MiB. A launch with more
+# warps has the ones beyond uncounted; the final build maps one per warp it has.
+COUNT_SEGMENTS = 1 << 20
+HEADROOM = 1.25  # on the most records a warp wrote in the counting run (UI 1.5)
+LOG_LINES = 200  # of each log kept in the artifact directory (UI 4.1)
+NOT_DONE = ("register-spill flags", "Perfetto trace", "seal")
 
 
 def profile(
@@ -33,12 +91,54 @@ def profile(
     code 3 and the message in `error`, so that both the command line and an
     MCP call have something to show (UI 3.2).
     """
-    raise NotImplementedError("pipeline.profile is not implemented yet")
+    host = socket.gethostname()
+    artifacts = work = None
+    try:
+        artifacts = _artifact_dir(input_dir, out_dir)
+        work = runner.private_dir(Path(tempfile.mkdtemp(prefix="weaveprof-")))
+        call = _Call(Path(source_dir), Path(input_dir), hardware, artifacts, work)
+        code = call.run()
+        code = _keep_secrets_out(artifacts, code)
+        return _result(code, host, artifacts, call.failed)
+    except Rejected as rejected:
+        code = _write_feedback(artifacts, rejected.problems, rejected.next)
+        code = _keep_secrets_out(artifacts, code)
+        return _result(code, host, artifacts, ())
+    except Exception as error:  # the engine's own: said, never raised (UI 3.2)
+        if artifacts is not None:  # a minimal account in the directory too (review 21)
+            problem = Problem(
+                check=Check.ENVIRONMENT,
+                what=f"the tool itself failed: {type(error).__name__}: {error}",
+                action=Action.NONE,
+                who="user",
+            )
+            feedback = Feedback(
+                code=ExitCode.INTERNAL,
+                problems=(problem,),
+                next="Tell the user the tool failed; this is not the input's fault.",
+            )
+            (artifacts / "feedback.json").write_text(
+                feedback.model_dump_json(by_alias=True, indent=1, exclude_none=True)
+            )
+            _keep_secrets_out(artifacts, ExitCode.INTERNAL)
+        files = _files(artifacts) if artifacts else {}
+        return ProfileResult(
+            code=ExitCode.INTERNAL,
+            who=None,
+            host=host,
+            out=str(artifacts) if artifacts else None,
+            failed=(),
+            flagged=0,
+            read=None,
+            files=files,
+            error=f"{type(error).__name__}: {error}",
+        )
+    finally:
+        if work is not None:
+            shutil.rmtree(work, ignore_errors=True)
 
 
-def export_trace(
-    out_dir: Path, gpu: int, shown: Selection, path: Path | None
-) -> Path:
+def export_trace(out_dir: Path, gpu: int, shown: Selection, path: Path | None) -> Path:
     """Export a Perfetto trace again from the records kept in `out_dir` (UI 4.5)."""
     raise NotImplementedError("pipeline.export_trace is not implemented yet")
 
@@ -48,4 +148,635 @@ def clean() -> int:
 
     The engine never deletes passed artifacts on its own.
     """
-    raise NotImplementedError("pipeline.clean is not implemented yet")
+    freed = 0
+    if DEFAULT_RUNS.is_dir():
+        for entry in DEFAULT_RUNS.iterdir():
+            files = [entry] if entry.is_file() else entry.rglob("*")
+            freed += sum(p.lstat().st_size for p in files if p.is_file() or p.is_symlink())
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+    return freed
+
+
+class _Call:
+    """One profile call's state while its steps run."""
+
+    def __init__(
+        self, source: Path, inputs: Path, hardware: HardwareMode, artifacts: Path, work: Path
+    ) -> None:
+        self.source, self.inputs, self.hardware = source, inputs, hardware
+        self.artifacts, self.work = artifacts, work
+        self.logs = runner.private_dir(artifacts / "logs")
+        self.notices: list[str] = []
+        self.failed: tuple[Check, ...] = ()
+        # Per run, the names whose values the collector's report held, and those whose
+        # values were in the run's own files (log, results, outputs).
+        self.leaks: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
+
+    def run(self) -> ExitCode:
+        if self.hardware != HardwareMode.OFF:
+            raise _stop(
+                Check.ENVIRONMENT,
+                f"hardware counters ({self.hardware.value}) are not implemented yet: "
+                "call with hardware off",
+            )
+        spec = run_format.load(self.inputs)
+        probe = probe_format.load(self.inputs, self.source)
+        shutil.copytree(self.inputs, self.artifacts / "input", dirs_exist_ok=True)
+        platform = _platform()
+        traced, why = capture.available(platform, HardwareMode.OFF)
+        if not traced:
+            self.notices.append(f"no collector trace ({why}): overhead on the call basis")
+        plan = inject.plan(probe, self.source)
+        frontend = frontend_of(plan.frontend)
+        orig = runner.make_copy(self.source, self.inputs, self.work, "orig")
+        inst = runner.make_copy(self.source, self.inputs, self.work, "inst")
+        self._build(orig, spec, "orig", original=True)
+        counting = RecorderConstants(True, COUNT_SEGMENTS, probe.launch or 0, 0, 1)
+        inject.write(plan, inst, counting)
+        self._build(inst, spec, "inst-counting", original=False)
+
+        timed = RunPlan(
+            calls=WARMUP + TIMED,
+            save_outputs=SAVED,
+            mark_calls=(WARMUP + 1, WARMUP + TIMED) if traced else None,
+        )
+        run1 = self._run(orig, spec, timed, "run1-orig", platform, traced, original=True)
+        count_plan = RunPlan(
+            calls=COUNT_CALLS,
+            record_call=COUNT_CALLS,
+            buffer_bytes=records.buffer_bytes(0, COUNT_SEGMENTS),
+        )
+        run2 = self._run(inst, spec, count_plan, "run2-count", platform, False, original=False)
+        final = _final_constants(run2[0], probe, platform)
+        inject.write(plan, inst, final)
+        (self.artifacts / "injected.diff").write_text(inject.diff(self.source, inst, plan))
+        self._build(inst, spec, "inst-final", original=False)
+
+        size = records.buffer_bytes(final.segment_log2, final.n_segments)
+        inst_timed = RunPlan(
+            calls=WARMUP + TIMED,
+            save_outputs=SAVED,
+            mark_calls=timed.mark_calls,
+            buffer_bytes=size,
+        )
+        run3 = self._run(inst, spec, inst_timed, "run3-inst", platform, traced, original=False)
+        inst_timed = RunPlan(calls=WARMUP + TIMED, mark_calls=timed.mark_calls, buffer_bytes=size)
+        run4 = self._run(inst, spec, inst_timed, "run4-inst", platform, traced, original=False)
+        run5 = self._run(orig, spec, timed, "run5-orig", platform, traced, original=True)
+        record = RunPlan(
+            calls=RECORD_CALL,
+            record_call=RECORD_CALL,
+            mark_calls=(RECORD_CALL, RECORD_CALL) if traced else None,
+            buffer_bytes=size,
+        )
+        run6 = self._run(inst, spec, record, "run6-record", platform, traced, original=False)
+
+        vendor = vendor_of(platform)
+        found = [
+            vendor.read_binaries(frontend.find_binaries(copy, _home(copy), probe.kernel))
+            for copy in (orig, inst)
+        ]
+        kernel = checks.compiled_kernel(found[0], found[1], plan, platform)
+        extra: list[Problem] = []
+        runs = [run1, run3, run4, run5]
+        if traced:
+            names = (kernel[0].name, kernel[1].name, kernel[1].name, kernel[0].name)
+            runs, extra = _with_kernel_times(runs, names, probe)
+
+        timelines = {
+            gpu: decode.read_timeline(p.directory / "records.bin", final, plan)
+            for gpu, p in run6[0].items()
+        }
+        evidence = checks.Evidence(
+            probe=probe,
+            plan=plan,
+            tolerance=spec.tolerance,
+            warmup=WARMUP,
+            original=(runs[0][0], runs[3][0]),
+            instrumented=(runs[1][0], runs[2][0]),
+            records=timelines,
+            platform=platform,
+            kernel=kernel,
+        )
+        results = [check(evidence) for check in checks.CHECKS]
+        problems = [p for r in results if not r.passed for p in r.problems] + extra
+        self.failed = tuple(
+            dict.fromkeys([r.check for r in results if not r.passed] + [p.check for p in extra])
+        )
+        code = _code(problems) if problems else ExitCode.PASS
+
+        ordered = [timelines[g] for g in sorted(timelines, key=int)]
+        shown = select(ordered, Selection(None, None))
+        try:
+            figure.write(
+                ordered,
+                probe,
+                run6[1],
+                shown,
+                self.artifacts / "overview.png",
+                sm_count=platform.compute_units,
+            )
+        except Exception as error:  # the numbers stand without the picture (review 21)
+            self.notices.append(f"the figure could not be drawn: {type(error).__name__}: {error}")
+        if code == ExitCode.PASS:  # only a passed call keeps the full records (UI 4.1)
+            for gpu, p in run6[0].items():
+                name = "records.bin" if len(timelines) == 1 else f"records-{gpu}.bin"
+                shutil.copy2(p.directory / "records.bin", self.artifacts / name)
+        summary = self._summary(
+            code,
+            probe,
+            spec,
+            plan,
+            platform,
+            final,
+            kernel,
+            evidence,
+            results,
+            extra,
+            timelines,
+            run6[1],
+            {1: run1, 2: run2, 3: run3, 4: run4, 5: run5, 6: run6},
+            shown,
+        )
+        (self.artifacts / "summary.json").write_text(json.dumps(summary, indent=1))
+        if problems:
+            nexts = [r.next for r in results if not r.passed and r.next]
+            if extra:
+                nexts.append(_LAUNCHES_NEXT)
+            _write_feedback(self.artifacts, problems, " ".join(dict.fromkeys(nexts)))
+        return code
+
+    # -- steps ---------------------------------------------------------------
+
+    def _build(self, copy: Path, spec: RunSpec, name: str, original: bool) -> None:
+        log = self.work / f"build-{name}.log"
+        status = runner.build(copy, spec, log)
+        self._keep(log, f"build-{name}.log")
+        if status == 0:
+            return
+        tail = _tail(log, 30)
+        if original:
+            missing = status == 127  # the command itself was not found (UI 3.2)
+            raise Rejected(
+                [
+                    Problem(
+                        check=Check.BUILD,
+                        what=f"the original copy does not build: run.json's build exited {status}",
+                        measured={"exit": status, "log_tail": tail},
+                        where="run.json:/build",
+                        action=Action.NONE if missing else Action.FIX_BUILD,
+                        who="user" if missing else "agent",
+                    )
+                ],
+                "Read the end of the build log and fix run.json's build; then call again.",
+            )
+        raise Rejected(
+            [
+                Problem(
+                    check=Check.BUILD,
+                    what=f"the instrumented copy does not build ({name}), the original does",
+                    measured={"exit": status, "log_tail": tail},
+                    where="injected.diff",
+                    action=Action.NONE,
+                    who="user",
+                )
+            ],
+            "Tell the user the instrumented copy does not build; injected.diff shows what "
+            "the tool inserted.",
+        )
+
+    def _run(
+        self,
+        copy: Path,
+        spec: RunSpec,
+        plan: RunPlan,
+        name: str,
+        platform: Platform,
+        traced: bool,
+        original: bool,
+    ) -> tuple[dict[str, checks.Process], CaptureData | None]:
+        """One run: its processes by GPU label, and the trace of it if it was traced."""
+        out_dir = self.work / "runs" / name
+        prefix = capture.command_prefix(platform, HardwareMode.OFF, True, out_dir) if traced else []
+        outcome = runner.run(copy, spec, plan, prefix, {}, out_dir)
+        self._keep(outcome.log, f"{name}.log")
+        if outcome.leaked:  # which files: the report is deleted, the rest may be kept
+            raw = set(capture.raw_files(out_dir))
+            own = [p for p in out_dir.rglob("*") if p.is_file() and p not in raw]
+            self.leaks[name] = (
+                runner.leaked(sorted(raw), os.environ),
+                runner.leaked(own, os.environ),
+            )
+        data = None
+        if traced and (out_dir / capture.RAW_DIR / capture.LAUNCH_FILE).exists():
+            data = capture.read(platform, out_dir)
+        errors = [p["error"] for p in outcome.processes if p.get("error")]
+        if outcome.timed_out or outcome.exit_code != 0 or not outcome.processes or errors:
+            raise _run_failed(name, outcome, errors, original)
+        by_ordinal = sorted(
+            outcome.processes, key=lambda p: ((p.get("device") or {}).get("ordinal", 0), p["pid"])
+        )
+        processes = {
+            str(i): checks.Process(out_dir / f"process-{p['pid']}", p)
+            for i, p in enumerate(by_ordinal)
+        }
+        return processes, data
+
+    def _keep(self, log: Path, name: str) -> None:
+        if log.exists():
+            (self.logs / name).write_text("\n".join(_tail(log, LOG_LINES)) + "\n")
+
+    def _summary(
+        self,
+        code,
+        probe,
+        spec,
+        plan,
+        platform,
+        final,
+        kernel,
+        evidence,
+        results,
+        extra,
+        timelines,
+        trace,
+        runs,
+        shown,
+    ) -> dict[str, Any]:
+        run6_processes = runs[6][0]
+        first = timelines[min(timelines, key=int)]
+        overhead = next(r for r in results if r.check == Check.OVERHEAD).summary
+        call = overhead.get("call_by_gpu") or overhead.get("by_gpu") or {}
+        worst_call = max(call.values(), key=lambda r: abs(r["overhead_pct"]), default=None)
+        time_part: dict[str, Any] = {"runs_each": 2 * TIMED}
+        if worst_call:
+            time_part["call_us"] = {
+                "orig_median": worst_call["orig_median_us"],
+                "inst_median": worst_call["inst_median_us"],
+                "orig_drift_pct": worst_call["orig_drift_pct"],
+            }
+        if overhead.get("basis") == "kernel":
+            row = max(overhead["by_gpu"].values(), key=lambda r: abs(r["overhead_pct"]))
+            time_part["kernel_us"] = {
+                "orig": row["orig_median_us"],
+                "inst": row["inst_median_us"],
+                "source": trace.source if trace else None,
+            }
+        time_part["overhead_pct"] = {
+            "kernel": overhead.get("overhead_pct") if overhead.get("basis") == "kernel" else None,
+            "call": overhead.get("call_overhead_pct"),
+            "basis": overhead.get("basis"),
+        }
+        per_gpu = []
+        for gpu in sorted(timelines, key=int):
+            row = {"gpu": int(gpu), **decode.summarize(timelines[gpu], plan, probe, trace)}
+            process = run6_processes.get(gpu)
+            row["device"] = process.result.get("device") if process else None
+            per_gpu.append(row)
+        check_part = {r.check.value: r.summary for r in results}
+        for p in extra:
+            check_part.setdefault("launches", {"pass": False, "problems": []})
+            check_part["launches"]["problems"].append(p.what)
+        cards, by_run, moved = _gpus_used({n: r[0] for n, r in runs.items()})
+        if moved:
+            self.notices.append(
+                "the runs did not all get the same GPUs (the lock in `wrap` chose them): the "
+                "overhead and the original's drift compare different physical GPUs; "
+                "env.gpus_by_run lists the GPUs of each run, in the order of their GPU labels"
+            )
+        self.notices += _leak_notices(self.leaks)
+        return {
+            "schema": 1,
+            "code": int(code),
+            "kernel": {
+                "name": probe.kernel,
+                "compiled": kernel[1].name,
+                "launch": probe.launch or 0,
+                "grid": list(first.grid),
+                "block": list(first.block),
+                "ctas_started": int(len(set(first.warps["cta"].tolist())))
+                if len(first.warps)
+                else 0,
+                "warps_per_cta": final.warps_per_cta,
+                "segment_records": 1 << final.segment_log2,
+            },
+            "env": {
+                "device": platform.name,
+                "sm_count": platform.compute_units,
+                "gpus_used": cards,
+                "gpus_by_run": by_run,
+                "weaveprof": getattr(weaveprof, "__version__", None),
+                "hardware": self.hardware.value,
+                "collector": trace.source if trace else None,
+                "wrap": list(spec.wrap),
+            },
+            "time": time_part,
+            "per_gpu": per_gpu,
+            "checks": check_part,
+            "flags": [],
+            "not_done": list(NOT_DONE),
+            "notices": self.notices,
+            "inputs": {
+                "probe_sha256": _sha256(self.inputs / probe_format.FILE_NAME),
+                "run_sha256": _sha256(self.inputs / run_format.FILE_NAME),
+                "sources": dict(probe.sources),
+            },
+            "shown_in_figure": {"sm": list(shown.sms or ()), "cta": list(shown.ctas or ())},
+            "files": {"host": socket.gethostname(), "dir": str(self.artifacts)},
+        }
+
+
+def _gpus_used(
+    runs: dict[int, dict[str, checks.Process]],
+) -> tuple[list[dict], dict[str, list[str | None]], bool]:
+    """Each physical GPU any run used, once (UUID, PCI bus; no ordinal: that is the
+    run's own numbering); per run, its GPUs' buses in the order of the GPU labels; and
+    whether the runs did not all get the same GPUs. A lock in `wrap` may give each run
+    other GPUs: labels go by the order a run saw its GPUs in (review 21)."""
+    cards: dict[str, dict[str, Any]] = {}
+    by_run: dict[str, list[str | None]] = {}
+    sets = set()
+    for number, processes in sorted(runs.items()):
+        mine = []
+        for label in sorted(processes, key=int):
+            device = processes[label].result.get("device") or {}
+            key = str(device.get("uuid") or device.get("pci_bus") or f"label {label}")
+            cards.setdefault(key, {"uuid": device.get("uuid"), "pci_bus": device.get("pci_bus")})
+            mine.append(device.get("pci_bus") or device.get("uuid"))
+        by_run[str(number)] = mine
+        sets.add(tuple(mine))
+    return sorted(cards.values(), key=lambda c: str(c["pci_bus"])), by_run, len(sets) > 1
+
+
+def _leak_notices(leaks: dict[str, tuple[tuple[str, ...], tuple[str, ...]]]) -> list[str]:
+    """One sentence per source, names only (appendix 52). The collector's report is
+    deleted with the working directory; what of a run's own files is kept in the
+    artifacts is masked and reported in feedback.json (`_keep_secrets_out`)."""
+    found = []
+    report = {run: names for run, (names, _) in leaks.items() if names}
+    if report:
+        names = sorted({n for ns in report.values() for n in ns})
+        found.append(
+            f"the collector's report of {', '.join(report)} held the values of {names}: it "
+            "records the environments of the same user's other processes on this machine "
+            "(appendix 52); the reports are deleted and nothing of them is kept. Not finding a "
+            "name does not mean a report held no secret: only the tool's own values are known"
+        )
+    own = {run: names for run, (_, names) in leaks.items() if names}
+    if own:
+        names = sorted({n for ns in own.values() for n in ns})
+        found.append(
+            f"the values of {names} turned up in what the program or wrap wrote itself in "
+            f"{', '.join(own)} (log, results): those files stay in the working directory, "
+            "which is deleted; copies kept here are masked (feedback.json)"
+        )
+    return found
+
+
+def _keep_secrets_out(artifacts: Path, code: ExitCode) -> ExitCode:
+    """No secret value stays in the artifact directory (review 21; initial intent 25).
+    Every file kept there is searched for the values of the tool's secret-like variables;
+    a value is replaced by its name in brackets (a file that is not text is deleted),
+    and feedback.json says which names in which files, `who: user`: what printed them
+    is the program or `wrap`, and the user decides about it."""
+    changed = runner.mask(sorted(p for p in artifacts.rglob("*") if p.is_file()), os.environ)
+    if not changed:
+        return code
+    names = sorted({n for ns in changed.values() for n in ns})
+    files = sorted(str(p.relative_to(artifacts)) for p in changed)
+    problem = Problem(
+        check=Check.ENVIRONMENT,
+        what=f"values of the tool's secret-like variables {names} turned up in what this call "
+        f"keeps ({', '.join(files)}): replaced by the names there",
+        measured={"names": names, "files": files},
+        action=Action.NONE,
+        who="user",
+    )
+    feedback_file = artifacts / "feedback.json"
+    problems: list[Problem] = [problem]
+    then = (
+        "Tell the user that the program (or wrap) printed the values of these variables; the "
+        "copies kept here have them replaced. Nothing else needs to change for the measurement."
+    )
+    if feedback_file.exists():
+        earlier = Feedback.model_validate_json(feedback_file.read_text())
+        problems = [*earlier.problems, problem]
+        then = f"{earlier.next} {then}"
+    new_code = code if code == ExitCode.INTERNAL else _code(problems)
+    feedback = Feedback(code=new_code, problems=tuple(problems), next=then)
+    feedback_file.write_text(feedback.model_dump_json(by_alias=True, indent=1, exclude_none=True))
+    summary_file = artifacts / "summary.json"
+    if summary_file.exists():
+        summary = json.loads(summary_file.read_text())
+        summary["code"] = int(new_code)
+        summary_file.write_text(json.dumps(summary, indent=1))
+    return new_code
+
+
+_LAUNCHES_NEXT = (
+    "The profiled kernel's launches in the trace do not fit the traced calls; read the "
+    "problems: fix probe.json's launch if asked, otherwise tell the user."
+)
+
+
+def _final_constants(
+    counted: dict[str, checks.Process], probe: ProbeSpec, platform: Platform
+) -> RecorderConstants:
+    """The final build's constants from the counting run (UI 1.5): one segment per
+    warp of the launch, each holding the most a warp wrote plus a quarter."""
+    most, segments, warps_per_cta, per_call = 0, 0, 0, 0
+    for p in counted.values():
+        buffer = records.split((p.directory / "records.bin").read_bytes(), 0, COUNT_SEGMENTS)
+        if not any(buffer.grid):
+            continue
+        threads = math.prod(buffer.block)
+        warps = math.ceil(threads / platform.warp_size)
+        warps_per_cta = max(warps_per_cta, warps)
+        segments = max(segments, math.prod(buffer.grid) * warps)
+        most = max(most, int(buffer.count.max()))
+        per_call = max(per_call, int(buffer.launches.max()))
+    if not segments:
+        raise Rejected(
+            [
+                Problem(
+                    check=Check.RECORDS,
+                    what="in the counting run no warp of the profiled launch opened its records",
+                    measured={"processes": len(counted)},
+                    where="probe.json:/kernel",
+                    action=Action.NONE,
+                    who="agent",
+                )
+            ],
+            "Check that `call` launches the kernel probe.json names (and `entry`, if "
+            "written, is in it), then call again.",
+        )
+    _, launch_problems = checks.launches_per_call({0: per_call}, 1, probe.launch)
+    inputs = [p for p in launch_problems if p.check == Check.INPUT]
+    if inputs:
+        raise Rejected(inputs, "Write probe.json's launch, then call again.")
+    need = math.ceil(most * HEADROOM) + 1
+    log2 = max(3, math.ceil(math.log2(need)))
+    return RecorderConstants(False, segments, probe.launch or 0, log2, warps_per_cta)
+
+
+def _with_kernel_times(runs, names, probe: ProbeSpec):
+    """Each process with its profiled kernel's durations from the run's trace; the
+    problems when the launches do not fit the traced calls (then no durations)."""
+    out, problems = [], []
+    for (processes, data), name in zip(runs, names, strict=True):
+        if data is None:
+            out.append((processes, data))
+            continue
+        pids = {int(p.result["pid"]): gpu for gpu, p in processes.items()}
+        durations = capture.profiled_launches(data, name, list(pids))
+        _, found = checks.launches_per_call(
+            {pid: len(d) for pid, d in durations.items()}, TIMED, probe.launch
+        )
+        problems += found
+        if found:
+            out.append((processes, data))
+            continue
+        launch = probe.launch or 0
+        per_call = {pid: len(d) // TIMED for pid, d in durations.items()}
+        timed = {
+            gpu: _replace(processes[gpu], durations[pid][launch :: per_call[pid]])
+            for pid, gpu in pids.items()
+        }
+        out.append((timed, data))
+    unique = list({(p.what, json.dumps(p.measured, sort_keys=True)): p for p in problems}.values())
+    return out, unique
+
+
+def _replace(process: checks.Process, kernel_ns) -> checks.Process:
+    return checks.Process(process.directory, process.result, kernel_ns)
+
+
+def _run_failed(name: str, outcome, errors: Sequence[str], original: bool) -> Rejected:
+    if outcome.timed_out:
+        what = f"{name} ran longer than run.json's timeout_s and was stopped"
+    elif not outcome.started:
+        what = f"{name}: the program never started (`wrap` ended first, exit {outcome.exit_code})"
+    elif errors:
+        what = f"{name}: the program reported an error: {errors[0][-300:]}"
+    elif not outcome.processes:
+        what = f"{name}: no process called wp.run (exit {outcome.exit_code})"
+    else:
+        what = f"{name} exited {outcome.exit_code}"
+    problem = Problem(
+        check=Check.BUILD,
+        what=what,
+        measured={"exit": outcome.exit_code, "log_tail": _tail(outcome.log, 30)},
+        where="run.json:/run" if original else None,
+        action=Action.FIX_RUN if original else Action.NONE,
+        who="agent" if original else "user",
+    )
+    then = (
+        "Read the end of the run log; fix run.json or run_once.py, then call again."
+        if original
+        else "Tell the user the instrumented build fails to run while the original runs."
+    )
+    return Rejected([problem], then)
+
+
+def _stop(check: Check, what: str) -> Rejected:
+    problem = Problem(check=check, what=what, action=Action.NONE, who="user")
+    return Rejected([problem], "Tell the user; changing the input will not help.")
+
+
+def _code(problems: Sequence[Problem]) -> ExitCode:
+    """1 when every problem is the agent's to fix, otherwise 2 (UI 3.2)."""
+    return ExitCode.AGENT_CAN_FIX if all(p.who == "agent" for p in problems) else ExitCode.STOP
+
+
+def _write_feedback(artifacts: Path | None, problems, next_: str) -> ExitCode:
+    code = _code(problems)
+    if artifacts is not None:
+        feedback = Feedback(code=code, problems=tuple(problems), next=next_ or "Read the problems.")
+        (artifacts / "feedback.json").write_text(
+            feedback.model_dump_json(by_alias=True, indent=1, exclude_none=True)
+        )
+    return code
+
+
+def _result(code: ExitCode, host: str, artifacts: Path, failed: Sequence[Check]) -> ProfileResult:
+    feedback = (artifacts / "feedback.json").exists()
+    who = None
+    if code != ExitCode.PASS:
+        who = "agent" if code == ExitCode.AGENT_CAN_FIX else "user"
+    return ProfileResult(
+        code=code,
+        who=who,
+        host=host,
+        out=str(artifacts),
+        failed=tuple(failed),
+        flagged=0,
+        read="feedback.json" if feedback and code != ExitCode.PASS else "summary.json",
+        files=_files(artifacts),
+    )
+
+
+def _artifact_dir(input_dir: Path, out_dir: Path | None) -> Path:
+    """`out_dir`, or a new one under the default run directory named after the kernel."""
+    named = _name_of(input_dir)
+    if out_dir is not None:
+        out = Path(out_dir)
+        if not out.exists():
+            return runner.private_dir(out)
+        if not any(out.iterdir()):  # the caller's: used as it is, its permissions kept
+            return out
+        return runner.private_dir(out / named)  # not empty: a new directory inside it
+    return runner.private_dir(DEFAULT_RUNS / named)
+
+
+def _name_of(input_dir: Path) -> str:
+    """`<kernel>-<MMDD-HHMM>-<4 hex>`, the kernel as probe.json names it if it can be read."""
+    try:
+        kernel = str(json.loads((Path(input_dir) / probe_format.FILE_NAME).read_text())["kernel"])
+    except (OSError, ValueError, KeyError, TypeError):
+        kernel = "profile"
+    kernel = "".join(c for c in kernel if c.isalnum() or c == "_")[:40] or "profile"
+    stamp = datetime.now().strftime("%m%d-%H%M")
+    suffix = hashlib.sha256(f"{time.time_ns()}{os.getpid()}".encode()).hexdigest()[:4]
+    return f"{kernel}-{stamp}-{suffix}"
+
+
+def _platform() -> Platform:
+    """The one device description there is. Telling devices apart is doctor's, not done
+    yet: with several descriptions the call stops."""
+    names = known()
+    if len(names) != 1:
+        raise _stop(
+            Check.ENVIRONMENT,
+            f"device descriptions {list(names)}: telling which one this machine has is not "
+            "implemented yet",
+        )
+    return load_platform(names[0])
+
+
+def _home(copy: Path) -> Path:
+    return copy.parent / f"home-{copy.name}"
+
+
+def _files(artifacts: Path) -> dict[str, int]:
+    return {
+        str(p.relative_to(artifacts)): p.stat().st_size
+        for p in sorted(artifacts.rglob("*"))
+        if p.is_file()
+    }
+
+
+def _tail(log: Path, lines: int) -> list[str]:
+    if not log.exists():
+        return []
+    with log.open("rb") as f:
+        f.seek(0, os.SEEK_END)
+        f.seek(max(0, f.tell() - 256 * 1024))
+        text = f.read().decode("utf-8", errors="replace")
+    return text.splitlines()[-lines:]
+
+
+def _sha256(path: Path) -> str | None:
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None

@@ -13,13 +13,10 @@ from weaveprof import cli
 from weaveprof.formats.vocab import ExitCode
 
 COMMANDS = [
-    ["profile", "src", "input", "--hardware", "off"],
-    ["profile", "src", "input", "--hardware", "sudo", "--out", "out"],
     ["doctor"],
     ["verify", "out"],
     ["trace", "out", "--sm", "3,17"],
     ["trace", "out", "--cta", "4", "--gpu", "1", "--out", "t.gz"],
-    ["clean"],
     ["mcp"],
     ["install", "--agent", "claude-code"],
     ["install", "--agent", "qwen", "--system"],

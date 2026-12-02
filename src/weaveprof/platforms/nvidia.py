@@ -25,7 +25,7 @@ from pathlib import Path
 
 import numpy as np
 
-from weaveprof.formats.records import TAG_CLOSE, TAG_OPEN
+from weaveprof.formats.records import TAG_CLOCK, TAG_CLOSE, TAG_OPEN
 from weaveprof.formats.vocab import HardwareMode
 from weaveprof.model import CaptureData, Instance
 from weaveprof.platforms.base import Platform
@@ -114,6 +114,7 @@ _PROBE_STORE = re.compile(r"^STG\.E\.EF\.128\s.*,\s*R(\d+)$")
 # those only the anchors' own tags are kept, so that the user's stores add nothing.
 _ANCHOR_STORE = re.compile(r"^ST\.E\.128\s.*,\s*R(\d+)$")
 _ANCHOR_TAGS = (TAG_OPEN, TAG_CLOSE)
+_PAIR_GAP = 4  # instructions from an anchor's store to its clock record's, at most
 _LOOKBACK = 32  # instructions searched back from a probe's store for its tag
 _INSTRUCTION = re.compile(r"^\s*/\*[0-9a-f]{4,}\*/\s*(.*?)\s*;\s*(?:/\*[^*]*\*/)?\s*$")
 _PREDICATE = re.compile(r"^@!?U?P\w+\s+")
@@ -163,31 +164,50 @@ def _resources(text: str) -> dict[tuple[str | None, str], tuple[int, int]]:
 
 def _tags(body: list[str]) -> frozenset[int]:
     """The literal each probe store writes as its tag, and the entry and exit anchors'
-    tags; a store whose tag register was last written by anything else is left out."""
+    tags; a store whose tag register was last written by anything else is left out.
+
+    An anchor is two plain stores, the second the clock record's (TAG_CLOCK): only
+    the pair counts, since a lone plain store of 0x40000000 is just as likely a
+    user's 2.0f (review 20)."""
     tags = set()
+    plain: list[tuple[int, int | None]] = []  # (index, tag) of each plain 16-byte store
     for i, text in enumerate(body):
-        anchor = None if (store := _PROBE_STORE.match(text)) else _ANCHOR_STORE.match(text)
-        if not (store or anchor):
-            continue
-        store = store or anchor
-        register = f"R{int(store.group(1)) + 2}"
-        literal = re.compile(
-            rf"^(?:IMAD\.MOV\.U32|MOV32I|MOV)\s+{register},\s*(?:RZ,\s*RZ,\s*)?(-?0x[0-9a-f]+)$"
-        )
-        for before in reversed(body[max(0, i - _LOOKBACK) : i]):
-            if m := literal.match(before):
-                tag = int(m.group(1), 16) & 0xFFFF_FFFF
-                if not anchor or tag in _ANCHOR_TAGS:
-                    tags.add(tag)
-                break
-            operands = before.split(None, 1)
-            if (
-                len(operands) == 2
-                and not before.startswith("ST")
-                and operands[1].startswith(f"{register},")
-            ):
-                break  # written by something else
+        if store := _PROBE_STORE.match(text):
+            tag = _literal(body, i, f"R{int(store.group(1)) + 2}")
+            if tag is not None:
+                tags.add(tag)
+        elif store := _ANCHOR_STORE.match(text):
+            plain.append((i, _literal(body, i, f"R{int(store.group(1)) + 2}")))
+    for (i, tag), (j, then) in zip(plain, plain[1:], strict=False):
+        if tag in _ANCHOR_TAGS and then == TAG_CLOCK and j - i <= _PAIR_GAP:
+            tags.add(tag)
     return frozenset(tags)
+
+
+def _literal(body: list[str], end: int, register: str, depth: int = 0) -> int | None:
+    """The literal last put in `register` before instruction `end`, also through one copy
+    from a uniform register (`MOV Rk, URj` after `UMOV URj, literal`); None if it was
+    last written by anything else, or not within the lookback."""
+    put = re.compile(
+        rf"^(?:IMAD\.MOV\.U32|MOV32I|MOV|UMOV)\s+{register},\s*(?:RZ,\s*RZ,\s*)?(-?0x[0-9a-f]+)$"
+    )
+    copied = re.compile(
+        rf"^(?:IMAD\.MOV\.U32|IMAD\.U32|MOV)\s+{register},\s*(?:RZ,\s*RZ,\s*)?(UR\d+)$"
+    )
+    for k in range(end - 1, max(-1, end - 1 - _LOOKBACK), -1):
+        before = body[k]
+        if m := put.match(before):
+            return int(m.group(1), 16) & 0xFFFF_FFFF
+        if (m := copied.match(before)) and depth == 0:
+            return _literal(body, k, m.group(1), depth + 1)
+        operands = before.split(None, 1)
+        if (
+            len(operands) == 2
+            and not before.startswith("ST")
+            and operands[1].startswith(f"{register},")
+        ):
+            return None  # written by something else
+    return None
 
 
 def _nsys() -> str:

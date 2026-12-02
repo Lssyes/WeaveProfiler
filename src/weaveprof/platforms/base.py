@@ -42,6 +42,7 @@ class Platform(Strict):
     vendor: str  # selects the Vendor implementation
     archs: tuple[str, ...]  # architectures of compiled code this device runs, the best first
     warp_size: int
+    compute_units: int  # how many the device has (SMs): the figure shows the ones that ran nothing
     # Instructions whose number the instrumented build must not change (Spec 4.4
     # structure): matrix operations and asynchronous copies, as the vendor's
     # disassembly names them, without modifiers.

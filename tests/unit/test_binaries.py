@@ -141,10 +141,42 @@ def test_the_entry_and_exit_anchors_tags_are_read_from_their_plain_stores():
         "ST.E.128 desc[UR18][R2.64+0x10], R20",
         "IMAD.MOV.U32 R14, RZ, RZ, 0x8000000",
         "ST.E.128 desc[UR18][R4.64], R12",
+        "IMAD.MOV.U32 R18, RZ, RZ, 0x10000000",
+        "ST.E.128 desc[UR18][R4.64+0x10], R16",
         "MOV R30, 0x7",
         "ST.E.128 desc[UR4][R8.64], R28",  # the user's: not the recorder's tag
     ]
     assert nvidia._tags(body) == frozenset({records.TAG_OPEN, records.TAG_CLOSE})
+
+
+def test_a_users_store_of_2_0f_is_not_an_entry_anchor():
+    """0x40000000 is 2.0f: alone, without the clock record's store right after it,
+    a plain store of it is not the recorder's (review 20)."""
+    body = [
+        "IMAD.MOV.U32 R18, RZ, RZ, 0x40000000",
+        "ST.E.128 desc[UR4][R10.64], R16",
+        "FADD R1, R1, R2",
+        "MOV R30, 0x7",
+        "ST.E.128 desc[UR4][R8.64], R28",
+    ]
+    assert nvidia._tags(body) == frozenset()
+
+
+def test_a_tag_copied_from_a_uniform_register_is_read():
+    """On H20 the compiler sometimes puts the literal in a uniform register first
+    (UMOV UR15, 0x10000000; example 48)."""
+    body = [
+        "UMOV UR15, 0x40000000",
+        "UMOV UR16, 0x10000000",
+        "MOV R18, UR15",
+        "IMAD.U32 R22, RZ, RZ, UR16",
+        "ST.E.128 desc[UR18][R10.64], R16",
+        "ST.E.128 desc[UR18][R2.64+0x10], R20",
+        "UMOV UR5, 0x3",
+        "IMAD.MOV.U32 R6, RZ, RZ, UR5",
+        "STG.E.EF.128 desc[UR38][R8.64], R4",
+    ]
+    assert nvidia._tags(body) == frozenset({records.TAG_OPEN, 0x3})
 
 
 def test_the_compiled_files_that_name_the_kernel_are_found(tmp_path):

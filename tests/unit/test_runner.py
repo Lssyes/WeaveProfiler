@@ -440,3 +440,16 @@ def test_a_runs_directory_outside_the_working_directory_is_refused(copy, tmp_pat
     with pytest.raises(ValueError, match="not inside the working directory"):
         runner.run(copy, spec(), RunPlan(calls=1), [], {}, tmp_path / "artifacts" / "r1")
     assert not (tmp_path / "artifacts").exists()
+
+
+def test_mask_replaces_values_by_names_and_deletes_a_picture_that_holds_one(tmp_path):
+    """Review 21: what a call keeps holds no secret value."""
+    log, picture, saved = tmp_path / "run.log", tmp_path / "overview.png", tmp_path / "x.4.bin"
+    value = "v4lue-of-a-t0ken-123"
+    log.write_text(f"token {value} and again {value}\n")
+    picture.write_bytes(b"\x89PNG" + value.encode())
+    saved.write_bytes(value.encode())  # saved outputs are not read
+    changed = runner.mask([log, picture, saved], {"A_TOKEN": value, "PATH": "/usr/bin:/bin"})
+    assert changed == {log: ("A_TOKEN",), picture: ("A_TOKEN",)}
+    assert log.read_text() == "token [A_TOKEN removed] and again [A_TOKEN removed]\n"
+    assert not picture.exists() and saved.exists()
