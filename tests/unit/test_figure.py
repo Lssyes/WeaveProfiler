@@ -6,6 +6,7 @@ import pytest
 from tests.unit.test_decode import A_, B_, PLAN, PROBE, A, B, make, two_warps
 from weaveprof import decode, export
 from weaveprof.export import Selection, figure
+from weaveprof.model import CaptureData
 
 
 def five_ctas():
@@ -144,3 +145,11 @@ def test_no_grey_among_the_region_colours():
     colours = figure._colours(38)
     assert len(set(colours)) == 38
     assert all(not (abs(r - g) < 0.02 and abs(g - b) < 0.02) for r, g, b in colours)
+
+
+def test_a_kernel_trace_alone_is_not_said_to_hold_hardware_curves():
+    """The pipeline hands the figure the trace (kernel windows only): that is not
+    hardware curves collected (seen on H20, PR 12b)."""
+    trace = CaptureData("nsys cuda trace", "0", np.zeros(0), (), ())
+    assert figure.header(trace, [])[0] == "hardware curves: not collected in this run"
+    assert figure.header(None, ["n"]) == ["hardware curves: not collected in this run", "note: n"]
