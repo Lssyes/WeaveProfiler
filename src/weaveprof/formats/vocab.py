@@ -40,6 +40,8 @@ class Check(str, Enum):
     OUTPUT = "output"
     RECORDS = "records"
     OVERHEAD = "overhead"
+    STRUCTURE = "structure"
+    OCCUPANCY = "occupancy"
 
 
 class Action(str, Enum):

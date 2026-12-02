@@ -108,3 +108,17 @@ class Timeline:
     grid: tuple[int, int, int]
     block: tuple[int, int, int]
     n_segments: int
+
+
+@dataclass(frozen=True)
+class Instance:
+    """One compiled kernel function in one built file (Spec 4.4 structure and
+    occupancy; UI 2.4 item 9). A template kernel has one per set of arguments."""
+
+    file: Path
+    name: str  # the full name the compiled file and the collector's trace use
+    arch: str | None  # the architecture this code is for; None if the file does not say
+    registers: int  # per thread
+    shared: int  # static shared memory per CTA, in bytes; what the launch adds is not in it
+    instructions: dict[str, int]  # how many of each instruction, by mnemonic without modifiers
+    probes: frozenset[int]  # the tags its probes store (empty in a build without probes)

@@ -43,7 +43,7 @@ def fake_nsys(tmp_path, monkeypatch):
 def test_the_launcher_is_the_engines_python_in_isolated_mode():
     prefix = capture.command_prefix(H20, HardwareMode.OFF, True, Path("/tmp/run1"))
     assert prefix[:3] == [sys.executable, "-I", "-c"] and prefix[-1] == "--"
-    assert json.loads(prefix[prefix.index("--platform") + 1]) == {"name": "H20", "vendor": "nvidia"}
+    assert type(H20).model_validate_json(prefix[prefix.index("--platform") + 1]) == H20
     # the raw collection is in the run's out_dir, where the search for secrets looks
     assert "--trace-only" in prefix and prefix[prefix.index("--raw") + 1] == "/tmp/run1/raw"
 
