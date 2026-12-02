@@ -28,6 +28,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -148,6 +149,8 @@ class Nvidia:
                 ],
                 check=True,
                 capture_output=True,
+                # As the caller, nsys must not create /tmp/nvidia: a raised one writes there.
+                env={**os.environ, "TMPDIR": str(raw_dir)},
             )
         kernels, names, mangled = _kernels(database)
         hardware = _hardware(database, platform, devices) if devices else None
@@ -160,9 +163,13 @@ class Nvidia:
         if mode == HardwareMode.OFF:
             return True, f"nsys at {found}"
         if mode == HardwareMode.DIRECT:
-            listed = subprocess.run(
-                [found, "profile", "--gpu-metrics-devices=help"], capture_output=True, text=True
-            )
+            with tempfile.TemporaryDirectory(prefix="weaveprof-") as temp:  # not /tmp/nvidia
+                listed = subprocess.run(
+                    [found, "profile", "--gpu-metrics-devices=help"],
+                    capture_output=True,
+                    text=True,
+                    env={**os.environ, "TMPDIR": temp},
+                )
             if "Insufficient privilege" in listed.stdout + listed.stderr:
                 return False, (
                     "this user may not read the GPU performance counters (ERR_NVGPUCTRPERM): "
@@ -320,65 +327,147 @@ def _literal(body: list[str], end: int, register: str, depth: int = 0) -> int | 
 
 def _trusted_nsys(platform: Platform) -> tuple[str, list[str]]:
     """The nsys sudo may run: the one the device description names (never the first on
-    PATH: H20's CUDA toolkit has its own), when nothing it is or loads can be changed by
-    the caller, whose program runs at the same time (`_trust`; user's decision 29). Returns
-    its real path and the places on its way that root does not own, to be said."""
+    PATH: H20's CUDA toolkit has its own), when nothing it is or loads, nor the temporary
+    directory a raised nsys writes into (root's TMPDIR is cleared by sudo: /tmp/nvidia),
+    can be changed by the caller, whose program runs at the same time (`_Trust`; user's
+    decision 29, review 23 recheck). Returns its real path and the places on its way that
+    root does not own, to be said."""
     if not platform.sudo_collector:
         raise FileNotFoundError(f"the description of {platform.name} names no collector for sudo")
     given = Path(platform.sudo_collector)
     if not given.is_file():
         raise FileNotFoundError(f"{given} is not there")
-    real = Path(os.path.realpath(given))
-    return str(real), _trust(real, os.getuid(), _caller_groups(os.getuid()))
+    uid = os.getuid()
+    trust = _Trust(uid, _caller_groups(uid))
+    real = trust.collector(given)
+    for temp in SUDO_TEMP:
+        if os.path.lexists(temp):
+            trust.inside(Path(temp))
+    return str(real), sorted(trust.not_root.values())
 
 
-def _trust(real: Path, uid: int, groups: set[int]) -> list[str]:
-    """Check what a raised nsys would run or load: the real file, every directory from it
-    up to /, and the whole installation (the version's directory), a link in it by what
-    it leads to and that place's directories. Refused (PermissionError) when any of them
-    is the caller's (it could make it writable again), anyone may write it, or a group of
-    the caller's may. Not refused, but returned: the ones root does not own."""
-    not_root: dict[str, str] = {}
-    seen: set[Path] = set()
+# Where a raised nsys keeps its temporary files: sudo clears TMPDIR (H20, S0: env_reset).
+SUDO_TEMP = ("/tmp/nvidia", "/tmp/nvidia/nsight_systems")
 
-    def check(p: Path) -> None:
-        if p in seen:
+
+class _Trust:
+    """What a raised nsys runs, loads or writes into must be out of the caller's reach:
+    not the caller's (it could make it writable again), not writable by the caller
+    (`os.access`, so ACLs count too), not writable by anyone, not writable by a group of
+    the caller's. Paths are followed component by component, as the kernel does: every
+    directory passed and every link on the way (each hop) are checked; a link that leads
+    nowhere is checked up to the nearest place that exists (the caller could create it).
+    Directories above the installation may be sticky and writable by anyone (/tmp: no one
+    can rename or remove an entry not theirs); inside it, nothing may. Places root does not
+    own are allowed and kept in `not_root`, to be said."""
+
+    def __init__(self, uid: int, groups: set[int], writable=None) -> None:
+        self.uid, self.groups = uid, groups
+        # Whether the caller may write a place: the kernel's answer for this process (the
+        # caller), ACLs included; tests that stand for another caller give their own.
+        self.writable = writable or (lambda p: os.access(p, os.W_OK))
+        self.install: Path | None = None
+        self.not_root: dict[str, str] = {}
+        self.seen: set[tuple[Path, bool]] = set()
+
+    def collector(self, given: Path) -> Path:
+        """Check the collector's file and everything on its way, then its installation."""
+        real = self.resolve(given)
+        if real is None or not real.is_file():
+            raise FileNotFoundError(f"{given} does not lead to a file")
+        self.install = _install_root(real)
+        self.inside(self.install)
+        return real
+
+    def inside(self, top: Path) -> None:
+        """`top` and everything under it, as places nothing may be writable; a link by
+        where it leads, walked into when that is a directory outside the installation."""
+        top = self.resolve(top) or top
+        if not top.exists():
             return
-        seen.add(p)
-        st = p.stat()  # through a link: what it leads to is what gets loaded
-        where = f"{p} uid={st.st_uid} gid={st.st_gid} mode={oct(st.st_mode & 0o777)[2:]}"
-        if st.st_uid == uid:
+        self.check(top, above=False)
+        if not top.is_dir():
+            return
+        for root, dirs, files in os.walk(top):
+            for name in dirs + files:
+                p = Path(root) / name
+                if p.is_symlink():
+                    target = self.resolve(p)
+                    if target is not None and target.exists():
+                        self.check(target, above=False)
+                        outside = self.install is None or not target.is_relative_to(self.install)
+                        if target.is_dir() and outside and (target, True) not in self.seen:
+                            self.seen.add((target, True))
+                            self.inside(target)
+                else:
+                    self.check(p, above=False)
+
+    def resolve(self, path: Path) -> Path | None:
+        """Follow `path` from / one component at a time, checking each directory passed and
+        each link's directory; the place it leads to (it may not exist), or None for a loop."""
+        todo = list(Path(os.path.abspath(path)).parts[1:])
+        current, hops = Path("/"), 0
+        self.check(current, above=True)
+        while todo:
+            name = todo.pop(0)
+            if name in ("", "."):
+                continue
+            if name == "..":
+                current = current.parent
+                continue
+            following = current / name
+            if not os.path.lexists(following):
+                return Path(following, *todo)  # nothing further exists: checked up to here
+            if following.is_symlink():
+                hops += 1
+                if hops > 40:
+                    raise PermissionError(f"{path}: too many links on the way")
+                target = Path(os.readlink(following))
+                if target.is_absolute():
+                    current = Path("/")
+                todo = [*target.parts[1 if target.is_absolute() else 0 :], *todo]
+                continue
+            self.check(following, above=bool(todo))
+            current = following
+        return current
+
+    def check(self, p: Path, above: bool) -> None:
+        if (p, above) in self.seen:
+            return
+        self.seen.add((p, above))
+        st = p.lstat()
+        where = f"{p} uid={st.st_uid} gid={st.st_gid} mode={oct(st.st_mode & 0o7777)[2:]}"
+        if st.st_uid == self.uid:
             raise PermissionError(f"{where}: the caller owns it, nsys is not run under sudo")
-        # A sticky directory (/tmp) lets no one rename or remove an entry not theirs; the
-        # entry under it is checked on its own.
         sticky = stat.S_ISDIR(st.st_mode) and st.st_mode & stat.S_ISVTX
-        if st.st_mode & 0o002 and not sticky:
-            raise PermissionError(f"{where}: anyone may write it, nsys is not run under sudo")
-        if st.st_mode & 0o020 and st.st_gid in groups:
+        excepted = above and sticky and not (self.install and p.is_relative_to(self.install))
+        if not excepted:
+            if self.writable(p):
+                raise PermissionError(f"{where}: the caller may write it (bits or an ACL)")
+            if st.st_mode & 0o002:
+                raise PermissionError(f"{where}: anyone may write it, nsys is not run under sudo")
+        if st.st_mode & 0o020 and st.st_gid in self.groups:
             raise PermissionError(f"{where}: a group of the caller's may write it")
         if st.st_uid != 0:
-            not_root[str(p)] = where
+            self.not_root[str(p)] = where
 
-    for p in [real, *real.parents]:
-        check(p)
-    for root, dirs, files in os.walk(_install_root(real)):
-        for name in dirs + files:
-            p = Path(root) / name
-            target = Path(os.path.realpath(p))
-            if not target.exists():
-                continue  # a dangling link: nothing to run or load
-            for q in [target, *target.parents]:
-                check(q)
-    return sorted(not_root.values())
+
+def _trust(real: Path, uid: int, groups: set[int], writable=None) -> list[str]:
+    """The checks of `_Trust` on a collector's file and its installation; the places root
+    does not own (for tests and the summary)."""
+    trust = _Trust(uid, groups, writable)
+    trust.collector(real)
+    return sorted(trust.not_root.values())
 
 
 def _caller_groups(uid: int) -> set[int]:
-    """The caller's groups as the system lists them for its name (not $USER); where that
-    list is not to be had (not Linux), the process's own."""
+    """The caller's groups: the system's list for its name (not $USER), with the groups the
+    process carries (sg, newgrp may add some) and its real and effective gid."""
+    found = set(os.getgroups()) | {os.getgid(), os.getegid()}
     if sys.platform.startswith("linux"):
         entry = pwd.getpwuid(uid)
-        return set(os.getgrouplist(entry.pw_name, entry.pw_gid))
-    return set(os.getgroups()) | {os.getgid()}
+        found |= set(os.getgrouplist(entry.pw_name, entry.pw_gid))
+    return found
 
 
 def _install_root(path: Path) -> Path:

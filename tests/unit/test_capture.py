@@ -214,43 +214,118 @@ def test_the_sudo_mode_runs_only_the_nsys_the_description_names(tools):
     assert facts["collector"] == H20.sudo_collector and "not there" in facts["refused"]
 
 
-def test_what_a_raised_nsys_runs_must_be_out_of_the_callers_reach(tmp_path):
-    """User's decision 29: nothing on nsys's way, nor in its installation (a link there by
-    what it leads to), may be the caller's, writable by anyone, or writable by a group of
-    the caller's. Writable by a group the caller is not in passes, and is said when root
-    does not own it. Here the test's own files stand for root's: the caller is someone else."""
-    from weaveprof.platforms.nvidia import _trust
-
-    me, gid = os.getuid(), os.getgid()
-    other = me + 1  # the caller, in these cases
+def _install(tmp_path):
+    """A stand-in installation: version/target-linux-x64/nsys and version/host-linux-x64/lib.so,
+    755 throughout. The test's own files stand for root's: the caller is someone else."""
     version = tmp_path / "nsight" / "2026.1.3"
     (version / "target-linux-x64").mkdir(parents=True)
     (version / "host-linux-x64").mkdir()
     nsys = version / "target-linux-x64" / "nsys"
     nsys.write_text("")
     (version / "host-linux-x64" / "lib.so").write_text("")
-    for p in (nsys, version / "host-linux-x64" / "lib.so"):
-        p.chmod(0o755)
-    for d in (version / "target-linux-x64", version / "host-linux-x64", version, version.parent):
-        d.chmod(0o755)
+    for p in (nsys, version / "host-linux-x64" / "lib.so", *nsys.parents):
+        if p.is_relative_to(tmp_path):
+            p.chmod(0o755)
+    return version, nsys
+
+
+def _never(p):  # the caller (someone else) may write nothing by an ACL
+    return False
+
+
+def test_what_a_raised_nsys_runs_must_be_out_of_the_callers_reach(tmp_path):
+    """User's decision 29: nothing on nsys's way, nor in its installation, may be the
+    caller's, writable by anyone, or writable by a group of the caller's. Writable by a
+    group the caller is not in passes, and is said when root does not own it."""
+    from weaveprof.platforms.nvidia import _trust
+
+    me, gid = os.getuid(), os.getgid()
+    other = me + 1
+    version, nsys = _install(tmp_path)
     version.chmod(0o775)  # group-writable, by the test's own group
-    found = _trust(nsys, other, set())  # the caller is not in that group: passes
+    found = _trust(nsys, other, set(), _never)  # the caller is not in that group: passes
     assert any(str(version) in w and "mode=775" in w for w in found)
     with pytest.raises(PermissionError, match="a group of the caller's"):
-        _trust(nsys, other, {gid})
+        _trust(nsys, other, {gid}, _never)
     with pytest.raises(PermissionError, match="the caller owns it"):
-        _trust(nsys, me, set())
+        _trust(nsys, me, set(), _never)
     version.chmod(0o755)
     (version / "host-linux-x64" / "lib.so").chmod(0o757)
     with pytest.raises(PermissionError, match="anyone may write it"):
-        _trust(nsys, other, set())
-    (version / "host-linux-x64" / "lib.so").chmod(0o755)
-    outside = tmp_path / "elsewhere"
-    outside.mkdir()
-    outside.chmod(0o777)
-    (version / "host-linux-x64" / "plugins").symlink_to(outside)  # a link out of the tree
-    with pytest.raises(PermissionError, match=f"{outside}.*anyone may write it"):
-        _trust(nsys, other, set())
+        _trust(nsys, other, set(), _never)
+
+
+def test_what_the_caller_may_write_by_an_acl_is_refused(tmp_path):
+    """Review 23 recheck: mode bits do not show ACLs; the kernel's own answer counts."""
+    from weaveprof.platforms.nvidia import _trust
+
+    version, nsys = _install(tmp_path)
+    lib = version / "host-linux-x64" / "lib.so"
+    with pytest.raises(PermissionError, match="bits or an ACL"):
+        _trust(nsys, os.getuid() + 1, set(), lambda p: p == lib)
+
+
+def test_links_are_followed_hop_by_hop_into_what_they_lead_to(tmp_path):
+    """A dangling link is checked up to the nearest place that exists; each hop's
+    directory is checked; a directory link out of the tree is walked into."""
+    from weaveprof.platforms.nvidia import _trust
+
+    other = os.getuid() + 1
+    version, nsys = _install(tmp_path)
+    lib_dir = version / "host-linux-x64"
+    open_dir = tmp_path / "open"
+    open_dir.mkdir()
+    open_dir.chmod(0o777)
+    (lib_dir / "plugin.so").symlink_to(open_dir / "missing" / "plugin.so")  # dangling
+    with pytest.raises(PermissionError, match=f"{open_dir}.*anyone may write it"):
+        _trust(nsys, other, set(), _never)
+    (lib_dir / "plugin.so").unlink()
+    hop, final = tmp_path / "hop", tmp_path / "final"
+    hop.mkdir()
+    final.mkdir()
+    final.chmod(0o755)
+    (final / "real.so").write_text("")
+    (final / "real.so").chmod(0o755)
+    (hop / "b.so").symlink_to(final / "real.so")
+    (lib_dir / "a.so").symlink_to(hop / "b.so")  # a -> hop/b -> final/real
+    hop.chmod(0o777)  # the middle hop's directory: anyone could repoint b
+    with pytest.raises(PermissionError, match=f"{hop}.*anyone may write it"):
+        _trust(nsys, other, set(), _never)
+    hop.chmod(0o755)
+    _trust(nsys, other, set(), _never)
+    (lib_dir / "a.so").unlink()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    elsewhere.chmod(0o755)
+    (elsewhere / "inner.so").write_text("")
+    (elsewhere / "inner.so").chmod(0o757)  # inside a 755 directory the link leads to
+    (lib_dir / "plugins").symlink_to(elsewhere)
+    with pytest.raises(PermissionError, match="inner.so.*anyone may write it"):
+        _trust(nsys, other, set(), _never)
+
+
+def test_a_sticky_world_writable_directory_is_allowed_above_the_tree_only(tmp_path):
+    """Review 23 recheck: /tmp-like directories above the installation pass (no one can
+    rename or remove what is not theirs); inside it, anyone could add a file: refused."""
+    from weaveprof.platforms.nvidia import _trust
+
+    other = os.getuid() + 1
+    sticky = tmp_path / "shared"
+    sticky.mkdir()
+    version, nsys = _install(sticky)
+    sticky.chmod(0o1777)
+    _trust(nsys, other, set(), _never)
+    (version / "host-linux-x64" / "plugins").mkdir()
+    (version / "host-linux-x64" / "plugins").chmod(0o1777)
+    with pytest.raises(PermissionError, match="plugins.*anyone may write it"):
+        _trust(nsys, other, set(), _never)
+
+
+def test_the_callers_groups_include_what_the_process_carries():
+    from weaveprof.platforms.nvidia import _caller_groups
+
+    groups = _caller_groups(os.getuid())
+    assert set(os.getgroups()) | {os.getgid(), os.getegid()} <= groups
 
 
 def test_direct_without_permission_says_why(tmp_path, monkeypatch):
@@ -494,3 +569,18 @@ def test_the_whole_nsys_installation_is_what_must_be_roots():
     assert _install_root(version / "host-linux-x64" / "nsys") == version
     assert _install_root(Path("/usr/local/cuda/bin/nsys")) == Path("/usr/local/cuda")
     assert _install_root(Path("/opt/tools/nsys")) == Path("/opt/tools")
+
+
+def test_a_raised_nsys_temporary_directory_the_caller_owns_is_refused(tmp_path):
+    """Review 23 recheck: sudo clears TMPDIR, so a raised nsys writes under /tmp/nvidia;
+    if the caller made that directory (an nsys run as the caller without TMPDIR), it could
+    put links there. Checked like the installation."""
+    from weaveprof.platforms import nvidia
+
+    assert nvidia.SUDO_TEMP == ("/tmp/nvidia", "/tmp/nvidia/nsight_systems")
+    made = tmp_path / "nvidia"
+    made.mkdir()
+    made.chmod(0o755)
+    with pytest.raises(PermissionError, match="the caller owns it"):
+        nvidia._Trust(os.getuid(), set(), _never).inside(made)
+    nvidia._Trust(os.getuid() + 1, set(), _never).inside(made)  # someone else's: passes
