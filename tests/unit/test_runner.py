@@ -476,3 +476,15 @@ def test_mask_finds_a_value_as_json_escapes_it_and_masks_returned_text(tmp_path)
     assert runner.mask_text(f"failed: {value}", {"DB_PASSWORD": value}) == (
         "failed: [DB_PASSWORD removed]"
     )
+
+
+def test_a_group_left_with_another_users_processes_is_not_waited_on(monkeypatch):
+    """Review 23: with the collector raised, its root process can outlive the program in
+    the program's group; signalling it answers PermissionError: not ours, not alive."""
+
+    def denied(group, sig):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(runner.os, "killpg", denied)
+    runner._signal({12345}, runner.signal.SIGTERM)  # no error
+    assert runner._alive(12345) is False

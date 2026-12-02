@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sqlite3
 import stat
 import subprocess
@@ -77,7 +78,9 @@ def test_the_launcher_reads_the_devices_inside_the_run_after_wrap(tmp_path, fake
     assert stat.S_IMODE(raw.stat().st_mode) == 0o700
     args = (fake_nsys / "nsys_args.txt").read_text().split("\n")
     assert args[0] == "profile" and "--trace=cuda" in args
-    assert "--capture-range=cudaProfilerApi" in args and f"--output={raw / 'collect'}" in args
+    assert "--capture-range=cudaProfilerApi" in args and "--force-overwrite=true" not in args
+    (output,) = [a for a in args if a.startswith("--output=")]
+    assert re.fullmatch(re.escape(f"--output={raw / 'collect-'}") + "[0-9a-f]{16}", output)
 
 
 def make_export(raw: Path) -> None:
@@ -329,7 +332,8 @@ def test_a_secret_in_the_collectors_report_is_found_by_name_and_the_report_delet
     out = runner.run(copy, spec, RunPlan(calls=1), prefix, {}, out_dir)
     assert out.exit_code == 0 and "WP_CANARY_TOKEN" in out.leaked
     report = capture.raw_files(out_dir)
-    assert [p.name for p in report] == ["collect.nsys-rep", capture.LAUNCH_FILE]
+    assert re.fullmatch(r"collect-[0-9a-f]{16}\.nsys-rep", report[0].name)
+    assert report[1].name == capture.LAUNCH_FILE
     assert "WP_CANARY_TOKEN" in runner.leaked(report, os.environ)
     with pytest.raises(subprocess.CalledProcessError):
         capture.read(H20, out_dir)
@@ -372,3 +376,64 @@ def test_the_profiled_kernels_launches_are_taken_by_its_mangled_name_per_process
     data = capture.read(H20, tmp_path)
     found = capture.profiled_launches(data, "_Z4gemmv", [100, 101, 102])
     assert {pid: d.tolist() for pid, d in found.items()} == {100: [600], 101: [], 102: []}
+
+
+def test_the_program_step_refuses_anything_but_the_caller(tmp_path):
+    """Review 23: before the program is started, the step the raised collector started
+    checks real, effective and saved ids, groups, capabilities and open descriptors;
+    anything off: the program is not started, the reasons are said, exit 97."""
+    me, gid = os.getuid(), os.getgid()
+    groups = set(capture._login_groups(me, gid))
+    assert capture.not_the_caller(me, gid, groups) == []
+    assert "not " + str(me + 1) in capture.not_the_caller(me + 1, gid, groups)[0]
+    assert "groups" in capture.not_the_caller(me, gid, groups | {4242})[0]
+    env_file = tmp_path / "env.json"
+    env_file.write_text("{}")
+    started = tmp_path / "started"
+    done = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from weaveprof import capture; capture._enter()",
+            "--uid",
+            str(me + 1),
+            "--gid",
+            str(gid),
+            "--groups",
+            ",".join(map(str, groups)),
+            "--env",
+            str(env_file),
+            "--keep",
+            "NSYS_",
+            "--",
+            "touch",
+            str(started),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == capture.NOT_THE_CALLER and "not started" in done.stderr
+    assert not started.exists() and env_file.exists()  # not even read
+
+
+def test_only_the_listed_injection_variables_come_back_from_the_collector():
+    """The run's environment whole, plus by name what the collector set for its
+    injection; sudo's own variables and anything else of root's stay out."""
+    collector = {
+        "NSYS_A": "1",
+        "CUPTI_B": "2",
+        "LD_PRELOAD": "inject.so",
+        "LD_PRELOADX": "no",
+        "HOME": "/root",
+        "USER": "root",
+        "SUDO_COMMAND": "nsys profile ...",
+        "__GL_X": "no",
+    }
+    keep = Nvidia.collector_variables
+    env = capture.injected({"HOME": "/work/home", "LD_PRELOAD": "mine.so"}, collector, keep)
+    assert env == {
+        "HOME": "/work/home",
+        "LD_PRELOAD": "inject.so mine.so",
+        "NSYS_A": "1",
+        "CUPTI_B": "2",
+    }

@@ -21,6 +21,7 @@ writable by others. Reading compiled kernels with `cuobjdump` is done too.
 import os
 import pwd
 import re
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -50,14 +51,14 @@ class Nvidia:
     devices_variable = "CUDA_VISIBLE_DEVICES"
     # What nsys sets in the environment of the program it starts (its injection): kept when
     # the program's own environment is put back after a raised nsys (capture.launch).
+    # A name ending in "_" is a prefix; any other, the whole name (review 23: listed, fixed).
     collector_variables = (
-        "NSYS_",
-        "QUADD_",
-        "CUPTI_",
-        "CUDA_INJECTION64_PATH",
-        "TRACE_START_IMMEDIATELY",
-        "__GL_",
         "LD_PRELOAD",
+        "CUDA_INJECTION64_PATH",
+        "NSYS_",
+        "CUPTI_",
+        "QUADD_",
+        "TRACE_START_IMMEDIATELY",
     )
 
     def collector_command(
@@ -85,8 +86,10 @@ class Nvidia:
             "--cpuctxsw=none",
             "--capture-range=cudaProfilerApi",  # only the call the helper marks
             "--capture-range-end=stop",
-            "--force-overwrite=true",
-            f"--output={raw_dir / REPORT}",
+            # A new name each time and no overwriting: a raised collector writes into a
+            # directory the program (the caller) can write too, and must not follow a
+            # link the program put on a name it could guess (review 23).
+            f"--output={raw_dir / f'{REPORT}-{secrets.token_hex(8)}'}",
         ]
 
     def hardware_devices(self, env: Mapping[str, str]) -> list[tuple[int, str]]:
@@ -123,16 +126,20 @@ class Nvidia:
         visible_devices: str | None,
         devices: Sequence[tuple[int, str]] = (),
     ) -> CaptureData:
-        database = raw_dir / f"{REPORT}.sqlite"
-        if not database.exists():
+        reports = sorted(raw_dir.glob(f"{REPORT}*.nsys-rep"))
+        exports = sorted(raw_dir.glob(f"{REPORT}*.sqlite"))
+        if len(reports) > 1 or len(exports) > 1:
+            raise ValueError(f"more than one collection in {raw_dir}")
+        database = exports[0] if exports else raw_dir / f"{REPORT}.sqlite"
+        if not exports:
+            database = reports[0].with_suffix(".sqlite") if reports else database
             subprocess.run(
                 [
                     _nsys(),
                     "export",
                     "--type=sqlite",
-                    "--force-overwrite=true",
                     f"--output={database}",
-                    str(raw_dir / f"{REPORT}.nsys-rep"),
+                    str(database.with_suffix(".nsys-rep")),
                 ],
                 check=True,
                 capture_output=True,
@@ -295,14 +302,26 @@ def _literal(body: list[str], end: int, register: str, depth: int = 0) -> int | 
 
 
 def _trusted_nsys() -> str:
-    """The real nsys file, when root owns it and its directory and nobody else may write
-    either: sudo would otherwise run whatever someone put in its place."""
+    """The real nsys file, when nothing it is or loads can be changed by anyone but root:
+    the file, every directory from it up to /, and its whole installation (the version's
+    directory: its libraries and scripts run as root too) are root's, and neither group
+    nor others may write them (review 23). Otherwise sudo would run whatever someone put
+    in their place."""
     path = Path(os.path.realpath(_nsys()))
-    for p in (path, path.parent):
-        st = p.stat()
-        if st.st_uid != 0 or st.st_mode & 0o022:
-            raise PermissionError(f"{p} is not root's alone: not run under sudo")
+    for p in [path, *path.parents]:
+        _root_alone(p)
+    install = path.parent.parent if path.parent.name in ("bin", "host-linux-x64") else path.parent
+    for root, dirs, files in os.walk(install):
+        for name in dirs + files:
+            _root_alone(Path(root) / name)
     return str(path)
+
+
+def _root_alone(path: Path) -> None:
+    st = path.lstat()
+    writable = st.st_mode & 0o022 and not path.is_symlink()  # a link's own mode means nothing
+    if st.st_uid != 0 or writable:
+        raise PermissionError(f"{path} is not root's alone: nsys is not run under sudo")
 
 
 def _user() -> str:

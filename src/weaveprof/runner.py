@@ -358,10 +358,13 @@ def _stop(process: subprocess.Popen, groups: set[int]) -> None:
 
 
 def _signal(groups: set[int], sig: signal.Signals) -> None:
+    """Signal the caller's process groups. A group left with only another user's processes
+    (a collector raised by sudo, which ends by itself when the program does) answers
+    PermissionError: nothing of the caller's is left to signal there."""
     for group in groups:
         try:
             os.killpg(group, sig)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
 
 
@@ -370,8 +373,8 @@ def _alive(group: int) -> bool:
         os.killpg(group, 0)
     except ProcessLookupError:
         return False
-    except PermissionError:
-        return True
+    except PermissionError:  # only another user's processes are left (see `_signal`)
+        return False
     return True
 
 
