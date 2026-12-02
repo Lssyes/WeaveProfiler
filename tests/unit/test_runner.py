@@ -2,6 +2,7 @@
 
 import json
 import os
+import stat
 import subprocess
 import sys
 import time
@@ -385,3 +386,47 @@ def test_the_programs_group_is_taken_once_so_a_reused_process_number_is_never_ki
     finally:
         decoy.kill()
         decoy.wait()
+
+
+def _mode(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def test_a_private_directory_is_owner_only_whatever_the_umask(tmp_path):
+    old = os.umask(0o277)  # would leave mkdir's 0700 as 0500
+    try:
+        made = runner.private_dir(tmp_path / "a")
+    finally:
+        os.umask(old)
+    there = tmp_path / "there"
+    there.mkdir()
+    there.chmod(0o755)
+    assert _mode(made) == 0o700 and _mode(runner.private_dir(there)) == 0o700
+
+
+def test_the_working_directory_homes_and_runs_are_owner_only(tmp_path):
+    """On a shared machine other users must not read a run's logs, results or the
+    collector's report: the working directory, the copy's HOME and TMPDIR, and the
+    run's out_dir are 0700, also when they were there already."""
+    source, inputs, work, out_dir = (tmp_path / n for n in ("src", "in", "work", "r1"))
+    for d in (source, inputs, work, out_dir):
+        d.mkdir()
+        d.chmod(0o755)
+    (inputs / "run_once.py").write_text(PROGRAM)
+    old = os.umask(0o022)
+    try:
+        copy = runner.make_copy(source, inputs, work, "orig")
+        (work / "home-orig" / "tmp").mkdir(parents=True)  # a HOME from an earlier run
+        for d in (work / "home-orig", work / "home-orig" / "tmp"):
+            d.chmod(0o755)
+        outcome = runner.run(copy, spec(), RunPlan(calls=1), [], {}, out_dir)
+    finally:
+        os.umask(old)
+    assert outcome.exit_code == 0
+    home = work / "home-orig"
+    assert {d.name: _mode(d) for d in (work, home, home / "tmp", out_dir)} == {
+        "work": 0o700,
+        "home-orig": 0o700,
+        "tmp": 0o700,
+        "r1": 0o700,
+    }

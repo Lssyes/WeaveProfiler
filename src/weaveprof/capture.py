@@ -75,7 +75,8 @@ def launch(
     platform: Platform, mode: HardwareMode, trace_only: bool, raw_dir: Path, command: Sequence[str]
 ) -> NoReturn:
     """Inside the run: start the vendor's collector around `command` and become it."""
-    raw_dir.mkdir(parents=True, exist_ok=True)
+    raw_dir.mkdir(mode=0o700, parents=True, exist_ok=True)  # the owner's only, as the
+    raw_dir.chmod(0o700)  # runner's directories: whatever the umask, also if it was there
     vendor = vendor_of(platform)
     collector = vendor.collector_command(mode, trace_only, os.environ, raw_dir)
     seen = {

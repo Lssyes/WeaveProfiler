@@ -3,6 +3,7 @@
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -60,6 +61,8 @@ def test_the_launcher_reads_the_devices_inside_the_run_after_wrap(tmp_path, fake
     copy = runner.make_copy(source, inputs, tmp_path / "work", "orig")
     out_dir = tmp_path / "r1"
     raw = out_dir / capture.RAW_DIR
+    raw.mkdir(parents=True)
+    raw.chmod(0o755)  # there already, readable by others: the launcher makes it the owner's only
     spec = RunSpec(
         run=["/bin/sh", "-c", 'echo "$CUDA_VISIBLE_DEVICES" > seen.txt'],
         wrap=["env", "CUDA_VISIBLE_DEVICES=2"],  # what a GPU lock does
@@ -70,6 +73,7 @@ def test_the_launcher_reads_the_devices_inside_the_run_after_wrap(tmp_path, fake
     assert out.exit_code == 0, out.log.read_text()
     seen = json.loads((raw / capture.LAUNCH_FILE).read_text())
     assert seen["visible_devices"] == "2" and (copy / "seen.txt").read_text().strip() == "2"
+    assert stat.S_IMODE(raw.stat().st_mode) == 0o700
     args = (fake_nsys / "nsys_args.txt").read_text().split("\n")
     assert args[0] == "profile" and "--trace=cuda" in args
     assert "--capture-range=cudaProfilerApi" in args and f"--output={raw / 'collect'}" in args
