@@ -232,11 +232,7 @@ def leaked(files: list[Path], environ: os._Environ | dict[str, str]) -> tuple[st
     Every file is searched whatever its size, a piece at a time, except the
     saved outputs and records (`*.bin`): raw numbers, and the largest files.
     """
-    secrets = {
-        name: value.encode()
-        for name, value in environ.items()
-        if SECRET_NAME.search(name) and len(value) >= 8
-    }
+    secrets = _secrets(environ)
     found: set[str] = set()
     overlap = max((len(value) for value in secrets.values()), default=0)
     for path in files:
@@ -249,6 +245,44 @@ def leaked(files: list[Path], environ: os._Environ | dict[str, str]) -> tuple[st
                 found |= {name for name, value in secrets.items() if value in data}
                 tail = data[-overlap:]
     return tuple(sorted(found))
+
+
+def mask(files: list[Path], environ: os._Environ | dict[str, str]) -> dict[Path, tuple[str, ...]]:
+    """In these files, replace each value of the engine's secret-looking environment
+    variables with `[NAME removed]`; per file changed, the names (never the values).
+
+    For the small files a call keeps (log tails, summary, feedback, the diff, the
+    inputs): each is read whole. Saved outputs and records (`*.bin`) are not read, as
+    in `leaked`. A file that is not text and holds a value is deleted, not edited.
+    """
+    secrets = _secrets(environ)
+    changed: dict[Path, tuple[str, ...]] = {}
+    for path in files:
+        if not secrets or path.suffix == ".bin" or not path.is_file():
+            continue
+        data = path.read_bytes()
+        found = tuple(sorted(name for name, value in secrets.items() if value in data))
+        if not found:
+            continue
+        changed[path] = found
+        if path.suffix in _BINARY:
+            path.unlink()
+            continue
+        for name in found:
+            data = data.replace(secrets[name], f"[{name} removed]".encode())
+        path.write_bytes(data)
+    return changed
+
+
+_BINARY = (".png", ".gz", ".so", ".o")  # deleted rather than edited when they hold a value
+
+
+def _secrets(environ: os._Environ | dict[str, str]) -> dict[str, bytes]:
+    return {
+        name: value.encode()
+        for name, value in environ.items()
+        if SECRET_NAME.search(name) and len(value) >= 8
+    }
 
 
 def _environment(spec: RunSpec, copy_dir: Path, extra: dict[str, str]) -> dict[str, str]:

@@ -115,8 +115,8 @@ def test_a_call_runs_through_to_summary_figure_and_kept_records(call):
     assert summary["time"]["overhead_pct"] == {"kernel": None, "call": 2.0, "basis": "call"}
     assert summary["kernel"]["grid"] == [1, 1, 1] and summary["kernel"]["warps_per_cta"] == 2
     assert summary["not_done"] == list(pipeline.NOT_DONE) and summary["flags"] == []
-    every = {str(n): 0 for n in range(1, 7)}  # one GPU, label 0 in all six runs
-    assert summary["env"]["gpus_used"] == [{"uuid": "u0", "pci_bus": None, "runs": every}]
+    assert summary["env"]["gpus_used"] == [{"uuid": "u0", "pci_bus": None}]
+    assert summary["env"]["gpus_by_run"] == {str(n): ["u0"] for n in range(1, 7)}
     assert any("no collector trace" in n for n in summary["notices"])
     for name in ("overview.png", "records.bin", "injected.diff", "input/probe.json"):
         assert (out / name).is_file(), name
@@ -196,6 +196,8 @@ def test_the_engines_own_failure_is_code_3_never_raised(call, monkeypatch):
     monkeypatch.setattr(pipeline.decode, "read_timeline", broken)
     result = pipeline.profile(source, inputs, HardwareMode.OFF, out)
     assert result.code == ExitCode.INTERNAL and "disk on fire" in result.error
+    feedback = json.loads((out / "feedback.json").read_text())  # also said in the directory
+    assert feedback["code"] == 3 and "disk on fire" in feedback["problems"][0]["what"]
 
 
 def test_clean_empties_the_default_directory_only(tmp_path, monkeypatch):
@@ -207,10 +209,11 @@ def test_clean_empties_the_default_directory_only(tmp_path, monkeypatch):
     assert pipeline.clean() == 15 and runs.is_dir() and not list(runs.iterdir())
 
 
-def test_gpus_used_lists_each_physical_gpu_once_with_its_label_in_each_run(tmp_path):
-    """H20, MegaMoE (PR 12b): the lock gave runs 1 and 3 GPUs 3-6 and the others 1, 3-5,
-    so one physical GPU was label 0 in one run and label 1 in another. Each GPU once,
-    and it is said that labels moved."""
+def test_gpus_used_lists_each_physical_gpu_once_and_each_runs_gpus(tmp_path):
+    """H20, MegaMoE (PR 12b): the lock gave some runs GPUs 7E, C6, 09, 7F and others
+    C6, 09, 7F, A3, so C6 was label 0 in one run and label 1 in another. Each GPU once,
+    without an ordinal; each run's GPUs in label order; and that the runs differed
+    (review 21)."""
 
     def run(*buses):
         return {
@@ -218,12 +221,68 @@ def test_gpus_used_lists_each_physical_gpu_once_with_its_label_in_each_run(tmp_p
             for i, b in enumerate(buses)
         }
 
-    cards, moved = pipeline._gpus_used({1: run("C6", "09"), 4: run("7E", "C6")})
+    cards, by_run, moved = pipeline._gpus_used({1: run("7E", "C6"), 4: run("C6", "A3")})
     assert moved
-    assert cards == [
-        {"uuid": "09", "pci_bus": "09", "runs": {"1": 1}},
-        {"uuid": "7E", "pci_bus": "7E", "runs": {"4": 0}},
-        {"uuid": "C6", "pci_bus": "C6", "runs": {"1": 0, "4": 1}},
-    ]
-    same, moved = pipeline._gpus_used({1: run("C6", "09"), 4: run("C6", "09")})
-    assert not moved and len(same) == 2
+    assert cards == [{"uuid": b, "pci_bus": b} for b in ("7E", "A3", "C6")]  # 3 GPUs, not 4
+    assert by_run == {"1": ["7E", "C6"], "4": ["C6", "A3"]}
+    _, _, moved = pipeline._gpus_used({1: run("C6", "09"), 4: run("C6", "09")})
+    assert not moved
+
+
+def test_a_secret_the_program_prints_never_stays_in_the_artifacts(call, monkeypatch):
+    """Review 21 item 1 (initial intent 25): the program prints a value of one of the
+    tool's secret-like variables into its log. The log tails kept in logs/ have it
+    replaced by the name; feedback.json names it, `who: user`; the call stops (code 2)."""
+    source, inputs, out, _ = call
+    value = "s3cr3t-v4lue-0123456789"
+    monkeypatch.setenv("SOME_API_KEY", value)
+    program = (inputs / "run_once.py").read_text()
+    (inputs / "run_once.py").write_text(f"print('the key is {value}')\n" + program)
+    result = pipeline.profile(source, inputs, HardwareMode.OFF, out)
+    assert (result.code, result.who) == (ExitCode.STOP, "user")
+    kept = [p for p in out.rglob("*") if p.is_file() and p.suffix != ".bin"]
+    assert not any(value.encode() in p.read_bytes() for p in kept)
+    assert "[SOME_API_KEY removed]" in (out / "logs" / "run1-orig.log").read_text()
+    feedback = json.loads((out / "feedback.json").read_text())
+    (problem,) = feedback["problems"]
+    assert (problem["check"], problem["who"]) == ("environment", "user")
+    assert problem["measured"]["names"] == ["SOME_API_KEY"]
+    assert "logs/run1-orig.log" in problem["measured"]["files"]
+    assert value not in (out / "feedback.json").read_text()
+    assert json.loads((out / "summary.json").read_text())["code"] == ExitCode.STOP
+
+
+def test_a_callers_existing_directory_keeps_its_permissions(call):
+    """Review 21: an empty directory the caller gave is used as it is; one that holds
+    files gets a new directory inside it."""
+    source, inputs, out, _ = call
+    out.mkdir()
+    out.chmod(0o755)
+    pipeline.profile(source, inputs, HardwareMode.SUDO, out)
+    assert (out / "feedback.json").exists() and (out.stat().st_mode & 0o777) == 0o755
+    result = pipeline.profile(source, inputs, HardwareMode.SUDO, out)
+    assert Path(result.out).parent == out and Path(result.out).name.startswith("k-")
+
+
+def test_a_figure_that_cannot_be_drawn_leaves_the_summary(call, monkeypatch):
+    source, inputs, out, _ = call
+
+    def broken(*args, **kwargs):
+        raise MemoryError("no room for the picture")
+
+    monkeypatch.setattr(pipeline.figure, "write", broken)
+    result = pipeline.profile(source, inputs, HardwareMode.OFF, out)
+    assert result.code == ExitCode.PASS
+    notices = json.loads((out / "summary.json").read_text())["notices"]
+    assert any("figure could not be drawn" in n for n in notices)
+
+
+def test_the_leak_notices_say_where_once_for_all_runs():
+    """Review 21 §3: one sentence for the reports, with the reason; another for the
+    program's own files; names only."""
+    leaks = {"run1-orig": (("A_KEY", "B_TOKEN"), ()), "run3-inst": (("A_KEY",), ("A_KEY",))}
+    report, own = pipeline._leak_notices(leaks)
+    assert "run1-orig, run3-inst" in report and "['A_KEY', 'B_TOKEN']" in report
+    assert "other processes" in report and "deleted" in report
+    assert "run3-inst" in own and "run1-orig" not in own and "masked" in own
+    assert pipeline._leak_notices({}) == []

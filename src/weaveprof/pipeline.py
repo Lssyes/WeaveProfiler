@@ -98,11 +98,29 @@ def profile(
         work = runner.private_dir(Path(tempfile.mkdtemp(prefix="weaveprof-")))
         call = _Call(Path(source_dir), Path(input_dir), hardware, artifacts, work)
         code = call.run()
+        code = _keep_secrets_out(artifacts, code)
         return _result(code, host, artifacts, call.failed)
     except Rejected as rejected:
         code = _write_feedback(artifacts, rejected.problems, rejected.next)
+        code = _keep_secrets_out(artifacts, code)
         return _result(code, host, artifacts, ())
     except Exception as error:  # the engine's own: said, never raised (UI 3.2)
+        if artifacts is not None:  # a minimal account in the directory too (review 21)
+            problem = Problem(
+                check=Check.ENVIRONMENT,
+                what=f"the tool itself failed: {type(error).__name__}: {error}",
+                action=Action.NONE,
+                who="user",
+            )
+            feedback = Feedback(
+                code=ExitCode.INTERNAL,
+                problems=(problem,),
+                next="Tell the user the tool failed; this is not the input's fault.",
+            )
+            (artifacts / "feedback.json").write_text(
+                feedback.model_dump_json(by_alias=True, indent=1, exclude_none=True)
+            )
+            _keep_secrets_out(artifacts, ExitCode.INTERNAL)
         files = _files(artifacts) if artifacts else {}
         return ProfileResult(
             code=ExitCode.INTERNAL,
@@ -153,6 +171,9 @@ class _Call:
         self.logs = runner.private_dir(artifacts / "logs")
         self.notices: list[str] = []
         self.failed: tuple[Check, ...] = ()
+        # Per run, the names whose values the collector's report held, and those whose
+        # values were in the run's own files (log, results, outputs).
+        self.leaks: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
 
     def run(self) -> ExitCode:
         if self.hardware != HardwareMode.OFF:
@@ -249,14 +270,17 @@ class _Call:
 
         ordered = [timelines[g] for g in sorted(timelines, key=int)]
         shown = select(ordered, Selection(None, None))
-        figure.write(
-            ordered,
-            probe,
-            run6[1],
-            shown,
-            self.artifacts / "overview.png",
-            sm_count=platform.compute_units,
-        )
+        try:
+            figure.write(
+                ordered,
+                probe,
+                run6[1],
+                shown,
+                self.artifacts / "overview.png",
+                sm_count=platform.compute_units,
+            )
+        except Exception as error:  # the numbers stand without the picture (review 21)
+            self.notices.append(f"the figure could not be drawn: {type(error).__name__}: {error}")
         if code == ExitCode.PASS:  # only a passed call keeps the full records (UI 4.1)
             for gpu, p in run6[0].items():
                 name = "records.bin" if len(timelines) == 1 else f"records-{gpu}.bin"
@@ -339,12 +363,12 @@ class _Call:
         prefix = capture.command_prefix(platform, HardwareMode.OFF, True, out_dir) if traced else []
         outcome = runner.run(copy, spec, plan, prefix, {}, out_dir)
         self._keep(outcome.log, f"{name}.log")
-        if outcome.leaked:
-            report = bool(traced and capture.raw_files(out_dir))
-            self.notices.append(
-                f"{name}: values of the tool's secret-like variables {list(outcome.leaked)} "
-                "turned up in what the run left"
-                + (" (the collector's report among it; the report is deleted)" if report else "")
+        if outcome.leaked:  # which files: the report is deleted, the rest may be kept
+            raw = set(capture.raw_files(out_dir))
+            own = [p for p in out_dir.rglob("*") if p.is_file() and p not in raw]
+            self.leaks[name] = (
+                runner.leaked(sorted(raw), os.environ),
+                runner.leaked(own, os.environ),
             )
         data = None
         if traced and (out_dir / capture.RAW_DIR / capture.LAUNCH_FILE).exists():
@@ -416,13 +440,14 @@ class _Call:
         for p in extra:
             check_part.setdefault("launches", {"pass": False, "problems": []})
             check_part["launches"]["problems"].append(p.what)
-        cards, moved = _gpus_used({n: r[0] for n, r in runs.items()})
+        cards, by_run, moved = _gpus_used({n: r[0] for n, r in runs.items()})
         if moved:
             self.notices.append(
-                "the runs did not all get the same GPUs (`wrap` chose them): GPU i is the i-th "
-                "GPU each run saw, so per-GPU numbers compare different physical GPUs across "
-                "runs; env.gpus_used lists which GPU each run had"
+                "the runs did not all get the same GPUs (the lock in `wrap` chose them): the "
+                "overhead and the original's drift compare different physical GPUs; "
+                "env.gpus_by_run lists the GPUs of each run, in the order of their GPU labels"
             )
+        self.notices += _leak_notices(self.leaks)
         return {
             "schema": 1,
             "code": int(code),
@@ -442,6 +467,7 @@ class _Call:
                 "device": platform.name,
                 "sm_count": platform.compute_units,
                 "gpus_used": cards,
+                "gpus_by_run": by_run,
                 "weaveprof": getattr(weaveprof, "__version__", None),
                 "hardware": self.hardware.value,
                 "collector": trace.source if trace else None,
@@ -463,23 +489,91 @@ class _Call:
         }
 
 
-def _gpus_used(runs: dict[int, dict[str, checks.Process]]) -> tuple[list[dict], bool]:
-    """Each physical GPU any run used (by UUID), once, with the GPU label it had in each
-    run; and whether a label meant different GPUs in different runs. A lock in `wrap`
-    may give each run other GPUs: labels go by the order a run saw its GPUs in."""
+def _gpus_used(
+    runs: dict[int, dict[str, checks.Process]],
+) -> tuple[list[dict], dict[str, list[str | None]], bool]:
+    """Each physical GPU any run used, once (UUID, PCI bus; no ordinal: that is the
+    run's own numbering); per run, its GPUs' buses in the order of the GPU labels; and
+    whether the runs did not all get the same GPUs. A lock in `wrap` may give each run
+    other GPUs: labels go by the order a run saw its GPUs in (review 21)."""
     cards: dict[str, dict[str, Any]] = {}
-    seen: dict[str, set[str]] = {}
+    by_run: dict[str, list[str | None]] = {}
+    sets = set()
     for number, processes in sorted(runs.items()):
-        for label, process in processes.items():
-            device = process.result.get("device") or {}
-            key = str(device.get("uuid") or f"label {label}")
-            card = cards.setdefault(
-                key, {"uuid": device.get("uuid"), "pci_bus": device.get("pci_bus"), "runs": {}}
-            )
-            card["runs"][str(number)] = int(label)
-            seen.setdefault(label, set()).add(key)
-    moved = any(len(keys) > 1 for keys in seen.values())
-    return sorted(cards.values(), key=lambda c: str(c["pci_bus"])), moved
+        mine = []
+        for label in sorted(processes, key=int):
+            device = processes[label].result.get("device") or {}
+            key = str(device.get("uuid") or device.get("pci_bus") or f"label {label}")
+            cards.setdefault(key, {"uuid": device.get("uuid"), "pci_bus": device.get("pci_bus")})
+            mine.append(device.get("pci_bus") or device.get("uuid"))
+        by_run[str(number)] = mine
+        sets.add(tuple(mine))
+    return sorted(cards.values(), key=lambda c: str(c["pci_bus"])), by_run, len(sets) > 1
+
+
+def _leak_notices(leaks: dict[str, tuple[tuple[str, ...], tuple[str, ...]]]) -> list[str]:
+    """One sentence per source, names only (appendix 52). The collector's report is
+    deleted with the working directory; what of a run's own files is kept in the
+    artifacts is masked and reported in feedback.json (`_keep_secrets_out`)."""
+    found = []
+    report = {run: names for run, (names, _) in leaks.items() if names}
+    if report:
+        names = sorted({n for ns in report.values() for n in ns})
+        found.append(
+            f"the collector's report of {', '.join(report)} held the values of {names}: it "
+            "records the environments of the same user's other processes on this machine "
+            "(appendix 52); the reports are deleted and nothing of them is kept. Not finding a "
+            "name does not mean a report held no secret: only the tool's own values are known"
+        )
+    own = {run: names for run, (_, names) in leaks.items() if names}
+    if own:
+        names = sorted({n for ns in own.values() for n in ns})
+        found.append(
+            f"the values of {names} turned up in what the program or wrap wrote itself in "
+            f"{', '.join(own)} (log, results): those files stay in the working directory, "
+            "which is deleted; copies kept here are masked (feedback.json)"
+        )
+    return found
+
+
+def _keep_secrets_out(artifacts: Path, code: ExitCode) -> ExitCode:
+    """No secret value stays in the artifact directory (review 21; initial intent 25).
+    Every file kept there is searched for the values of the tool's secret-like variables;
+    a value is replaced by its name in brackets (a file that is not text is deleted),
+    and feedback.json says which names in which files, `who: user`: what printed them
+    is the program or `wrap`, and the user decides about it."""
+    changed = runner.mask(sorted(p for p in artifacts.rglob("*") if p.is_file()), os.environ)
+    if not changed:
+        return code
+    names = sorted({n for ns in changed.values() for n in ns})
+    files = sorted(str(p.relative_to(artifacts)) for p in changed)
+    problem = Problem(
+        check=Check.ENVIRONMENT,
+        what=f"values of the tool's secret-like variables {names} turned up in what this call "
+        f"keeps ({', '.join(files)}): replaced by the names there",
+        measured={"names": names, "files": files},
+        action=Action.NONE,
+        who="user",
+    )
+    feedback_file = artifacts / "feedback.json"
+    problems: list[Problem] = [problem]
+    then = (
+        "Tell the user that the program (or wrap) printed the values of these variables; the "
+        "copies kept here have them replaced. Nothing else needs to change for the measurement."
+    )
+    if feedback_file.exists():
+        earlier = Feedback.model_validate_json(feedback_file.read_text())
+        problems = [*earlier.problems, problem]
+        then = f"{earlier.next} {then}"
+    new_code = code if code == ExitCode.INTERNAL else _code(problems)
+    feedback = Feedback(code=new_code, problems=tuple(problems), next=then)
+    feedback_file.write_text(feedback.model_dump_json(by_alias=True, indent=1, exclude_none=True))
+    summary_file = artifacts / "summary.json"
+    if summary_file.exists():
+        summary = json.loads(summary_file.read_text())
+        summary["code"] = int(new_code)
+        summary_file.write_text(json.dumps(summary, indent=1))
+    return new_code
 
 
 _LAUNCHES_NEXT = (
@@ -626,8 +720,19 @@ def _result(code: ExitCode, host: str, artifacts: Path, failed: Sequence[Check])
 
 def _artifact_dir(input_dir: Path, out_dir: Path | None) -> Path:
     """`out_dir`, or a new one under the default run directory named after the kernel."""
+    named = _name_of(input_dir)
     if out_dir is not None:
-        return runner.private_dir(Path(out_dir))
+        out = Path(out_dir)
+        if not out.exists():
+            return runner.private_dir(out)
+        if not any(out.iterdir()):  # the caller's: used as it is, its permissions kept
+            return out
+        return runner.private_dir(out / named)  # not empty: a new directory inside it
+    return runner.private_dir(DEFAULT_RUNS / named)
+
+
+def _name_of(input_dir: Path) -> str:
+    """`<kernel>-<MMDD-HHMM>-<4 hex>`, the kernel as probe.json names it if it can be read."""
     try:
         kernel = str(json.loads((Path(input_dir) / probe_format.FILE_NAME).read_text())["kernel"])
     except (OSError, ValueError, KeyError, TypeError):
@@ -635,7 +740,7 @@ def _artifact_dir(input_dir: Path, out_dir: Path | None) -> Path:
     kernel = "".join(c for c in kernel if c.isalnum() or c == "_")[:40] or "profile"
     stamp = datetime.now().strftime("%m%d-%H%M")
     suffix = hashlib.sha256(f"{time.time_ns()}{os.getpid()}".encode()).hexdigest()[:4]
-    return runner.private_dir(DEFAULT_RUNS / f"{kernel}-{stamp}-{suffix}")
+    return f"{kernel}-{stamp}-{suffix}"
 
 
 def _platform() -> Platform:

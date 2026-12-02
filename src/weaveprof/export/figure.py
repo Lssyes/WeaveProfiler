@@ -66,7 +66,9 @@ def write(
 
 def header(capture: CaptureData | None, notes: list[str]) -> list[str]:
     """The lines above the panels. Until hardware counters are collected (PR 14), a
-    capture is the kernel trace alone: no curves were collected."""
+    capture is the kernel trace alone: no curves were collected. When they are, the
+    field of CaptureData that holds them must be called `hardware` (review 21), or
+    this keeps saying they were not collected."""
     hardware = getattr(capture, "hardware", None)
     return [
         "hardware curves: not collected in this run"
