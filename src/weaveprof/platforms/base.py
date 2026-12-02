@@ -46,6 +46,9 @@ class Platform(Strict):
     # structure): matrix operations and asynchronous copies, as the vendor's
     # disassembly names them, without modifiers.
     main_instructions: tuple[str, ...]
+    # Synchronization instructions: their numbers are shown in the summary, never
+    # checked. A static count moves with code layout (review 19 item 3).
+    sync_instructions: tuple[str, ...]
     unit: UnitLimits
 
 

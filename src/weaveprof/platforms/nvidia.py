@@ -25,6 +25,7 @@ from pathlib import Path
 
 import numpy as np
 
+from weaveprof.formats.records import TAG_CLOSE, TAG_OPEN
 from weaveprof.formats.vocab import HardwareMode
 from weaveprof.model import CaptureData, Instance
 from weaveprof.platforms.base import Platform
@@ -109,6 +110,10 @@ class Nvidia:
 # (`st.global.cs.v4`); its third register holds the tag, put there from a
 # literal a few instructions before (H20: 3 to 5).
 _PROBE_STORE = re.compile(r"^STG\.E\.EF\.128\s.*,\s*R(\d+)$")
+# The recorder's anchors are plain 16-byte stores (ST.E.128, generic address): from
+# those only the anchors' own tags are kept, so that the user's stores add nothing.
+_ANCHOR_STORE = re.compile(r"^ST\.E\.128\s.*,\s*R(\d+)$")
+_ANCHOR_TAGS = (TAG_OPEN, TAG_CLOSE)
 _LOOKBACK = 32  # instructions searched back from a probe's store for its tag
 _INSTRUCTION = re.compile(r"^\s*/\*[0-9a-f]{4,}\*/\s*(.*?)\s*;\s*(?:/\*[^*]*\*/)?\s*$")
 _PREDICATE = re.compile(r"^@!?U?P\w+\s+")
@@ -157,19 +162,23 @@ def _resources(text: str) -> dict[tuple[str | None, str], tuple[int, int]]:
 
 
 def _tags(body: list[str]) -> frozenset[int]:
-    """The literal each probe store writes as its tag; a store whose tag register
-    was last written by anything else is left out."""
+    """The literal each probe store writes as its tag, and the entry and exit anchors'
+    tags; a store whose tag register was last written by anything else is left out."""
     tags = set()
     for i, text in enumerate(body):
-        if not (store := _PROBE_STORE.match(text)):
+        anchor = None if (store := _PROBE_STORE.match(text)) else _ANCHOR_STORE.match(text)
+        if not (store or anchor):
             continue
+        store = store or anchor
         register = f"R{int(store.group(1)) + 2}"
         literal = re.compile(
             rf"^(?:IMAD\.MOV\.U32|MOV32I|MOV)\s+{register},\s*(?:RZ,\s*RZ,\s*)?(-?0x[0-9a-f]+)$"
         )
         for before in reversed(body[max(0, i - _LOOKBACK) : i]):
             if m := literal.match(before):
-                tags.add(int(m.group(1), 16) & 0xFFFF_FFFF)
+                tag = int(m.group(1), 16) & 0xFFFF_FFFF
+                if not anchor or tag in _ANCHOR_TAGS:
+                    tags.add(tag)
                 break
             operands = before.split(None, 1)
             if (

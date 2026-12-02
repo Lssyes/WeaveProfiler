@@ -42,7 +42,14 @@ import numpy as np
 from weaveprof.formats import records
 from weaveprof.formats.probe import ProbeSpec
 from weaveprof.frontends.base import InjectionPlan, RecorderConstants, SiteKind
-from weaveprof.model import CaptureData, Timeline
+from weaveprof.model import (
+    RATE_NONE,
+    RATE_OTHERS,
+    RATE_OWN,
+    RATE_SM_FIT,
+    CaptureData,
+    Timeline,
+)
 
 END = 0x8000_0000
 _FIRST = 3  # records 0..2 of a segment: header, entry anchor, its cycle counter
@@ -65,8 +72,6 @@ WARP = np.dtype(
         ("rate_from", "<i1"),
     ]
 )
-# Where a warp's rate came from (see the module's description).
-RATE_OWN, RATE_SM_FIT, RATE_OTHERS, RATE_NONE = 0, 1, 2, 3
 _FIT_MIN_WARPS = 3
 _FIT_MIN_SPAN_NS = 10_000.0
 SPAN = np.dtype(
@@ -195,6 +200,7 @@ def timeline_of(buffer: records.Buffer, warps_per_cta: int, plan: InjectionPlan)
         buffer.grid,
         buffer.block,
         len(buffer.state),
+        buffer.dynamic_shared if any(buffer.grid) else None,
     )
 
 

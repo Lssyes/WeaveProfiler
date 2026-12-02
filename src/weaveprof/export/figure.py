@@ -28,7 +28,7 @@ import numpy as np
 
 from weaveprof.export import Selection, cta_spans
 from weaveprof.formats.probe import ProbeSpec
-from weaveprof.model import CaptureData, Timeline
+from weaveprof.model import RATE_OTHERS, CaptureData, Timeline
 
 # One rectangle: its row, its time span (µs), what it is (a region's index in
 # probe.json, or WAIT for a wait on an async operation) and how deep it is nested.
@@ -75,7 +75,7 @@ def notes(timeline: Timeline) -> list[str]:
             "ends where each one filled, so the window and the regions are lower bounds"
         )
     if "rate_from" in (w.dtype.names or ()):
-        unsure = int((w["rate_from"] >= 2).sum())  # decode.RATE_OTHERS and RATE_NONE
+        unsure = int((w["rate_from"] >= RATE_OTHERS).sum())  # and RATE_NONE
         if unsure:
             found.append(
                 f"{unsure} warps have no measured ns per cycle: their times are unreliable"

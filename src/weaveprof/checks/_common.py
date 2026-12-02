@@ -45,9 +45,6 @@ class Evidence:
     # The profiled kernel as each build compiled it: original, instrumented
     # (`compiled_kernel` finds them).
     kernel: tuple[Instance, Instance]
-    # Bytes of shared memory the launch adds per CTA, from the collector's trace;
-    # None without one. The same for both builds; not in the compiled file.
-    dynamic_shared: int | None
 
 
 @dataclass(frozen=True)

@@ -7,7 +7,7 @@ from typing import Any
 
 from weaveprof.checks._common import Evidence, _blocking, _Found, _problem
 from weaveprof.formats.feedback import Problem, Rejected
-from weaveprof.formats.records import TAG_END
+from weaveprof.formats.records import TAG_END, TAG_OPEN
 from weaveprof.formats.vocab import Action, Check
 from weaveprof.frontends.base import InjectionPlan
 from weaveprof.model import Instance
@@ -26,16 +26,29 @@ def compiled_kernel(
 
     Found by the probes' tags, not by the kernel's name: with `entry`, every
     instance of a library's kernel has that name and only the ones that run the
-    probed function hold probes. The same code under the same name in several
-    files (an object and the program it is linked into) is one instance. Not
-    exactly one: rejected with the candidates, never guessed.
+    probed function hold probes. And not every instance holding probes: another
+    kernel may call an instrumented function too. The profiled one runs the entry
+    function, so it also holds the entry anchor (the recorder's scope object
+    writes it) or a probe in the entry function. The same code under the same
+    name in several files (an object and the program it is linked into) is one
+    instance. Not exactly one: rejected with the candidates, never guessed.
     """
-    tags = {site.id | (0 if site.before else TAG_END) for site in plan.sites}
-    ranked = [(_rank(i, platform), i) for i in instrumented if i.probes & tags]
+    tags = {_tag(site) for site in plan.sites}
+    entry = [s for s in plan.scopes if s.is_kernel_entry]
+    in_entry = {
+        _tag(site)
+        for site in plan.sites
+        for e in entry
+        if site.file == e.file and e.lines[0] <= site.line <= e.lines[1]
+    }
+    holding = [i for i in instrumented if i.probes & tags]
+    runs_entry = [i for i in holding if TAG_OPEN in i.probes or i.probes & in_entry]
+    ranked = [(_rank(i, platform), i) for i in runs_entry]
     best = min((rank for rank, _ in ranked if rank is not None), default=None)
     probed = _distinct(i for rank, i in ranked if rank == best)
     if len(probed) != 1:
-        raise Rejected([_ambiguous(probed, "instrumented")], _NEXT)
+        others = _distinct(i for i in holding if i not in runs_entry)
+        raise Rejected([_ambiguous(probed, "instrumented", others=others)], _NEXT)
     (chosen,) = probed
     same = _distinct(i for i in original if (i.name, i.arch) == (chosen.name, chosen.arch))
     if len(same) != 1:
@@ -47,6 +60,10 @@ _NEXT = (
     "Tell the user which compiled kernels the probes ended up in; "
     "the tool measures one kernel and does not choose among several."
 )
+
+
+def _tag(site) -> int:
+    return site.id | (0 if site.before else TAG_END)
 
 
 def _rank(instance: Instance, platform: Platform) -> int | None:
@@ -64,9 +81,18 @@ def _distinct(instances) -> list[Instance]:
     return list(seen.values())
 
 
-def _ambiguous(found: list[Instance], build: str, name: str | None = None) -> Problem:
+def _ambiguous(
+    found: list[Instance], build: str, name: str | None = None, others: Sequence[Instance] = ()
+) -> Problem:
+    measured: dict[str, Any] = {}
     if build == "instrumented":
-        what = f"{len(found)} compiled kernels hold this run's probes, not exactly one"
+        what = (
+            f"{len(found)} compiled kernels hold this run's probes and run the entry "
+            "function, not exactly one"
+        )
+        # They call an instrumented function but hold neither the entry anchor nor a
+        # probe of the entry function: other kernels, never the profiled one.
+        measured["not_running_the_entry"] = [_named(i) for i in others]
     else:
         what = f"the original build has {len(found)} compiled kernels named like the probed one"
     return _problem(
@@ -77,15 +103,22 @@ def _ambiguous(found: list[Instance], build: str, name: str | None = None) -> Pr
         measured={
             "build": build,
             "name": name,
-            "candidates": [{"name": i.name, "arch": i.arch, "file": str(i.file)} for i in found],
-        },
+            "candidates": [_named(i) for i in found],
+        }
+        | measured,
         where="probe.json:/kernel",
     )
 
 
+def _named(i: Instance) -> dict[str, Any]:
+    return {"name": i.name, "arch": i.arch, "file": str(i.file)}
+
+
 @_blocking
 def structure(evidence: Evidence) -> _Found:
-    """The main instructions are equal in number before and after."""
+    """The main instructions are equal in number before and after. Also shown,
+    never checked: the synchronization instructions before and after, and the
+    plan's probes the instrumented kernel does not hold (compiled away)."""
     original, instrumented = evidence.kernel
     counts = {
         name: (original.instructions.get(name, 0), instrumented.instructions.get(name, 0))
@@ -97,6 +130,18 @@ def structure(evidence: Evidence) -> _Found:
             "inst": sum(i for _, i in counts.values()),
         },
         "by_instruction": {n: {"orig": o, "inst": i} for n, (o, i) in counts.items() if o or i},
+        "sync_instructions": {
+            n: {
+                "orig": original.instructions.get(n, 0),
+                "inst": instrumented.instructions.get(n, 0),
+            }
+            for n in evidence.platform.sync_instructions
+        },
+        "missing_probes": [
+            {"id": s.id, "file": s.file, "line": s.line, "before": s.before}
+            for s in evidence.plan.sites
+            if _tag(s) not in instrumented.probes
+        ],
         "kernel": instrumented.name,
     }
     problems = [
@@ -121,18 +166,13 @@ def structure(evidence: Evidence) -> _Found:
 def occupancy(evidence: Evidence) -> _Found:
     """Each compute unit still fits as many CTAs as before.
 
-    Shared memory the launch adds (dynamic) is the same for both builds but is
-    not in the compiled file; it comes from the collector's trace. Without it,
-    the counts in the summary leave it out (they are the most that could fit),
-    and the check fails when some size of it would fit fewer CTAs: more
-    registers do exactly when the counts without it already differ (more
-    shared memory of the launch only lowers the shared-memory limit, the same
-    for both builds); more static shared memory may for some size, so it fails.
+    The block size and the shared memory the launch adds (dynamic, the same for
+    both builds and not in the compiled file) are the recorded launch's: the
+    recorder writes them on the device (review 19), so no collector is needed.
     """
     original, instrumented = evidence.kernel
-    block = next((t.block for t in evidence.records.values() if all(t.block)), None)
-    dynamic = evidence.dynamic_shared
-    if block is None:
+    launch = next((t for t in evidence.records.values() if all(t.block)), None)
+    if launch is None or launch.dynamic_shared is None:
         problem = _problem(
             Check.OCCUPANCY,
             "how many CTAs fit cannot be worked out: the records give no block size",
@@ -140,9 +180,10 @@ def occupancy(evidence: Evidence) -> _Found:
             "user",
         )
         return {"ctas_per_sm": None}, [problem], _OCCUPANCY_NEXT
+    block, dynamic = launch.block, launch.dynamic_shared
     threads = block[0] * block[1] * block[2]
     fits = [
-        _fits(evidence.platform, threads, k.registers, k.shared + (dynamic or 0))
+        _fits(evidence.platform, threads, k.registers, k.shared + dynamic)
         for k in (original, instrumented)
     ]
     before, after = (min(f.values()) for f in fits)
@@ -152,22 +193,13 @@ def occupancy(evidence: Evidence) -> _Found:
         **{w: {"orig": o, "inst": i} for w, (o, i) in used.items()},
         "dynamic_shared": dynamic,
     }
-    if dynamic is not None:  # the counts are exact: fewer is fewer, and it is what grew
-        grew = [(w, o, i) for w, (o, i) in used.items() if i > o] if after < before else []
-    else:  # fewer for some size of the launch's shared memory: see the docstring
-        grew = [
-            (w, o, i) for w, (o, i) in used.items() if i > o and (w == "shared" or after < before)
-        ]
+    # The counts are exact: fewer is fewer, and it is what grew.
+    grew = [(w, o, i) for w, (o, i) in used.items() if i > o] if after < before else []
     problems = [
         _problem(
             Check.OCCUPANCY,
-            f"the instrumented kernel uses more {what} ({o} before, {i} after)"
-            + (
-                f": {after} CTAs fit on a compute unit, {before} before"
-                if dynamic is not None
-                else ", which fits fewer CTAs for some sizes of the launch's shared memory; "
-                "without the collector's trace the tool does not know that size"
-            ),
+            f"the instrumented kernel uses more {what} ({o} before, {i} after): "
+            f"{after} CTAs fit on a compute unit, {before} before",
             Action.NONE,
             "user",
             measured={

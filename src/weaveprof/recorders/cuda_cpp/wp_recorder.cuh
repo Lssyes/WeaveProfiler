@@ -81,11 +81,13 @@
 //   WP_NSEGMENTS << K is below 2^32, or the cursor would wrap into another
 //   segment (checked at compile time below).
 //
-//   The six words after the last segment hold the grid and block size of the
-//   recorded launch. The reader compares them with the constants: in the
+//   The seven words after the last segment hold the grid and block size of the
+//   recorded launch, then the shared memory it was given at launch (dynamic,
+//   in bytes). The reader compares the sizes with the constants: in the
 //   counting build the warps beyond WP_NSEGMENTS are not counted, and in the
 //   final build a block of other than WP_WARPS_PER_CTA warps puts two warps
-//   in one segment. Neither shows anywhere else.
+//   in one segment. Neither shows anywhere else. The shared memory is what the
+//   occupancy check needs and the compiled file does not hold.
 //
 //   User code can move across a probe. The compiler keeps the probes in their
 //   order and keeps everything inside one together, but it may move the
@@ -244,6 +246,9 @@ struct KernelScope {
             uint32_t* info = header(WP_NSEGMENTS);
             info[0] = gridDim.x, info[1] = gridDim.y, info[2] = gridDim.z;
             info[3] = blockDim.x, info[4] = blockDim.y, info[5] = blockDim.z;
+            uint32_t dynamic;
+            asm volatile("mov.u32 %0, %%dynamic_smem_size;" : "=r"(dynamic));
+            info[6] = dynamic;
         }
         h[3] = 0;
         cur = anchor(WP_CURSOR_(segment, 1), WP_TAG_OPEN);

@@ -19,6 +19,8 @@ problems.
 
 `compiled_kernel` finds the profiled kernel in the two builds before the
 checks run: the pipeline needs its name for the collector's trace too.
+`launches_per_call` says whether that kernel's launches in the trace fit the
+traced calls; its problems go with the overhead check and the input.
 """
 
 from collections.abc import Callable
@@ -26,6 +28,7 @@ from typing import Any
 
 from weaveprof.checks._binary import compiled_kernel, occupancy, structure
 from weaveprof.checks._common import CheckResult, Evidence, Process, Run, _registered
+from weaveprof.checks._launches import launches_per_call
 from weaveprof.checks._output import output
 from weaveprof.checks._overhead import LIMIT_PCT, overhead
 from weaveprof.checks._records import records
@@ -39,6 +42,7 @@ __all__ = [
     "Process",
     "Run",
     "compiled_kernel",
+    "launches_per_call",
     "occupancy",
     "output",
     "overhead",

@@ -158,8 +158,12 @@ def run(
     of the program's is killed. The program's group is noted once, at the
     first check (every 0.2 s) that finds it running, and never read again.
     """
-    private_dir(out_dir)
     work_dir = copy_dir.parent
+    if work_dir.resolve() not in out_dir.resolve().parents:
+        # The run's files, the collector's report among them, stay in the working
+        # directory, which is the owner's only and removed by `clean` (review 18).
+        raise ValueError(f"{out_dir} is not inside the working directory {work_dir}")
+    private_dir(out_dir)
     plan_file = out_dir / "plan.json"
     fields = asdict(plan) | {"out_dir": str(out_dir), "lib_dir": str(work_dir / "lib")}
     plan_file.write_text(json.dumps(fields, indent=1))
