@@ -168,13 +168,12 @@ class Nvidia:
             trusted = _trusted_nsys()
         except PermissionError as error:
             return False, str(error)
-        asked = subprocess.run(["sudo", "-n", "-l", trusted], capture_output=True, text=True)
-        if asked.returncode != 0:
-            return False, (
-                "sudo -n may not run nsys here: it asks for a password, or nsys is not among "
-                "what this user may run"
-            )
-        return True, f"sudo -n may run {trusted}"
+        if not shutil.which("sudo"):
+            return False, "sudo is not on PATH"
+        # Not `sudo -n -l` here: every sudo the tool runs is one the user approved, and
+        # that one is the collector's. If sudo then refuses (a password, a rule), run 6
+        # fails, is run again with the trace only, and the call says so (code 2).
+        return True, f"{trusted} is root's alone; sudo -n will be asked for it in run 6"
 
     def read_binaries(self, files: Sequence[Path]) -> tuple[Instance, ...]:
         """Each function in each file's SASS (`cuobjdump -sass`), with its registers
