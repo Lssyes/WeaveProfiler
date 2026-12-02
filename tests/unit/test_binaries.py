@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from weaveprof.formats import records
 from weaveprof.frontends.cuda_cpp import CudaCpp
 from weaveprof.platforms import nvidia
 from weaveprof.platforms.nvidia import Nvidia
@@ -124,6 +125,26 @@ def test_a_tag_register_written_by_something_else_is_not_read_as_a_tag():
         "STG.E.EF.128 desc[UR38][R8.64], R12",
     ]
     assert nvidia._tags(body) == frozenset({0x5})
+
+
+def test_the_entry_and_exit_anchors_tags_are_read_from_their_plain_stores():
+    """The recorder's anchors are generic 16-byte stores (H20, example 48 with `entry`,
+    run 2026-1202-1039): only the anchors' own tags are kept from such stores, not the
+    clock record's that follows, nor a user's store of a small literal."""
+    body = [
+        "IMAD.MOV.U32 R18, RZ, RZ, 0x40000000",
+        "IMAD.MOV.U32 R20, RZ, RZ, R6",
+        "IMAD.MOV.U32 R22, RZ, RZ, 0x10000000",
+        "IMAD.MOV.U32 R23, RZ, RZ, RZ",
+        "VIADD R0, R0, 0x3",
+        "ST.E.128 desc[UR18][R10.64], R16",
+        "ST.E.128 desc[UR18][R2.64+0x10], R20",
+        "IMAD.MOV.U32 R14, RZ, RZ, 0x8000000",
+        "ST.E.128 desc[UR18][R4.64], R12",
+        "MOV R30, 0x7",
+        "ST.E.128 desc[UR4][R8.64], R28",  # the user's: not the recorder's tag
+    ]
+    assert nvidia._tags(body) == frozenset({records.TAG_OPEN, records.TAG_CLOSE})
 
 
 def test_the_compiled_files_that_name_the_kernel_are_found(tmp_path):

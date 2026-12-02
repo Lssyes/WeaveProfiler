@@ -81,7 +81,7 @@ class Timeline:
     # records (its probes' records), launches (of the kernel it saw), and the
     # header's flags unwrapped and stale (UI appendix 29, 30),
     # start_cycles (its entry cycle count), rate (ns per cycle) and rate_from
-    # (where the rate came from: decode.RATE_OWN, RATE_SM_FIT, RATE_OTHERS, RATE_NONE).
+    # (where the rate came from: RATE_OWN, RATE_SM_FIT, RATE_OTHERS, RATE_NONE below).
     warps: Any
     # Per declaration of probe.json, by its pointer ("/regions/3",
     # "/async/0/wait/1"): one row per execution: segment, start, end (ns),
@@ -108,6 +108,15 @@ class Timeline:
     grid: tuple[int, int, int]
     block: tuple[int, int, int]
     n_segments: int
+    # Bytes of shared memory the recorded launch added per CTA (dynamic), as the recorder
+    # read it on the device; None if no warp opened (the grid is zeros).
+    dynamic_shared: int | None
+
+
+# Where a warp's rate (ns per cycle, `Timeline.warps["rate_from"]`) came from: its own
+# two anchors, a fit over the warps on its SM, the median of other warps, or nowhere.
+# From RATE_OTHERS on, the warp's times are not measured: readers count those as unsure.
+RATE_OWN, RATE_SM_FIT, RATE_OTHERS, RATE_NONE = 0, 1, 2, 3
 
 
 @dataclass(frozen=True)

@@ -30,7 +30,9 @@ import shutil
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
+
+import numpy as np
 
 import weaveprof
 from weaveprof.formats.vocab import HardwareMode
@@ -125,6 +127,17 @@ def match_processes(data: CaptureData, processes: Sequence[dict]) -> dict[int, d
             "kernels": len(mine),
         }
     return found
+
+
+def profiled_launches(data: CaptureData, mangled: str, pids: Sequence[int]) -> dict[int, Any]:
+    """Per process of the run: the durations (ns) of the profiled kernel's launches in its
+    traced range, in order. The kernel is told by its mangled name, the compiled
+    instance's (other kernels in the range are left out); a process that launched it
+    none of the times has an empty array. Whether the counts fit the range is the
+    checks' (`checks.launches_per_call`)."""
+    named = [i for i, name in enumerate(data.mangled) if name == mangled]
+    mine = data.kernels[np.isin(data.kernels["name"], named)]
+    return {pid: (mine["end"] - mine["start"])[mine["pid"] == pid] for pid in sorted(set(pids))}
 
 
 def available(platform: Platform, mode: HardwareMode) -> tuple[bool, str]:

@@ -58,12 +58,17 @@ PROBE = ProbeSpec.model_validate(
 
 
 def make(
-    segments: dict, n_segments: int = 4, size_log2: int = K, grid=(0, 0, 0), block=(0, 0, 0)
+    segments: dict,
+    n_segments: int = 4,
+    size_log2: int = K,
+    grid=(0, 0, 0),
+    block=(0, 0, 0),
+    dynamic_shared: int = 0,
 ) -> records.Buffer:
     """segments: segment -> dict(t0 (ns), c0 (cycles), rate (ns per cycle), sm,
     records [(cycles, tag, aux)], end (cycles), closed, and for the header: full,
-    flags, launches, lost). `grid` and `block` go after the segments, as the
-    recorder writes them for the recorded launch."""
+    flags, launches, lost). `grid`, `block` and `dynamic_shared` go after the
+    segments, as the recorder writes them for the recorded launch."""
     raw = np.zeros(records.buffer_bytes(size_log2, n_segments), np.uint8)
     body = raw[: n_segments * 16 << size_log2]
     rows = body.view(records.RECORD).reshape(n_segments, 1 << size_log2)
@@ -85,7 +90,7 @@ def make(
         # A full segment is closed without an exit anchor ("full"); flags go into the state word.
         state = records.STATE_CLOSED if closed or d.get("full") else records.STATE_OPEN
         header[segment, :4] = [state | d.get("flags", 0), i, d.get("launches", 1), d.get("lost", 0)]
-    raw[-24:] = np.array([*grid, *block], "<u4").view(np.uint8)
+    raw[-28:] = np.array([*grid, *block, dynamic_shared], "<u4").view(np.uint8)
     return records.split(raw.tobytes(), size_log2, n_segments)
 
 
@@ -460,7 +465,7 @@ def test_a_segment_left_open_is_read_to_its_last_record():
     rows = raw.view(records.RECORD).reshape(buffer.records.shape)
     words = raw.view("<u4").reshape(len(rows), -1)
     words[0, 1] = 3  # the count as the recorder left it
-    full = bytes(raw) + bytes(4 * 6)
+    full = bytes(raw) + bytes(4 * 7)
     t = decode.timeline_of(records.split(full, K, 4), 2, PLAN)
     assert len(t.spans["/regions/0"]) == 2 and not t.warps["closed"][0]
 
@@ -570,3 +575,13 @@ def test_with_full_segments_the_summary_says_its_numbers_cover_only_what_was_rec
     assert "before" in s["partial"]["covers"]
     whole = decode.summarize(decode.timeline_of(two_warps(), 2, PLAN), PLAN, PROBE, None)
     assert whole["partial"] is None
+
+
+def test_the_launchs_shared_memory_is_carried_only_when_a_warp_opened():
+    """Review 19 item 2: the recorder reads the launch's dynamic shared memory on the
+    device, so the occupancy check needs no collector for it."""
+    opened = make(
+        {0: {"records": [], "end": 200}}, grid=(1, 1, 1), block=(64, 1, 1), dynamic_shared=4096
+    )
+    assert decode.timeline_of(opened, 2, PLAN).dynamic_shared == 4096
+    assert decode.timeline_of(make({}, dynamic_shared=0), 2, PLAN).dynamic_shared is None

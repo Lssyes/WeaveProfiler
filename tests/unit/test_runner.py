@@ -408,8 +408,9 @@ def test_the_working_directory_homes_and_runs_are_owner_only(tmp_path):
     """On a shared machine other users must not read a run's logs, results or the
     collector's report: the working directory, the copy's HOME and TMPDIR, and the
     run's out_dir are 0700, also when they were there already."""
-    source, inputs, work, out_dir = (tmp_path / n for n in ("src", "in", "work", "r1"))
-    for d in (source, inputs, work, out_dir):
+    source, inputs, work = (tmp_path / n for n in ("src", "in", "work"))
+    out_dir = work / "r1"
+    for d in (source, inputs, work):
         d.mkdir()
         d.chmod(0o755)
     (inputs / "run_once.py").write_text(PROGRAM)
@@ -417,7 +418,8 @@ def test_the_working_directory_homes_and_runs_are_owner_only(tmp_path):
     try:
         copy = runner.make_copy(source, inputs, work, "orig")
         (work / "home-orig" / "tmp").mkdir(parents=True)  # a HOME from an earlier run
-        for d in (work / "home-orig", work / "home-orig" / "tmp"):
+        out_dir.mkdir()
+        for d in (work / "home-orig", work / "home-orig" / "tmp", out_dir):
             d.chmod(0o755)
         outcome = runner.run(copy, spec(), RunPlan(calls=1), [], {}, out_dir)
     finally:
@@ -430,3 +432,11 @@ def test_the_working_directory_homes_and_runs_are_owner_only(tmp_path):
         "tmp": 0o700,
         "r1": 0o700,
     }
+
+
+def test_a_runs_directory_outside_the_working_directory_is_refused(copy, tmp_path):
+    """Review 18: a run's files, the collector's report among them, never land in
+    the artifact directory or anywhere but the owner-only working directory."""
+    with pytest.raises(ValueError, match="not inside the working directory"):
+        runner.run(copy, spec(), RunPlan(calls=1), [], {}, tmp_path / "artifacts" / "r1")
+    assert not (tmp_path / "artifacts").exists()

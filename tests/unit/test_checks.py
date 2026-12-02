@@ -28,6 +28,7 @@ from weaveprof.formats.feedback import Rejected
 from weaveprof.formats.probe import FileLine
 from weaveprof.formats.run import Tolerance
 from weaveprof.formats.vocab import Action, Check
+from weaveprof.frontends.base import ScopeSite
 from weaveprof.model import Instance
 
 X = np.arange(12, dtype="<f4").reshape(3, 4)
@@ -84,7 +85,11 @@ def evidence(tmp_path, orig=((X, X), (X, X)), inst=(X, X), times=None, gpus=None
             }
         )
     fields.pop("dtype", None)
-    timeline = dataclasses_replace(decode.timeline_of(two_warps(), 2, PLAN), block=(64, 1, 1))
+    timeline = dataclasses_replace(
+        decode.timeline_of(two_warps(), 2, PLAN),
+        block=(64, 1, 1),
+        dynamic_shared=fields.pop("dynamic_shared", 0),
+    )
     return checks.Evidence(
         probe=fields.pop("probe", PROBE),
         plan=fields.pop("plan", PLAN),
@@ -95,7 +100,6 @@ def evidence(tmp_path, orig=((X, X), (X, X)), inst=(X, X), times=None, gpus=None
         records=gpus if gpus is not None else {"0": timeline},
         platform=H20,
         kernel=fields.pop("kernel", (ORIG_KERNEL, INST_KERNEL)),
-        dynamic_shared=fields.pop("dynamic_shared", None),
     )
 
 
@@ -788,6 +792,28 @@ def test_the_probed_instance_is_found_by_its_probes_not_by_its_name():
     assert checks.compiled_kernel([ORIG_KERNEL], plain, PLAN, H20)[1].registers == 120
 
 
+def test_an_instance_that_only_calls_an_instrumented_function_is_not_the_profiled_one():
+    """Review 19 item 1: another kernel calling the instrumented function holds this
+    plan's probes too. The profiled kernel runs the entry function: it holds the
+    entry anchor, or a probe of the entry function."""
+    # The entry function (lines 5-9) holds no probe: only the anchor tells them apart.
+    plan = dataclasses_replace(PLAN, scopes=(ScopeSite("k", "k.cu", 5, True, (), (5, 9), 0),))
+    entry = kernel(probes=TAGS | {records.TAG_OPEN})
+    caller = kernel(name="_Z2l2v")
+    assert checks.compiled_kernel([ORIG_KERNEL], [caller, entry], plan, H20)[1] is entry
+    with pytest.raises(Rejected) as rejected:
+        checks.compiled_kernel([ORIG_KERNEL], [caller], plan, H20)
+    (problem,) = rejected.value.problems
+    assert "0 compiled kernels" in problem.what
+    assert [c["name"] for c in problem.measured["not_running_the_entry"]] == [caller.name]
+    # The entry function holds probe 1 (line 10): that tells them apart as well.
+    plan = dataclasses_replace(PLAN, scopes=(ScopeSite("k", "k.cu", 5, True, (), (5, 10), 0),))
+    calls_only = kernel(name="_Z2l2v", probes=TAGS - {1})
+    assert checks.compiled_kernel([ORIG_KERNEL], [calls_only, INST_KERNEL], plan, H20)[1] is (
+        INST_KERNEL
+    )
+
+
 def test_more_than_one_probed_instance_or_none_is_reported_not_guessed():
     two = [kernel(name="_Z1kILi1EEvv"), kernel(name="_Z1kILi2EEvv")]
     with pytest.raises(Rejected) as rejected:
@@ -813,6 +839,18 @@ def test_structure_counts_only_main_instructions(tmp_path):
     assert result.passed
     assert result.summary["main_instructions"] == {"orig": 4, "inst": 4}
     assert result.summary["by_instruction"] == {"HGMMA": {"orig": 4, "inst": 4}}
+    # Shown, never checked (review 19): barriers, and probes compiled away.
+    assert result.summary["sync_instructions"] == {
+        "SYNCS": {"orig": 0, "inst": 0},
+        "BAR": {"orig": 0, "inst": 0},
+    }
+    assert result.summary["missing_probes"] == []
+    moved = kernel(instructions={"HGMMA": 4, "SYNCS": 3}, probes=TAGS - {1})
+    shown = checks.structure(evidence(tmp_path / "s", kernel=(ORIG_KERNEL, moved)))
+    assert shown.passed and shown.summary["sync_instructions"]["SYNCS"] == {"orig": 0, "inst": 3}
+    assert shown.summary["missing_probes"] == [
+        {"id": 1, "file": "k.cu", "line": 10, "before": True}
+    ]
     fewer = kernel(instructions={"HGMMA": 3, "UTMALDG": 1})
     result = checks.structure(evidence(tmp_path / "b", kernel=(ORIG_KERNEL, fewer)))
     assert not result.passed and result.next
@@ -844,18 +882,14 @@ def test_occupancy_with_the_launchs_shared_memory_is_exact(tmp_path):
     assert loose.passed and loose.summary["ctas_per_sm"] == {"orig": 5, "inst": 5}
 
 
-def test_occupancy_without_the_launchs_shared_memory(tmp_path):
-    """Then only a limit that cannot be outweighed counts: more registers that fit
-    fewer CTAs by registers, or more static shared memory. 126 -> 128 registers is
-    the same allocation."""
+def test_occupancy_counts_with_the_recorded_launchs_shared_memory(tmp_path):
+    """The records carry the launch's shared memory (review 19): 126 -> 128 registers
+    is the same allocation; 16 more bytes of static shared memory with no dynamic
+    fit as many CTAs (8 by registers), so it passes: only fewer fails."""
     same = checks.occupancy(evidence(tmp_path, kernel=(kernel(registers=126), INST_KERNEL)))
-    assert same.passed and same.summary["dynamic_shared"] is None
-    fewer = checks.occupancy(evidence(tmp_path / "b", kernel=(ORIG_KERNEL, kernel(registers=136))))
-    (problem,) = fewer.problems
-    assert "for some sizes of the launch's shared memory" in problem.what
-    assert problem.measured["orig"] == 128 and problem.measured["inst"] == 136
+    assert same.passed and same.summary["dynamic_shared"] == 0
     shared = checks.occupancy(evidence(tmp_path / "c", kernel=(ORIG_KERNEL, kernel(shared=16))))
-    assert [p.measured["resource"] for p in shared.problems] == ["shared"]
+    assert shared.passed and shared.summary["ctas_per_sm"] == {"orig": 8, "inst": 8}
 
 
 def test_occupancy_needs_a_block_size(tmp_path):
@@ -864,12 +898,35 @@ def test_occupancy_needs_a_block_size(tmp_path):
     assert not result.passed and "no block size" in result.problems[0].what
 
 
-def test_more_registers_outweighed_by_another_limit_pass_without_the_launchs_shared_memory(
-    tmp_path,
-):
-    """100 KB of static shared memory fits 2 CTAs, whatever the launch adds; 136
-    registers would still fit 7 by registers. Fewer can never be the result."""
+def test_more_registers_outweighed_by_another_limit_pass(tmp_path):
+    """100 KB of static shared memory fits 2 CTAs; 136 registers would still fit 7 by
+    registers. Fewer is not the result."""
     big = 100 << 10
     pair = (dataclasses_replace(ORIG_KERNEL, shared=big), kernel(registers=136, shared=big))
     result = checks.occupancy(evidence(tmp_path, kernel=pair))
     assert result.passed and result.summary["ctas_per_sm"] == {"orig": 2, "inst": 2}
+
+
+# --- the profiled kernel's launches in the trace (review 18; UI 1.8 item 1) ---------
+
+
+def test_launches_fit_the_traced_calls_or_are_reported():
+    assert checks.launches_per_call({7: 16, 8: 16}, 16, None) == (1, [])
+    assert checks.launches_per_call({7: 32}, 16, 1) == (2, [])
+    n, problems = checks.launches_per_call({7: 16, 8: 15, 9: 0}, 16, None)
+    assert n is None
+    assert [(p.check, p.who, p.measured["pid"]) for p in problems] == [
+        (Check.OVERHEAD, "user", 8),
+        (Check.OVERHEAD, "user", 9),
+    ]
+    n, problems = checks.launches_per_call({7: 16, 8: 32}, 16, None)
+    assert n is None and "different number" in problems[0].what
+    # More than one a call: `launch` must say which, and be below that number.
+    n, (problem,) = checks.launches_per_call({7: 32}, 16, None)
+    assert (n, problem.check, problem.who, problem.where) == (
+        2,
+        Check.INPUT,
+        "agent",
+        "probe.json:/launch",
+    )
+    assert "launch 2" in checks.launches_per_call({7: 32}, 16, 2)[1][0].what

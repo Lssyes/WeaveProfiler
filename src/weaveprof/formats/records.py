@@ -11,7 +11,7 @@ and a test compares the two.
     segment s            starts at byte s * 16 * 2**segment_log2; one per warp
       record 0           the header: four u32: state and flags, count, launches, lost
       record 1..         16 bytes each: u64 clock, u32 tag, u32 aux
-    after the segments   six u32: grid x y z, block x y z
+    after the segments   seven u32: grid x y z, block x y z, dynamic shared memory (bytes)
 
 What the header asks of whoever builds and reads the buffer (written out at
 the top of wp_recorder.cuh):
@@ -23,7 +23,8 @@ the top of wp_recorder.cuh):
   above are the recorder's own tags;
 - `grid` and `block` are the size of the recorded launch: compare them with
   the constants of the build, or warps that were not counted, or two warps
-  sharing a segment, go unnoticed.
+  sharing a segment, go unnoticed. `dynamic_shared` is the shared memory the
+  launch added per CTA: the occupancy check's, which no compiled file holds.
 """
 
 from dataclasses import dataclass
@@ -45,11 +46,11 @@ TAG_OPEN = 0x4000_0000  # entry anchor: clock is the global timer in ns, aux the
 TAG_CLOSE = 0x0800_0000  # exit anchor: the same
 TAG_CLOCK = 0x1000_0000  # follows each anchor: the cycle counter at that moment
 
-_INFO_WORDS = 6
+_INFO_WORDS = 7
 
 
 def buffer_bytes(segment_log2: int, n_segments: int) -> int:
-    """How much the host maps: the segments, then the grid and block size."""
+    """How much the host maps: the segments, then the launch's sizes and shared memory."""
     return (n_segments * 16 << segment_log2) + 4 * _INFO_WORDS
 
 
@@ -66,6 +67,7 @@ class Buffer:
     records: np.ndarray  # [segment, index] of RECORD; index 0 is the header's place
     grid: tuple[int, int, int]
     block: tuple[int, int, int]
+    dynamic_shared: int  # bytes of shared memory the launch added per CTA
 
 
 def split(raw: bytes, segment_log2: int, n_segments: int) -> Buffer:
@@ -85,4 +87,5 @@ def split(raw: bytes, segment_log2: int, n_segments: int) -> Buffer:
         records=segments.view(RECORD).reshape(n_segments, 1 << segment_log2),
         grid=tuple(int(n) for n in info[0:3]),
         block=tuple(int(n) for n in info[3:6]),
+        dynamic_shared=int(info[6]),
     )

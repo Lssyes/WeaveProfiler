@@ -75,7 +75,7 @@ def test_split_takes_a_buffer_apart_by_segment():
     words[1, 0, 0] |= records.FLAG_STALE
     words[1, 1] = [0x89ABCDEF, 0x01234567, records.TAG_OPEN, 68]
     words[1, 2] = [7, 0, records.TAG_END | 9, 4]
-    raw[3 * 4 * 16 :].view("<u4")[:] = [78, 1, 1, 384, 1, 1]
+    raw[3 * 4 * 16 :].view("<u4")[:] = [78, 1, 1, 384, 1, 1, 197632]
 
     buffer = records.split(raw.tobytes(), segment_log2=2, n_segments=3)
     assert list(buffer.state) == [0, records.STATE_CLOSED, records.STATE_CLOSED]
@@ -89,6 +89,7 @@ def test_split_takes_a_buffer_apart_by_segment():
     assert (first["tag"], first["aux"]) == (records.TAG_OPEN, 68)
     assert (second["clock"], second["tag"], second["aux"]) == (7, records.TAG_END | 9, 4)
     assert (buffer.grid, buffer.block) == ((78, 1, 1), (384, 1, 1))
+    assert buffer.dynamic_shared == 197632  # what the launch added, bytes per CTA
 
 
 def test_split_reads_a_counting_buffer_as_headers_alone():
@@ -96,4 +97,4 @@ def test_split_reads_a_counting_buffer_as_headers_alone():
     raw[: 4 * 16].view("<u4").reshape(4, 4)[2] = [records.STATE_CLOSED, 519, 1, 0]
     buffer = records.split(raw.tobytes(), segment_log2=0, n_segments=4)
     assert list(buffer.count) == [0, 0, 519, 0] and buffer.records.shape == (4, 1)
-    assert records.buffer_bytes(0, 4) == 4 * 16 + 24
+    assert records.buffer_bytes(0, 4) == 4 * 16 + 28

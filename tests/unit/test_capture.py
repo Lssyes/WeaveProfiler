@@ -59,7 +59,7 @@ def test_the_launcher_reads_the_devices_inside_the_run_after_wrap(tmp_path, fake
     (inputs / "probe.json").write_text("{}")
     (inputs / "run.json").write_text("{}")
     copy = runner.make_copy(source, inputs, tmp_path / "work", "orig")
-    out_dir = tmp_path / "r1"
+    out_dir = copy.parent / "r1"
     raw = out_dir / capture.RAW_DIR
     raw.mkdir(parents=True)
     raw.chmod(0o755)  # there already, readable by others: the launcher makes it the owner's only
@@ -164,7 +164,7 @@ def test_a_secret_in_the_collectors_report_is_found_by_name_and_the_report_delet
     (inputs / "probe.json").write_text("{}")
     (inputs / "run.json").write_text("{}")
     copy = runner.make_copy(source, inputs, tmp_path / "work", "orig")
-    out_dir = tmp_path / "r1"
+    out_dir = copy.parent / "r1"
     spec = RunSpec(
         run=[sys.executable, "-c", "pass"],
         env={"WP_PASS_ALONG": "FAKE-canary-value-not-a-real-secret"},
@@ -197,3 +197,13 @@ def test_capture_data_carries_kernel_facts_only():
     from weaveprof.platforms.nvidia import KERNEL
 
     assert KERNEL.names == ("pid", "device", "start", "end", "name")
+
+
+def test_the_profiled_kernels_launches_are_taken_by_its_mangled_name_per_process(tmp_path):
+    """Other kernels in the range are left out; a process that never launched it has
+    none (review 18)."""
+    raw = tmp_path / capture.RAW_DIR
+    make_export(raw)
+    data = capture.read(H20, tmp_path)
+    found = capture.profiled_launches(data, "_Z4gemmv", [100, 101, 102])
+    assert {pid: d.tolist() for pid, d in found.items()} == {100: [600], 101: [], 102: []}
