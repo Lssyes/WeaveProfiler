@@ -310,11 +310,20 @@ def _trusted_nsys() -> str:
     path = Path(os.path.realpath(_nsys()))
     for p in [path, *path.parents]:
         _root_alone(p)
-    install = path.parent.parent if path.parent.name in ("bin", "host-linux-x64") else path.parent
-    for root, dirs, files in os.walk(install):
+    for root, dirs, files in os.walk(_install_root(path)):
         for name in dirs + files:
             _root_alone(Path(root) / name)
     return str(path)
+
+
+def _install_root(path: Path) -> Path:
+    """The installation the real nsys file belongs to: the version's directory above its
+    bin/, host-*/ or target-*/ directory (H20: .../nsight-systems/2026.1.3/ above
+    target-linux-x64/nsys, S0), else the file's own directory."""
+    here = path.parent
+    if here.name == "bin" or here.name.startswith(("host-", "target-")):
+        return here.parent
+    return here
 
 
 def _root_alone(path: Path) -> None:

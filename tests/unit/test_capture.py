@@ -437,3 +437,15 @@ def test_only_the_listed_injection_variables_come_back_from_the_collector():
         "NSYS_A": "1",
         "CUPTI_B": "2",
     }
+
+
+def test_the_whole_nsys_installation_is_what_must_be_roots():
+    """S0 on H20: the real file is .../nsight-systems/2026.1.3/target-linux-x64/nsys; the
+    libraries it loads are under host-linux-x64 too, so the version's directory is checked."""
+    from weaveprof.platforms.nvidia import _install_root
+
+    version = Path("/opt/nvidia/nsight-systems/2026.1.3")
+    assert _install_root(version / "target-linux-x64" / "nsys") == version
+    assert _install_root(version / "host-linux-x64" / "nsys") == version
+    assert _install_root(Path("/usr/local/cuda/bin/nsys")) == Path("/usr/local/cuda")
+    assert _install_root(Path("/opt/tools/nsys")) == Path("/opt/tools")
