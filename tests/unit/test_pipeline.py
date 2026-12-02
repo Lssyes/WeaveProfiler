@@ -182,7 +182,7 @@ def test_hardware_asked_for_and_not_possible_runs_through_and_ends_with_code_2(c
     source, inputs, out, _ = call
     why = "sudo -n may not run nsys here"
 
-    def available(platform, mode, full_sudo=False):  # no collector; for sudo: not allowed
+    def available(platform, mode, full_sudo=False, protected=None):  # for sudo: not allowed
         return False, why if mode == HardwareMode.SUDO else "no collector here"
 
     monkeypatch.setattr(pipeline.capture, "available", available)
@@ -192,7 +192,9 @@ def test_hardware_asked_for_and_not_possible_runs_through_and_ends_with_code_2(c
     (problem,) = json.loads((out / "feedback.json").read_text())["problems"]
     assert problem["check"] == "environment" and why in problem["what"]
     summary = json.loads((out / "summary.json").read_text())
-    assert summary["env"]["hardware"] == {"mode": "sudo", "refused": why}
+    hardware = dict(summary["env"]["hardware"])
+    assert hardware.pop("fs_protected")["read_by"] == "/proc/sys/fs"  # read once, said
+    assert hardware == {"mode": "sudo", "refused": why}
     assert summary["per_gpu"][0]["hardware"] == {"available": False, "why": f"not collected: {why}"}
     assert all(c["pass"] for c in summary["checks"].values())
     assert (out / "overview.png").exists() and not (out / "records.bin").exists()
@@ -228,7 +230,7 @@ def test_collected_hardware_is_placed_on_the_records_and_weighted_by_region(call
 
     source, inputs, out, _ = call
     monkeypatch.setattr(
-        pipeline.capture, "available", lambda platform, mode, full=False: (True, "here")
+        pipeline.capture, "available", lambda platform, mode, full=False, prot=None: (True, "here")
     )
     real_run = pipeline._Call._run
 
@@ -523,3 +525,20 @@ def test_a_raised_run_whose_runner_fails_is_still_checked_and_turns_sudo_off(cal
     (problem,) = json.loads((out / "feedback.json").read_text())["problems"]
     assert "the run itself failed: OSError: the runner broke" in problem["what"]
     assert pipeline.capture.sudo_off() is not None
+
+
+def test_a_listed_full_sudo_is_reused_when_given_and_said(call, monkeypatch):
+    """Review 24, fourth recheck: an answer of `sudo -n -l` already asked is passed in
+    explicitly; it is not asked again, and the summary says whose answer it reused."""
+    source, inputs, out, _ = call
+    _sudo_available(monkeypatch)
+    asked = []
+    monkeypatch.setattr(pipeline.capture, "full_sudo", lambda p: asked.append(1) or True)
+    monkeypatch.setattr(pipeline.capture, "command_prefix", lambda *a, **k: [])
+    monkeypatch.setattr(pipeline.capture, "root_entries", lambda skip, *a, **k: {})
+    when = "2026-12-02 20:41 +0800 (S2)"
+    pipeline.profile(source, inputs, HardwareMode.SUDO, out, known_full_sudo=(True, when))
+    summary = json.loads((out / "summary.json").read_text())
+    assert asked == [] and summary["env"]["hardware"]["full_sudo_from"] == when
+    assert any(f"the result of {when} is reused: full" in n for n in summary["notices"])
+    assert summary["env"]["hardware"]["fs_protected"]["read_by"] == "/proc/sys/fs"

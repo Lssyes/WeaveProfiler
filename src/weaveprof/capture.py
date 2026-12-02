@@ -117,7 +117,7 @@ def launch(
     devices = vendor.hardware_devices(os.environ) if hardware else []
     raised = None
     if hardware and mode == HardwareMode.SUDO:  # one check: the summary's, and what is run
-        facts = vendor.collector_facts(mode, platform, full_sudo) | {"fs_protected": fs_protected()}
+        facts = vendor.collector_facts(mode, platform, full_sudo)
         (raw_dir.parent / COLLECTOR_FILE).write_text(json.dumps(facts, indent=1))
         if "refused" in facts:
             raise PermissionError(facts["refused"])
@@ -315,27 +315,53 @@ def profiled_windows(data: CaptureData, mangled: str, pid: int) -> list[tuple[in
     return [(int(s), int(e)) for s, e in zip(mine["start"], mine["end"], strict=True)]
 
 
-def available(platform: Platform, mode: HardwareMode, full_sudo: bool = False) -> tuple[bool, str]:
+def available(
+    platform: Platform, mode: HardwareMode, full_sudo: bool = False, protected: dict | None = None
+) -> tuple[bool, str]:
     """Whether `mode` works on this machine right now, and if not, why (UI 3.4). The sudo
     mode is not, once a raised run here has failed its checks (`turn_sudo_off`), nor where
-    the kernel does not protect links and files in world-writable sticky directories."""
+    the kernel's protections of links and files in world-writable sticky directories are not
+    both known to be on (`protected_status`, read once: pass it when read already)."""
     if mode == HardwareMode.SUDO:
         if (off := sudo_off()) is not None:
             return False, sudo_off_text(off)
-        protected = fs_protected()
-        if not all((v or 0) >= 1 for v in protected.values()):
+        protected = protected if protected is not None else protected_status(platform, full_sudo)
+        values = {k: protected.get(k) for k in PROTECTED_KEYS}
+        if not all((v or 0) >= 1 for v in values.values()):
+            if any(v is None for v in values.values()):
+                why = (
+                    f"fs.protected_symlinks and fs.protected_regular are root's 0600, a normal "
+                    f"user cannot read them, and they could not be read with sudo either "
+                    f"({protected.get('why')})"
+                )
+            else:
+                why = f"the kernel's protections are not both on here ({values})"
             return False, (
-                f"the kernel's protections for world-writable sticky directories are not all "
-                f"on here ({protected}): a raised collector makes files in /tmp and /dev/shm, "
-                "which others could then redirect or take first; the sudo mode is not offered "
-                "(review 24, second recheck)"
+                f"{why}: a raised collector makes files in /tmp and /dev/shm, which others "
+                "could then redirect or take first; the sudo mode is not offered (review 24)"
             )
     return vendor_of(platform).available(mode, platform, full_sudo)
 
 
-# Read before sudo, as anyone may (review 24, second recheck): root makes files in /tmp and
+PROTECTED_KEYS = ("protected_symlinks", "protected_regular")
+
+
+def protected_status(platform: Platform, full_sudo: bool = False) -> dict:
+    """The two values and how they were read: from /proc/sys/fs as the caller where it can
+    (no sudo); where it cannot (root's 0600) and the caller has full sudo, once with the
+    description's sysctl under sudo (read only: `protected_by_sudo`)."""
+    found = fs_protected()
+    if all(v is not None for v in found.values()):
+        return found | {"read_by": "/proc/sys/fs"}
+    if not full_sudo:
+        return found | {"read_by": None, "why": "root's 0600: a normal user cannot read them"}
+    return vendor_of(platform).protected_by_sudo(platform, full_sudo)
+
+
+# Read before sudo (review 24, second and fourth rechecks): root makes files in /tmp and
 # /dev/shm while it collects; these keep it from following another user's link there, or
-# writing into a file another user made first.
+# writing into a file another user made first. The kernel makes them root's 0600: a normal
+# user reads None, and `protected_status` then reads them once with sudo.
 PROTECTED = ("/proc/sys/fs/protected_symlinks", "/proc/sys/fs/protected_regular")
 
 

@@ -409,7 +409,6 @@ def test_with_sudo_the_program_gets_its_own_environment_back_from_a_private_file
     assert env.get("TMPDIR") != str(raw / "tmp")
     facts = json.loads((raw.parent / capture.COLLECTOR_FILE).read_text())
     assert facts["collector"] == str(tools / "nsys") and facts["full_sudo"]
-    assert facts["fs_protected"] == {"protected_symlinks": 1, "protected_regular": 1}
     # The program's first step noted where nsys told its injection to keep files.
     entered = json.loads((raw / capture.ENTER_FILE).read_text())
     assert entered == {"NSYS_AGENT_TMP_DIR": str(raw / "tmp")}
@@ -999,3 +998,43 @@ def test_the_launcher_starts_no_sudo_when_its_one_check_refuses(tmp_path, tools,
         capture.launch(H20, HardwareMode.SUDO, False, raw, ["true"], full_sudo=True)
     facts = json.loads((raw.parent / capture.COLLECTOR_FILE).read_text())
     assert "not there" in facts["refused"] and not (tools / "sudo_args.txt").exists()
+
+
+def test_the_protections_are_read_with_sudo_only_where_the_caller_cannot(tmp_path, monkeypatch):
+    """Review 24, fourth recheck: /proc/sys/fs/protected_* are root's 0600; with full sudo they
+    are read once with the description's sysctl, by its real path, checked like the collector:
+    `sudo -n <sysctl> -n fs.protected_symlinks fs.protected_regular`, read only."""
+    from weaveprof.platforms import nvidia
+
+    asked = []
+
+    def sysctl(command):
+        asked.append(command)
+        return 0, "1\n2\n", ""
+
+    monkeypatch.setattr(nvidia, "_sudo_sysctl", sysctl)
+    readable = capture.protected_status(H20, True)
+    assert readable["read_by"] == "/proc/sys/fs" and asked == []  # the caller could read them
+    gone = tmp_path / "unreadable"  # stands for root's 0600: not there to this user
+    monkeypatch.setattr(
+        capture, "PROTECTED", (str(gone / "protected_symlinks"), str(gone / "protected_regular"))
+    )
+    unread = capture.protected_status(H20, False)
+    assert unread["protected_symlinks"] is None and "root's 0600" in unread["why"] and asked == []
+    ok, why = capture.available(H20, HardwareMode.SUDO, False, unread)
+    assert not ok and "a normal user cannot read them" in why
+    _, sysctl_file = _install(tmp_path)  # a stand-in, out of reach as the collector's is
+    described = H20.model_copy(update={"sudo_sysctl": str(sysctl_file)})
+    found = capture.protected_status(described, True)
+    real = str(sysctl_file.resolve())
+    assert asked == [["sudo", "-n", real, "-n", "fs.protected_symlinks", "fs.protected_regular"]]
+    assert (found["protected_symlinks"], found["protected_regular"]) == (1, 2)
+    assert found["read_by"] == f"sudo -n {real} -n"
+    monkeypatch.setattr(nvidia, "_sudo_sysctl", lambda c: (1, "", "sudo: a password is required"))
+    failed = capture.protected_status(described, True)
+    assert failed["protected_regular"] is None and "a password is required" in failed["why"]
+    zero = {"protected_symlinks": 0, "protected_regular": 1}
+    ok, why = capture.available(described, HardwareMode.SUDO, True, zero)
+    assert not ok and "not both on" in why
+    none = described.model_copy(update={"sudo_sysctl": None})
+    assert "names no sysctl" in capture.protected_status(none, True)["why"]

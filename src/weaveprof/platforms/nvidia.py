@@ -258,6 +258,9 @@ class Nvidia:
             return True, f"nsys at {found} can sample GPU metrics as this user"
         return False, f"unknown hardware mode {mode}"
 
+    def protected_by_sudo(self, platform: Platform, full_sudo: bool) -> dict[str, Any]:
+        return protected_by_sudo(platform, full_sudo)
+
     def collector_facts(
         self, mode: HardwareMode, platform: Platform, full_sudo: bool = False
     ) -> dict[str, Any]:
@@ -436,6 +439,56 @@ def _trusted_nsys(platform: Platform, full_sudo: bool) -> tuple[str, list[str], 
     trust = _Trust(uid, _caller_groups(uid), lenient=True, lenient_others=alone)
     real = trust.collector(given)
     return str(real), sorted(trust.not_root.values()), trust.waived, True
+
+
+# Read under sudo where the caller cannot read them (root's 0600 on every Linux): these two
+# names, fixed, nothing set (no "="); review 24, fourth recheck.
+PROTECTED_NAMES = ("fs.protected_symlinks", "fs.protected_regular")
+
+
+def protected_by_sudo(platform: Platform, full_sudo: bool) -> dict[str, Any]:
+    """The two values, read once with `sudo -n <sysctl> -n <the two names>`: the sysctl the
+    description names (`sudo_sysctl`), its real path, checked as the collector's is (`_Trust`:
+    nothing on its way any user but the caller could change). Only with full sudo. Returns
+    {name: int or None, "read_by": how, and "why" when not read}."""
+    found: dict[str, Any] = {n.split(".")[1]: None for n in PROTECTED_NAMES}
+    if not full_sudo:
+        return found | {"read_by": None, "why": NEEDS_FULL_SUDO}
+    if not platform.sudo_sysctl:
+        return found | {"read_by": None, "why": f"{platform.name}'s description names no sysctl"}
+    try:
+        real, not_root = _trusted_reader(Path(platform.sudo_sysctl))
+    except (PermissionError, FileNotFoundError) as error:
+        return found | {"read_by": None, "why": str(error)}
+    command = ["sudo", "-n", real, "-n", *PROTECTED_NAMES]
+    assert not any("=" in a for a in command[3:])  # read only
+    code, out, err = _sudo_sysctl(command)
+    values = out.split()
+    how = {"read_by": f"sudo -n {real} -n", "sysctl_not_root_owned": not_root}
+    if code or len(values) != 2 or not all(v.isdigit() for v in values):
+        why = f"sudo -n {real} -n ... gave exit {code}, {len(values)} values: {err.strip()[:200]}"
+        return found | how | {"why": why}
+    return dict(zip(found, map(int, values), strict=True)) | how
+
+
+def _sudo_sysctl(command: list[str]) -> tuple[int, str, str]:
+    """The one read-only sudo besides the collector and the listing (tests stand it in)."""
+    done = subprocess.run(command, capture_output=True, text=True)
+    return done.returncode, done.stdout, done.stderr
+
+
+def _trusted_reader(given: Path) -> tuple[str, list[str]]:
+    """The real path of a program sudo is to run for reading, and the places on its way root
+    does not own: each directory and link hop on the way and the file itself, as for the
+    collector (full sudo: what only the caller could change is recorded; what anyone could
+    change refused unless the caller logs in alone)."""
+    uid = os.getuid()
+    trust = _Trust(uid, _caller_groups(uid), lenient=True, lenient_others=_only_login_user(uid))
+    real = trust.resolve(given)
+    if real is None or not real.is_file():
+        raise FileNotFoundError(f"{given} does not lead to a file")
+    trust.check(real, above=False)
+    return str(real), sorted(trust.not_root.values())
 
 
 def _full_sudo() -> bool:

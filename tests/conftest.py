@@ -34,6 +34,7 @@ def no_real_sudo(monkeypatch):
     from weaveprof.platforms import nvidia
 
     monkeypatch.setattr(nvidia, "_sudo_listing", lambda: (1, ""))
+    monkeypatch.setattr(nvidia, "_sudo_sysctl", lambda command: (1, "", "no sudo in tests"))
 
 
 @pytest.fixture(autouse=True)

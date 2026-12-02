@@ -71,6 +71,9 @@ class Platform(Strict):
     # sudo mode is not offered on this device.
     sudo_collector: str | None
     curves: tuple[HardwareCurve, ...]
+    # The sysctl `sudo` may run to read fs.protected_symlinks and fs.protected_regular where
+    # the caller cannot (root's 0600), by its full path; read-only, those two names only.
+    sudo_sysctl: str | None = None
 
 
 class Vendor(Protocol):
@@ -148,6 +151,10 @@ class Vendor(Protocol):
         self, mode: HardwareMode, platform: Platform, full_sudo: bool = False
     ) -> tuple[bool, str]:
         """Whether this mode works on this machine right now, and why not (UI 3.4)."""
+
+    def protected_by_sudo(self, platform: Platform, full_sudo: bool) -> dict:
+        """fs.protected_symlinks and fs.protected_regular read with the description's sysctl
+        under sudo (only with full sudo), and how; None for a value not read."""
 
     def collector_facts(
         self, mode: HardwareMode, platform: Platform, full_sudo: bool = False

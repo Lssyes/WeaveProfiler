@@ -79,9 +79,17 @@ NOT_DONE = ("register-spill flags", "Perfetto trace", "seal")
 
 
 def profile(
-    source_dir: Path, input_dir: Path, hardware: HardwareMode, out_dir: Path | None
+    source_dir: Path,
+    input_dir: Path,
+    hardware: HardwareMode,
+    out_dir: Path | None,
+    known_full_sudo: tuple[bool, str] | None = None,
 ) -> ProfileResult:
     """Profile the kernel named in `<input_dir>/probe.json` (UI 3.1).
+
+    `known_full_sudo`, for the sudo mode: (whether the caller has full password-free sudo,
+    when that was listed), from a `sudo -n -l` already asked on this machine for the same
+    approval; then it is not asked again, and the summary says whose answer it reused.
 
     `source_dir` is only read and copied. `input_dir` holds what the agent
     wrote and must be outside `source_dir`. `out_dir` defaults to a new
@@ -96,7 +104,7 @@ def profile(
     try:
         artifacts = _artifact_dir(input_dir, out_dir)
         work = runner.private_dir(Path(tempfile.mkdtemp(prefix="weaveprof-")))
-        call = _Call(Path(source_dir), Path(input_dir), hardware, artifacts, work)
+        call = _Call(Path(source_dir), Path(input_dir), hardware, artifacts, work, known_full_sudo)
         code = call.run()
         _keep_secrets_out(artifacts, code)
         return _result(code, host, artifacts, call.failed)
@@ -166,8 +174,16 @@ class _Call:
     """One profile call's state while its steps run."""
 
     def __init__(
-        self, source: Path, inputs: Path, hardware: HardwareMode, artifacts: Path, work: Path
+        self,
+        source: Path,
+        inputs: Path,
+        hardware: HardwareMode,
+        artifacts: Path,
+        work: Path,
+        known_full_sudo: tuple[bool, str] | None = None,
     ) -> None:
+        self.known_full_sudo = known_full_sudo
+        self.protected: dict = {}  # fs.protected_*, read once (env.hardware.fs_protected)
         self.source, self.inputs, self.hardware = source, inputs, hardware
         self.artifacts, self.work = artifacts, work
         self.logs = runner.private_dir(artifacts / "logs")
@@ -199,8 +215,18 @@ class _Call:
         hardware_why = None
         if self.hardware != HardwareMode.OFF:
             if self.hardware == HardwareMode.SUDO and capture.sudo_off() is None:
-                self.full_sudo = capture.full_sudo(platform)  # the one listing of the call
-            ok, why_not = capture.available(platform, self.hardware, self.full_sudo)
+                if self.known_full_sudo is not None:  # an answer already listed: not asked
+                    self.full_sudo, when = self.known_full_sudo
+                    said = "full" if self.full_sudo else "not full"
+                    self.notices.append(
+                        f"sudo -n -l not asked: the result of {when} is reused: {said}"
+                    )
+                else:
+                    self.full_sudo = capture.full_sudo(platform)  # the one listing of the call
+                self.protected = capture.protected_status(platform, self.full_sudo)
+            ok, why_not = capture.available(
+                platform, self.hardware, self.full_sudo, self.protected or None
+            )
             hardware_why = None if ok else f"not collected: {why_not}"
             if not ok and self.hardware == HardwareMode.SUDO:
                 self.collector_facts = {"refused": why_not}
@@ -660,6 +686,8 @@ class _Call:
                 # does not own (user's decision 29: said, not hidden).
                 "hardware": {"mode": self.hardware.value}
                 | self.collector_facts
+                | ({"fs_protected": self.protected} if self.protected else {})
+                | ({"full_sudo_from": self.known_full_sudo[1]} if self.known_full_sudo else {})
                 | ({"checks_after_run": self.raised_checks} if self.raised_checks else {}),
                 "collector": trace.source if trace else None,
                 "wrap": list(spec.wrap),
