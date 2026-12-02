@@ -1,0 +1,205 @@
+"""The pipeline without a GPU: a small program stands in for the tested one.
+
+It does what the helper and the recorder would: it reads the run's plan, writes
+result.json with call times and the saved outputs, and, in the instrumented
+copy, the record buffer (the counting build's headers, or the final build's
+records, from the constants the injector wrote into the copy). The compiled
+kernel is given (no disassembler here); there is no collector trace.
+"""
+
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from weaveprof import checks, pipeline
+from weaveprof.formats import records
+from weaveprof.formats.vocab import Action, Check, ExitCode, HardwareMode
+from weaveprof.model import Instance
+
+SOURCE = """\
+__global__ void k(float* x) {
+    int i = threadIdx.x;
+    x[i] = 1.0f;
+    x[i] += 2.0f;
+}
+"""
+
+# What the helper and the recorder would leave. Two warps (64 threads, one CTA);
+# each records its anchors and one execution of the region (probes 1 and 2).
+PROGRAM = r"""
+import json, os, re, struct, sys
+plan = json.load(open(os.environ["WEAVEPROF_RUNONCE"]))
+out = os.path.join(plan["out_dir"], f"process-{os.getpid()}")
+os.makedirs(out)
+source = open("k.cu").read()
+instrumented = "WP_NSEGMENTS" in source
+inst_us = float(os.environ.get("INST_US", "102"))
+result = {"pid": os.getpid(), "device": {"ordinal": 0, "uuid": "u0"}, "outputs": {},
+          "call_us": [500.0] * 3 + [inst_us if instrumented else 100.0] * (plan["calls"] - 3)}
+for call in plan.get("save_outputs") or ():
+    file = f"x.{call}.bin"
+    open(os.path.join(out, file), "wb").write(struct.pack("<4f", 3, 3, 3, 3))
+    result["outputs"][str(call)] = {"x": {"file": file, "dtype": "<f4", "shape": [4], "bytes": 16}}
+if plan.get("record_call"):
+    n = int(re.search(r"#define WP_NSEGMENTS (\d+)u", source).group(1))
+    log2 = re.search(r"#define WP_SEGMENT_LOG2 (\d+)", source)
+    log2 = int(log2.group(1)) if log2 else 0
+    seg = 16 << log2
+    buf = bytearray(n * seg + 28)
+    for w in range(2):
+        base = w * seg
+        struct.pack_into("<4I", buf, base, 2, 7, 1, 0)  # closed, 7 records, 1 launch, 0 lost
+        if log2:
+            t0, c0 = 1_000_000 + 10 * w, 5000
+            rows = [(t0, 0x40000000, 3), (c0, 0x10000000, 0), (c0 + 100, BEGIN, 0),
+                    (c0 + 600, END, 0), (t0 + 2000, 0x08000000, 3), (c0 + 1000, 0x10000000, 0)]
+            for i, (clock, tag, aux) in enumerate(rows, start=1):
+                struct.pack_into("<QII", buf, base + 16 * i, clock, tag, aux)
+    struct.pack_into("<7I", buf, n * seg, 1, 1, 1, 64, 1, 1, 0)
+    open(os.path.join(out, "records.bin"), "wb").write(bytes(buf))
+    result["records"] = {"file": "records.bin"}
+json.dump(result, open(os.path.join(out, "result.json"), "w"))
+"""
+
+
+@pytest.fixture
+def call(tmp_path, monkeypatch):
+    """Source, inputs and artifact directory; the compiled kernel is given."""
+    source, inputs = tmp_path / "src", tmp_path / "in"
+    source.mkdir()
+    inputs.mkdir()
+    (source / "k.cu").write_text(SOURCE)
+    digest = hashlib.sha256(SOURCE.encode()).hexdigest()
+    probe = {
+        "kernel": "k",
+        "sources": {"k.cu": f"sha256:{digest}"},
+        "regions": [{"name": "work", "file": "k.cu", "lines": [3, 4]}],
+    }
+    (inputs / "probe.json").write_text(json.dumps(probe))
+    run = {"build": ["true"], "run": [sys.executable, "run_once.py"]}
+    (inputs / "run.json").write_text(json.dumps(run))
+    tags = {}
+
+    def given(original, instrumented, plan, platform):
+        ids = [s.id | (0 if s.before else records.TAG_END) for s in plan.sites]
+        tags["ids"] = ids
+        name = "_Z1kPf"
+        orig = Instance(Path("k.o"), name, "sm_90a", 32, 0, {"HGMMA": 0}, frozenset())
+        inst = Instance(Path("k.o"), name, "sm_90a", 32, 0, {}, frozenset(ids))
+        return orig, inst
+
+    monkeypatch.setattr(checks, "compiled_kernel", given)
+    monkeypatch.setattr(pipeline.capture, "available", lambda *a: (False, "no collector here"))
+    monkeypatch.setattr(pipeline, "DEFAULT_RUNS", tmp_path / "runs")
+
+    def write_program(begin, end):
+        text = PROGRAM.replace("BEGIN", str(begin)).replace("END", str(end))
+        (inputs / "run_once.py").write_text(text)
+
+    # The plan's probe ids, as the injector numbers them: 1 before line 3, 2 after line 4.
+    write_program(1, 2 | records.TAG_END)
+    return source, inputs, tmp_path / "out", write_program
+
+
+def test_a_call_runs_through_to_summary_figure_and_kept_records(call):
+    source, inputs, out, _ = call
+    result = pipeline.profile(source, inputs, HardwareMode.OFF, out)
+    assert result.error is None, result.error
+    assert result.code == ExitCode.PASS and result.read == "summary.json"
+    summary = json.loads((out / "summary.json").read_text())
+    assert set(summary["checks"]) == {c.value for c in list(Check)[3:]}
+    assert all(c["pass"] for c in summary["checks"].values()), summary["checks"]
+    assert summary["time"]["overhead_pct"] == {"kernel": None, "call": 2.0, "basis": "call"}
+    assert summary["kernel"]["grid"] == [1, 1, 1] and summary["kernel"]["warps_per_cta"] == 2
+    assert summary["not_done"] == list(pipeline.NOT_DONE) and summary["flags"] == []
+    assert any("no collector trace" in n for n in summary["notices"])
+    for name in ("overview.png", "records.bin", "injected.diff", "input/probe.json"):
+        assert (out / name).is_file(), name
+    assert not (out / "feedback.json").exists()
+    logs = sorted(p.name for p in (out / "logs").iterdir())
+    assert "run6-record.log" in logs and "build-inst-final.log" in logs
+    assert set(result.files) >= {"summary.json", "overview.png", "records.bin"}
+
+
+def test_the_working_directory_is_removed_and_nothing_lands_outside(call, tmp_path):
+    source, inputs, out, _ = call
+    before = set(Path(pipeline.tempfile.gettempdir()).glob("weaveprof-*"))
+    pipeline.profile(source, inputs, HardwareMode.OFF, out)
+    assert set(Path(pipeline.tempfile.gettempdir()).glob("weaveprof-*")) == before
+    assert not list(out.rglob("raw")) and not list(out.rglob("process-*"))
+
+
+def test_an_original_that_does_not_build_is_the_agents_to_fix(call):
+    source, inputs, out, _ = call
+    run = json.loads((inputs / "run.json").read_text())
+    (inputs / "run.json").write_text(json.dumps(run | {"build": ["echo broken >&2; exit 2"]}))
+    result = pipeline.profile(source, inputs, HardwareMode.OFF, out)
+    assert (result.code, result.who, result.read) == (
+        ExitCode.AGENT_CAN_FIX,
+        "agent",
+        "feedback.json",
+    )
+    (problem,) = json.loads((out / "feedback.json").read_text())["problems"]
+    assert (problem["check"], problem["action"]) == (Check.BUILD.value, Action.FIX_BUILD.value)
+    assert "broken" in problem["measured"]["log_tail"]
+    assert not (out / "summary.json").exists()
+
+
+def test_a_build_command_not_found_is_the_users(call):
+    source, inputs, out, _ = call
+    run = json.loads((inputs / "run.json").read_text())
+    (inputs / "run.json").write_text(json.dumps(run | {"build": ["no-such-tool-anywhere"]}))
+    result = pipeline.profile(source, inputs, HardwareMode.OFF, out)
+    assert (result.code, result.who) == (ExitCode.STOP, "user")
+
+
+def test_overhead_beyond_the_limit_fails_with_feedback_and_keeps_no_records(call, monkeypatch):
+    source, inputs, out, _ = call
+    run = json.loads((inputs / "run.json").read_text())
+    (inputs / "run.json").write_text(json.dumps(run | {"env": {"INST_US": "130"}}))
+    result = pipeline.profile(source, inputs, HardwareMode.OFF, out)
+    assert result.code == ExitCode.AGENT_CAN_FIX and result.failed == (Check.OVERHEAD,)
+    feedback = json.loads((out / "feedback.json").read_text())
+    assert feedback["problems"][0]["check"] == "overhead" and feedback["next"]
+    assert (out / "summary.json").exists() and (out / "overview.png").exists()
+    assert not (out / "records.bin").exists()
+
+
+def test_hardware_counters_stop_the_call(call):
+    source, inputs, out, _ = call
+    result = pipeline.profile(source, inputs, HardwareMode.SUDO, out)
+    assert (result.code, result.who) == (ExitCode.STOP, "user")
+    (problem,) = json.loads((out / "feedback.json").read_text())["problems"]
+    assert problem["check"] == "environment"
+
+
+def test_a_bad_probe_json_is_reported_and_the_default_directory_used(call, tmp_path):
+    source, inputs, _, _ = call
+    (inputs / "probe.json").write_text("{")
+    result = pipeline.profile(source, inputs, HardwareMode.OFF, None)
+    assert result.code == ExitCode.AGENT_CAN_FIX
+    assert Path(result.out).parent == tmp_path / "runs"
+    assert Path(result.out).name.startswith("profile-")
+
+
+def test_the_engines_own_failure_is_code_3_never_raised(call, monkeypatch):
+    source, inputs, out, _ = call
+
+    def broken(*args):
+        raise RuntimeError("disk on fire")
+
+    monkeypatch.setattr(pipeline.decode, "read_timeline", broken)
+    result = pipeline.profile(source, inputs, HardwareMode.OFF, out)
+    assert result.code == ExitCode.INTERNAL and "disk on fire" in result.error
+
+
+def test_clean_empties_the_default_directory_only(tmp_path, monkeypatch):
+    runs = tmp_path / "runs"
+    (runs / "a").mkdir(parents=True)
+    (runs / "a" / "summary.json").write_text("x" * 10)
+    (runs / "b.txt").write_text("y" * 5)
+    monkeypatch.setattr(pipeline, "DEFAULT_RUNS", runs)
+    assert pipeline.clean() == 15 and runs.is_dir() and not list(runs.iterdir())

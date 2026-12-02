@@ -21,6 +21,12 @@ def load(name: str) -> Platform:
     return Platform.model_validate_json(file.read_text(encoding="utf-8"), by_name=False)
 
 
+def known() -> tuple[str, ...]:
+    """The names of the device descriptions there are."""
+    files = resources.files(__package__).iterdir()
+    return tuple(sorted(f.name[: -len(".json")] for f in files if f.name.endswith(".json")))
+
+
 def vendor_of(platform: Platform) -> Vendor:
     """The vendor implementation this device uses."""
     vendors = {vendor.name: vendor for vendor in VENDORS}

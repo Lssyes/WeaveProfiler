@@ -23,6 +23,9 @@ class Process:
 
     directory: Path
     result: dict[str, Any]
+    # Durations (ns) of the profiled kernel's launches in this process's timed calls,
+    # from the collector's trace (`capture.profiled_launches`); None without one.
+    kernel_ns: Any = None
 
 
 # One run: GPU label -> the process that used that GPU. The pipeline labels

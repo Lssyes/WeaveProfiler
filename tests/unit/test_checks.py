@@ -479,9 +479,11 @@ def test_overhead_within_the_limit_passes_on_the_call_basis(tmp_path):
     assert result.summary == {
         "pass": True,
         "limit_pct": 10.0,
+        "drift_limit_pct": 5.0,
         "basis": "call",
         "overhead_pct": 2.5,  # the median of 16 x 105 and 16 x 100 is 102.5
         "orig_drift_pct": 0.0,
+        "call_overhead_pct": 2.5,
         "by_gpu": {
             "0": {
                 "orig_median_us": 100.0,
@@ -678,12 +680,42 @@ def test_overhead_lists_declarations_in_probe_order_with_what_bears_on_cost(tmp_
 
 
 def test_overhead_fails_only_when_beyond_the_limit_against_both_original_runs(tmp_path):
-    """Run 1 at 100 µs, run 5 at 109 µs (drift 9%), instrumented at 116 µs:
-    +11% against the two together, but only +6.4% against run 5. Noise."""
-    times = {5: CALLS[:3] + [109.0] * 16, 3: CALLS[:3] + [116.0] * 16, 4: CALLS[:3] + [116.0] * 16}
+    """Run 1 at 100 µs, run 5 at 104.5 µs (drift 4.5%), instrumented at 113 µs:
+    +10.5% against the two together, but only +8.1% against run 5. Noise."""
+    times = {5: CALLS[:3] + [104.5] * 16, 3: CALLS[:3] + [113.0] * 16, 4: CALLS[:3] + [113.0] * 16}
     result = checks.overhead(evidence(tmp_path, times=times))
     assert result.passed
-    assert result.summary["by_gpu"]["0"]["against_each_run_pct"] == [16.0, 6.42]
+    assert result.summary["by_gpu"]["0"]["against_each_run_pct"] == [13.0, 8.13]
+
+
+def test_an_original_that_drifts_beyond_half_the_limit_is_not_judged(tmp_path):
+    """Review 15 recheck: 6% of drift was within the old 10% bound; the bound is now 5%."""
+    times = {5: CALLS[:3] + [106.0] * 16}
+    result = checks.overhead(evidence(tmp_path, times=times))
+    (problem,) = result.problems
+    assert problem.who == "user" and "half the limit" in problem.what
+    assert result.summary["orig_drift_pct"] == 6.0
+
+
+def test_with_the_trace_the_kernels_own_times_are_compared(tmp_path):
+    """UI 1.7: the kernel's durations from the trace decide; the calls are still shown.
+    Calls +2.5% (diluted), the kernel itself +12% against both runs: fails."""
+    found = evidence(tmp_path, times={3: CALLS[:3] + [105.0] * 16})
+    with_trace = []
+    runs = (*found.original, *found.instrumented)
+    for run, ns in zip(runs, (50_000, 50_000, 56_000, 56_000), strict=True):
+        with_trace.append(
+            {g: dataclasses_replace(p, kernel_ns=np.full(16, ns)) for g, p in run.items()}
+        )
+    traced = dataclasses_replace(
+        found, original=tuple(with_trace[:2]), instrumented=tuple(with_trace[2:])
+    )
+    result = checks.overhead(traced)
+    assert result.summary["basis"] == "kernel" and result.summary["overhead_pct"] == 12.0
+    assert result.summary["call_overhead_pct"] == 2.5
+    assert result.summary["by_gpu"]["0"]["orig_median_us"] == 50.0
+    (problem,) = result.problems
+    assert problem.measured["basis"] == "kernel" and "the kernel" in problem.what
 
 
 def test_a_stateful_call_needs_the_instrumented_build_to_agree_too(tmp_path):

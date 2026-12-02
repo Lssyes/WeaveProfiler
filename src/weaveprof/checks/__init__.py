@@ -30,13 +30,14 @@ from weaveprof.checks._binary import compiled_kernel, occupancy, structure
 from weaveprof.checks._common import CheckResult, Evidence, Process, Run, _registered
 from weaveprof.checks._launches import launches_per_call
 from weaveprof.checks._output import output
-from weaveprof.checks._overhead import LIMIT_PCT, overhead
+from weaveprof.checks._overhead import DRIFT_LIMIT_PCT, LIMIT_PCT, overhead
 from weaveprof.checks._records import records
 from weaveprof.formats.vocab import Check
 
 __all__ = [
     "CHECKS",
     "LIMIT_PCT",
+    "DRIFT_LIMIT_PCT",
     "CheckResult",
     "Evidence",
     "Process",

@@ -37,6 +37,8 @@ class Check(str, Enum):
     """What a problem is about: a blocking check (Spec 4.4) or an earlier step."""
 
     INPUT = "input"
+    BUILD = "build"  # run.json's build, or the program, did not run through (UI 4.3)
+    ENVIRONMENT = "environment"  # the machine cannot do what was asked
     OUTPUT = "output"
     RECORDS = "records"
     OVERHEAD = "overhead"
@@ -55,4 +57,6 @@ class Action(str, Enum):
     REMOVE = "remove"
     MAKE_CALL_REPEATABLE = "make_call_repeatable"  # `call` changes what it reads (UI 1.6)
     DECLARE_TOLERANCE = "declare_tolerance"  # a human decides how much difference is allowed
+    FIX_BUILD = "fix_build"  # the original does not build: run.json's `build`
+    FIX_RUN = "fix_run"  # the original does not run: run.json's `run` or run_once.py
     NONE = "none"
