@@ -19,6 +19,11 @@ The working directory, one per profile call:
     helper/weaveprof/   the helper library only, put on PYTHONPATH
     lib/                where the helper compiles its C core
 
+It is readable by its owner only (0700), and so are the copy's HOME and each
+run's out_dir (`private_dir`), and the collector's raw directory in it (capture
+does the same): on a shared machine, other users must not read a run's logs,
+results or the collector's report, which can hold other processes' environments.
+
 The environment the build and the tested program get is not the engine's
 own: only the allow-list below from it, then HOME and TMPDIR of the copy,
 then run.json's `env`, then what the engine adds. The login environment of a
@@ -74,7 +79,7 @@ def make_copy(source_dir: Path, input_dir: Path, work_dir: Path, name: str) -> P
     if work_dir.is_dir() and any(work_dir.iterdir()) and not (work_dir / MARK).is_file():
         # `clean` removes whatever carries the mark: never put it on someone else's directory
         raise ValueError(f"{work_dir} is not empty and not a working directory of the engine")
-    work_dir.mkdir(parents=True, exist_ok=True)
+    private_dir(work_dir)
     (work_dir / MARK).touch()
     copy = work_dir / name
     if copy.exists():
@@ -94,6 +99,15 @@ def make_copy(source_dir: Path, input_dir: Path, work_dir: Path, name: str) -> P
         else:
             shutil.copy2(f, copy / f.name)
     return copy
+
+
+def private_dir(path: Path) -> Path:
+    """Make the directory `path` (and missing parents), readable by its owner only.
+    `chmod` again after `mkdir`: mkdir's mode is narrowed by the umask, and does
+    nothing to a directory that is already there."""
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.chmod(0o700)
+    return path
 
 
 def build(copy_dir: Path, spec: RunSpec, log: Path) -> int:
@@ -144,7 +158,7 @@ def run(
     of the program's is killed. The program's group is noted once, at the
     first check (every 0.2 s) that finds it running, and never read again.
     """
-    out_dir.mkdir(parents=True, exist_ok=True)
+    private_dir(out_dir)
     work_dir = copy_dir.parent
     plan_file = out_dir / "plan.json"
     fields = asdict(plan) | {"out_dir": str(out_dir), "lib_dir": str(work_dir / "lib")}
@@ -237,7 +251,8 @@ def _environment(spec: RunSpec, copy_dir: Path, extra: dict[str, str]) -> dict[s
     """The allow-list from the engine's environment, the copy's HOME and
     TMPDIR, run.json's `env`, then what the engine adds."""
     home = copy_dir.parent / f"home-{copy_dir.name}"
-    (home / "tmp").mkdir(parents=True, exist_ok=True)
+    private_dir(home)
+    private_dir(home / "tmp")
     env = {name: value for name, value in os.environ.items() if _allowed(name)}
     env |= {"HOME": str(home), "TMPDIR": str(home / "tmp")}
     return env | dict(spec.env) | extra

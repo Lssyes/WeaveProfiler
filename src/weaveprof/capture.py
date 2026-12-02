@@ -13,40 +13,138 @@ caller's `wrap`, so the GPUs a lock inside `wrap` selected are visible in
 its environment, and only then asks the vendor for the collector command
 (UI 1.4). The engine never needs to know the GPUs before the run starts.
 
+The launcher runs in the tested program's environment (the runner's
+allow-list), whose PYTHONPATH holds only the helper. So it is the engine's
+own interpreter in isolated mode, given the engine's directory explicitly:
+nothing of the program's Python, and the helper's partial `weaveprof`
+package, can shadow the engine. It writes what it saw (launch.json in the
+raw directory) and becomes the collector, which runs the program.
+
 If hardware data was asked for and cannot be collected, that is an error.
 There is no silent downgrade and no synthetic curve.
-
-Not implemented yet.
 """
 
+import json
+import os
+import shutil
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import NoReturn
 
+import weaveprof
 from weaveprof.formats.vocab import HardwareMode
 from weaveprof.model import CaptureData
+from weaveprof.platforms import vendor_of
 from weaveprof.platforms.base import Platform
+
+LAUNCH_FILE = "launch.json"  # in the raw directory: what the launcher saw inside the run
+RAW_DIR = "raw"  # inside the run's out_dir: the runner's search for secrets sees the report
+_ENGINE_ROOT = str(Path(weaveprof.__file__).resolve().parent.parent)
 
 
 def command_prefix(
-    platform: Platform, mode: HardwareMode, trace_only: bool, raw_dir: Path
+    platform: Platform, mode: HardwareMode, trace_only: bool, out_dir: Path
 ) -> list[str]:
-    """The command to put in front of the tested program: it starts `launch`."""
-    raise NotImplementedError("capture.command_prefix is not implemented yet")
+    """The command to put in front of the tested program: it starts `launch`. The raw
+    collection goes in the run's `out_dir` (RAW_DIR), so that the runner's search for
+    secrets in what a run left covers the collector's report too, before `read`
+    deletes it."""
+    starter = (
+        f"import sys; sys.path.insert(0, {_ENGINE_ROOT!r}); "
+        "from weaveprof import capture; capture._main()"
+    )
+    flags = ["--trace-only"] if trace_only else []
+    return [
+        sys.executable,
+        "-I",
+        "-c",
+        starter,
+        "--platform",
+        platform.model_dump_json(),
+        "--mode",
+        mode.value,
+        *flags,
+        "--raw",
+        str(out_dir / RAW_DIR),
+        "--",
+    ]
 
 
 def launch(
     platform: Platform, mode: HardwareMode, trace_only: bool, raw_dir: Path, command: Sequence[str]
 ) -> NoReturn:
     """Inside the run: start the vendor's collector around `command` and become it."""
-    raise NotImplementedError("capture.launch is not implemented yet")
+    raw_dir.mkdir(mode=0o700, parents=True, exist_ok=True)  # the owner's only, as the
+    raw_dir.chmod(0o700)  # runner's directories: whatever the umask, also if it was there
+    vendor = vendor_of(platform)
+    collector = vendor.collector_command(mode, trace_only, os.environ, raw_dir)
+    seen = {
+        "visible_devices": os.environ.get(vendor.devices_variable),
+        "collector": collector,
+        "pid": os.getpid(),
+    }
+    (raw_dir / LAUNCH_FILE).write_text(json.dumps(seen, indent=1))
+    os.execvp(collector[0], [*collector, *command])
 
 
-def read(platform: Platform, raw_dir: Path) -> CaptureData:
-    """Extract kernel windows and hardware data, then delete the raw collection."""
-    raise NotImplementedError("capture.read is not implemented yet")
+def raw_files(out_dir: Path) -> list[Path]:
+    """The raw collection's files, to search for secrets before `read` deletes them. A
+    collector's report can hold other processes' environments (the trace tool does,
+    on a machine shared with them): it never leaves the run's directory, and what is found in it is
+    reported by name only."""
+    raw_dir = out_dir / RAW_DIR
+    return sorted(p for p in raw_dir.rglob("*") if p.is_file()) if raw_dir.exists() else []
+
+
+def read(platform: Platform, out_dir: Path) -> CaptureData:
+    """Extract kernel windows and hardware data, then delete the raw collection, also
+    when reading fails."""
+    raw_dir = out_dir / RAW_DIR
+    try:
+        seen = json.loads((raw_dir / LAUNCH_FILE).read_text())
+        return vendor_of(platform).read(raw_dir, platform, seen.get("visible_devices"))
+    finally:
+        shutil.rmtree(raw_dir, ignore_errors=True)
+
+
+def match_processes(data: CaptureData, processes: Sequence[dict]) -> dict[int, dict]:
+    """Which card each traced process used, by its process id: the trace numbers devices
+    as each process saw them, the helper's result.json says which card that was (UUID,
+    bus). No visible-devices variable is parsed. A process is expected on one device
+    (UI 1.8 item 2): `one_device` says whether the trace agrees."""
+    by_pid = {int(p["pid"]): p for p in processes if "pid" in p}
+    found = {}
+    for pid in sorted(set(data.kernels["pid"].tolist())):
+        mine = data.kernels[data.kernels["pid"] == pid]
+        devices = sorted(set(mine["device"].tolist()))
+        found[pid] = {
+            "device": by_pid.get(pid, {}).get("device"),  # None: no result.json from this pid
+            "trace_devices": devices,
+            "one_device": len(devices) == 1,
+            "kernels": len(mine),
+        }
+    return found
 
 
 def available(platform: Platform, mode: HardwareMode) -> tuple[bool, str]:
     """Whether `mode` works on this machine right now, and if not, why (UI 3.4)."""
-    raise NotImplementedError("capture.available is not implemented yet")
+    return vendor_of(platform).available(mode)
+
+
+def _main(argv: Sequence[str] | None = None) -> NoReturn:
+    """The launcher's command line, as command_prefix writes it."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    end = args.index("--")
+    options, command = args[:end], args[end + 1 :]
+    value = {options[i]: options[i + 1] for i in range(len(options) - 1) if options[i] in _VALUED}
+    launch(
+        Platform.model_validate_json(value["--platform"]),
+        HardwareMode(value["--mode"]),
+        "--trace-only" in options,
+        Path(value["--raw"]),
+        command,
+    )
+
+
+_VALUED = ("--platform", "--mode", "--raw")
