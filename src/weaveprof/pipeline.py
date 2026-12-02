@@ -274,7 +274,7 @@ class _Call:
             extra,
             timelines,
             run6[1],
-            [run1, run3, run4, run5, run6],
+            {1: run1, 2: run2, 3: run3, 4: run4, 5: run5, 6: run6},
             shown,
         )
         (self.artifacts / "summary.json").write_text(json.dumps(summary, indent=1))
@@ -382,7 +382,7 @@ class _Call:
         runs,
         shown,
     ) -> dict[str, Any]:
-        run6_processes = runs[-1][0]
+        run6_processes = runs[6][0]
         first = timelines[min(timelines, key=int)]
         overhead = next(r for r in results if r.check == Check.OVERHEAD).summary
         call = overhead.get("call_by_gpu") or overhead.get("by_gpu") or {}
@@ -416,13 +416,13 @@ class _Call:
         for p in extra:
             check_part.setdefault("launches", {"pass": False, "problems": []})
             check_part["launches"]["problems"].append(p.what)
-        devices = sorted(
-            {
-                json.dumps(p.result.get("device"), sort_keys=True)
-                for r in runs
-                for p in r[0].values()
-            }
-        )
+        cards, moved = _gpus_used({n: r[0] for n, r in runs.items()})
+        if moved:
+            self.notices.append(
+                "the runs did not all get the same GPUs (`wrap` chose them): GPU i is the i-th "
+                "GPU each run saw, so per-GPU numbers compare different physical GPUs across "
+                "runs; env.gpus_used lists which GPU each run had"
+            )
         return {
             "schema": 1,
             "code": int(code),
@@ -441,7 +441,7 @@ class _Call:
             "env": {
                 "device": platform.name,
                 "sm_count": platform.compute_units,
-                "gpus_used": [json.loads(d) for d in devices],
+                "gpus_used": cards,
                 "weaveprof": getattr(weaveprof, "__version__", None),
                 "hardware": self.hardware.value,
                 "collector": trace.source if trace else None,
@@ -461,6 +461,25 @@ class _Call:
             "shown_in_figure": {"sm": list(shown.sms or ()), "cta": list(shown.ctas or ())},
             "files": {"host": socket.gethostname(), "dir": str(self.artifacts)},
         }
+
+
+def _gpus_used(runs: dict[int, dict[str, checks.Process]]) -> tuple[list[dict], bool]:
+    """Each physical GPU any run used (by UUID), once, with the GPU label it had in each
+    run; and whether a label meant different GPUs in different runs. A lock in `wrap`
+    may give each run other GPUs: labels go by the order a run saw its GPUs in."""
+    cards: dict[str, dict[str, Any]] = {}
+    seen: dict[str, set[str]] = {}
+    for number, processes in sorted(runs.items()):
+        for label, process in processes.items():
+            device = process.result.get("device") or {}
+            key = str(device.get("uuid") or f"label {label}")
+            card = cards.setdefault(
+                key, {"uuid": device.get("uuid"), "pci_bus": device.get("pci_bus"), "runs": {}}
+            )
+            card["runs"][str(number)] = int(label)
+            seen.setdefault(label, set()).add(key)
+    moved = any(len(keys) > 1 for keys in seen.values())
+    return sorted(cards.values(), key=lambda c: str(c["pci_bus"])), moved
 
 
 _LAUNCHES_NEXT = (

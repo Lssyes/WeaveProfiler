@@ -115,6 +115,8 @@ def test_a_call_runs_through_to_summary_figure_and_kept_records(call):
     assert summary["time"]["overhead_pct"] == {"kernel": None, "call": 2.0, "basis": "call"}
     assert summary["kernel"]["grid"] == [1, 1, 1] and summary["kernel"]["warps_per_cta"] == 2
     assert summary["not_done"] == list(pipeline.NOT_DONE) and summary["flags"] == []
+    every = {str(n): 0 for n in range(1, 7)}  # one GPU, label 0 in all six runs
+    assert summary["env"]["gpus_used"] == [{"uuid": "u0", "pci_bus": None, "runs": every}]
     assert any("no collector trace" in n for n in summary["notices"])
     for name in ("overview.png", "records.bin", "injected.diff", "input/probe.json"):
         assert (out / name).is_file(), name
@@ -203,3 +205,25 @@ def test_clean_empties_the_default_directory_only(tmp_path, monkeypatch):
     (runs / "b.txt").write_text("y" * 5)
     monkeypatch.setattr(pipeline, "DEFAULT_RUNS", runs)
     assert pipeline.clean() == 15 and runs.is_dir() and not list(runs.iterdir())
+
+
+def test_gpus_used_lists_each_physical_gpu_once_with_its_label_in_each_run(tmp_path):
+    """H20, MegaMoE (PR 12b): the lock gave runs 1 and 3 GPUs 3-6 and the others 1, 3-5,
+    so one physical GPU was label 0 in one run and label 1 in another. Each GPU once,
+    and it is said that labels moved."""
+
+    def run(*buses):
+        return {
+            str(i): checks.Process(tmp_path, {"device": {"ordinal": i, "uuid": b, "pci_bus": b}})
+            for i, b in enumerate(buses)
+        }
+
+    cards, moved = pipeline._gpus_used({1: run("C6", "09"), 4: run("7E", "C6")})
+    assert moved
+    assert cards == [
+        {"uuid": "09", "pci_bus": "09", "runs": {"1": 1}},
+        {"uuid": "7E", "pci_bus": "7E", "runs": {"4": 0}},
+        {"uuid": "C6", "pci_bus": "C6", "runs": {"1": 0, "4": 1}},
+    ]
+    same, moved = pipeline._gpus_used({1: run("C6", "09"), 4: run("C6", "09")})
+    assert not moved and len(same) == 2
