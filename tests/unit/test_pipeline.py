@@ -232,24 +232,43 @@ def test_gpus_used_lists_each_physical_gpu_once_and_each_runs_gpus(tmp_path):
 def test_a_secret_the_program_prints_never_stays_in_the_artifacts(call, monkeypatch):
     """Review 21 item 1 (initial intent 25): the program prints a value of one of the
     tool's secret-like variables into its log. The log tails kept in logs/ have it
-    replaced by the name; feedback.json names it, `who: user`; the call stops (code 2)."""
+    replaced by the name; a reminder names it in feedback.json (`who: user`) and in
+    the notices. The measurement passed and still does: masking is not a verdict
+    (review 21 recheck)."""
     source, inputs, out, _ = call
     value = "s3cr3t-v4lue-0123456789"
     monkeypatch.setenv("SOME_API_KEY", value)
     program = (inputs / "run_once.py").read_text()
     (inputs / "run_once.py").write_text(f"print('the key is {value}')\n" + program)
     result = pipeline.profile(source, inputs, HardwareMode.OFF, out)
-    assert (result.code, result.who) == (ExitCode.STOP, "user")
+    assert (result.code, result.who, result.read) == (ExitCode.PASS, None, "summary.json")
     kept = [p for p in out.rglob("*") if p.is_file() and p.suffix != ".bin"]
     assert not any(value.encode() in p.read_bytes() for p in kept)
     assert "[SOME_API_KEY removed]" in (out / "logs" / "run1-orig.log").read_text()
     feedback = json.loads((out / "feedback.json").read_text())
     (problem,) = feedback["problems"]
+    assert feedback["code"] == ExitCode.PASS
     assert (problem["check"], problem["who"]) == ("environment", "user")
     assert problem["measured"]["names"] == ["SOME_API_KEY"]
     assert "logs/run1-orig.log" in problem["measured"]["files"]
     assert value not in (out / "feedback.json").read_text()
-    assert json.loads((out / "summary.json").read_text())["code"] == ExitCode.STOP
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["code"] == ExitCode.PASS
+    assert any("SOME_API_KEY" in n and "not affected" in n for n in summary["notices"])
+
+
+def test_the_engines_own_error_text_is_masked_too(call, monkeypatch):
+    source, inputs, out, _ = call
+    value = "an0ther-s3cret-value"
+    monkeypatch.setenv("OTHER_TOKEN", value)
+
+    def broken(*args):
+        raise RuntimeError(f"could not open {value}")
+
+    monkeypatch.setattr(pipeline.decode, "read_timeline", broken)
+    result = pipeline.profile(source, inputs, HardwareMode.OFF, out)
+    assert result.code == ExitCode.INTERNAL and "[OTHER_TOKEN removed]" in result.error
+    assert value not in (out / "feedback.json").read_text()
 
 
 def test_a_callers_existing_directory_keeps_its_permissions(call):
