@@ -584,3 +584,43 @@ def test_a_raised_nsys_temporary_directory_the_caller_owns_is_refused(tmp_path):
     with pytest.raises(PermissionError, match="the caller owns it"):
         nvidia._Trust(os.getuid(), set(), _never).inside(made)
     nvidia._Trust(os.getuid() + 1, set(), _never).inside(made)  # someone else's: passes
+
+
+def test_with_full_sudo_the_path_checks_are_recorded_not_enforced(tmp_path, monkeypatch):
+    """User's decision 30: where the caller may already run anything with sudo without a
+    password, the path checks are no boundary: what fails them is recorded (and said in
+    env.hardware), the sudo mode is offered. Without full sudo they refuse as before."""
+    from weaveprof.platforms import nvidia
+
+    _, nsys = _install(tmp_path)  # the test's own files: the caller owns them all
+    described = H20.model_copy(update={"sudo_collector": str(nsys)})
+    monkeypatch.setattr(nvidia, "_full_sudo", lambda: False)
+    with pytest.raises(PermissionError, match="the caller owns it"):
+        nvidia._trusted_nsys(described)
+    assert not capture.available(described, HardwareMode.SUDO)[0]
+    monkeypatch.setattr(nvidia, "_full_sudo", lambda: True)
+    path, _, waived, full = nvidia._trusted_nsys(described)
+    assert path == str(nsys.resolve()) and full
+    assert waived and all("the caller owns it" in w for w in waived)
+    facts = capture.collector_facts(described, HardwareMode.SUDO)
+    assert facts["full_sudo"] and facts["path_checks_not_enforced"] == waived
+    assert "no boundary" in facts["note"]
+
+
+def test_full_sudo_is_asked_in_listing_mode_about_a_path_no_rule_names(tmp_path, monkeypatch):
+    """`sudo -n -l <a new random path>`: lists, runs nothing as root; exit 0 = full sudo."""
+    from weaveprof.platforms import nvidia
+
+    bin_dir = tmp_path / "b"
+    bin_dir.mkdir()
+    for code in (0, 1):
+        (bin_dir / "sudo").write_text(
+            f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {bin_dir}/args.txt\nexit {code}\n"
+        )
+        (bin_dir / "sudo").chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+        nvidia._full_sudo.cache_clear()
+        assert nvidia._full_sudo() is (code == 0)
+        args = (bin_dir / "args.txt").read_text().split()
+        assert args[:2] == ["-n", "-l"] and args[2].startswith("/nonexistent/weaveprof-")
+    nvidia._full_sudo.cache_clear()

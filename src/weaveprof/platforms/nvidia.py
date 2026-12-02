@@ -19,6 +19,7 @@ description names, and the caller must not be able to change it or anything it
 loads (`_trust`). Reading compiled kernels with `cuobjdump` is done too.
 """
 
+import functools
 import os
 import pwd
 import re
@@ -78,7 +79,7 @@ class Nvidia:
         command = [_nsys(), "profile"]
         if mode != HardwareMode.OFF and not trace_only:
             if mode == HardwareMode.SUDO:
-                nsys = _trusted_nsys(platform)[0]
+                nsys = _trusted_nsys(platform)[0]  # refuses unless out of reach or full sudo
                 command = ["sudo", "-n", nsys, "profile", f"--run-as={_user()}"]
             command += [
                 f"--gpu-metrics-devices={','.join(str(index) for index, _ in devices)}",
@@ -177,7 +178,7 @@ class Nvidia:
                 )
             return True, f"nsys at {found} can sample GPU metrics as this user"
         try:
-            trusted, not_root = _trusted_nsys(platform)
+            trusted, not_root, _, _ = _trusted_nsys(platform)
         except (PermissionError, FileNotFoundError) as error:
             return False, str(error)
         if not shutil.which("sudo"):
@@ -194,10 +195,14 @@ class Nvidia:
         way that root does not own (user's decision 29: said, not hidden)."""
         if mode == HardwareMode.SUDO:
             try:
-                path, not_root = _trusted_nsys(platform)
+                path, not_root, waived, full = _trusted_nsys(platform)
             except (PermissionError, FileNotFoundError) as error:
                 return {"collector": platform.sudo_collector, "refused": str(error)}
-            return {"collector": path, "not_root_owned": not_root}
+            facts = {"collector": path, "full_sudo": full, "not_root_owned": not_root}
+            if waived:
+                facts["path_checks_not_enforced"] = waived
+                facts["note"] = FULL_SUDO_NOTE
+            return facts
         return {"collector": shutil.which("nsys")}
 
     def read_binaries(self, files: Sequence[Path]) -> tuple[Instance, ...]:
@@ -325,27 +330,48 @@ def _literal(body: list[str], end: int, register: str, depth: int = 0) -> int | 
     return None
 
 
-def _trusted_nsys(platform: Platform) -> tuple[str, list[str]]:
+def _trusted_nsys(platform: Platform) -> tuple[str, list[str], list[str], bool]:
     """The nsys sudo may run: the one the device description names (never the first on
     PATH: H20's CUDA toolkit has its own), when nothing it is or loads, nor the temporary
     directory a raised nsys writes into (root's TMPDIR is cleared by sudo: /tmp/nvidia),
     can be changed by the caller, whose program runs at the same time (`_Trust`; user's
-    decision 29, review 23 recheck). Returns its real path and the places on its way that
-    root does not own, to be said."""
+    decision 29, review 23 recheck).
+
+    Where the caller may already run anything with sudo, without a password (`_full_sudo`),
+    these path checks are no boundary: the program runs as the caller and could do that
+    itself. There they are recorded, not enforced (user's decision 30); elsewhere they
+    refuse. Returns the real path, the places root does not own, what was recorded instead
+    of refused, and whether the caller has full sudo."""
     if not platform.sudo_collector:
         raise FileNotFoundError(f"the description of {platform.name} names no collector for sudo")
     given = Path(platform.sudo_collector)
     if not given.is_file():
         raise FileNotFoundError(f"{given} is not there")
     uid = os.getuid()
-    trust = _Trust(uid, _caller_groups(uid))
+    full = _full_sudo()
+    trust = _Trust(uid, _caller_groups(uid), lenient=full)
     real = trust.collector(given)
     for temp in SUDO_TEMP:
         if os.path.lexists(temp):
             trust.inside(Path(temp))
-    return str(real), sorted(trust.not_root.values())
+    return str(real), sorted(trust.not_root.values()), trust.waived, full
 
 
+@functools.lru_cache(maxsize=1)
+def _full_sudo() -> bool:
+    """Whether the caller may run any command with sudo without a password: asked in sudo's
+    listing mode, which runs nothing as root, about a path no rule can name (a new random
+    one); exit 0 means a rule covers every command. Nothing of the rules is read or kept."""
+    sentinel = f"/nonexistent/weaveprof-{secrets.token_hex(8)}"
+    asked = subprocess.run(["sudo", "-n", "-l", sentinel], capture_output=True, text=True)
+    return asked.returncode == 0
+
+
+FULL_SUDO_NOTE = (
+    "the caller may already run any command with sudo without a password, and the program "
+    "runs as the caller: on this machine the path checks are no boundary, so they are "
+    "recorded, not enforced (user's decision 30)"
+)
 # Where a raised nsys keeps its temporary files: sudo clears TMPDIR (H20, S0: env_reset).
 SUDO_TEMP = ("/tmp/nvidia", "/tmp/nvidia/nsight_systems")
 
@@ -361,8 +387,11 @@ class _Trust:
     can rename or remove an entry not theirs); inside it, nothing may. Places root does not
     own are allowed and kept in `not_root`, to be said."""
 
-    def __init__(self, uid: int, groups: set[int], writable=None) -> None:
+    def __init__(self, uid: int, groups: set[int], writable=None, lenient: bool = False) -> None:
         self.uid, self.groups = uid, groups
+        # The caller has full sudo (user's decision 30): record what is wrong, do not refuse.
+        self.lenient = lenient
+        self.waived: list[str] = []
         # Whether the caller may write a place: the kernel's answer for this process (the
         # caller), ACLs included; tests that stand for another caller give their own.
         self.writable = writable or (lambda p: os.access(p, os.W_OK))
@@ -437,25 +466,30 @@ class _Trust:
         self.seen.add((p, above))
         st = p.lstat()
         where = f"{p} uid={st.st_uid} gid={st.st_gid} mode={oct(st.st_mode & 0o7777)[2:]}"
+        wrong = []
         if st.st_uid == self.uid:
-            raise PermissionError(f"{where}: the caller owns it, nsys is not run under sudo")
+            wrong.append("the caller owns it")
         sticky = stat.S_ISDIR(st.st_mode) and st.st_mode & stat.S_ISVTX
         excepted = above and sticky and not (self.install and p.is_relative_to(self.install))
         if not excepted:
             if self.writable(p):
-                raise PermissionError(f"{where}: the caller may write it (bits or an ACL)")
+                wrong.append("the caller may write it (bits or an ACL)")
             if st.st_mode & 0o002:
-                raise PermissionError(f"{where}: anyone may write it, nsys is not run under sudo")
+                wrong.append("anyone may write it")
         if st.st_mode & 0o020 and st.st_gid in self.groups:
-            raise PermissionError(f"{where}: a group of the caller's may write it")
+            wrong.append("a group of the caller's may write it")
         if st.st_uid != 0:
             self.not_root[str(p)] = where
+        if wrong and not self.lenient:
+            raise PermissionError(f"{where}: {wrong[0]}, nsys is not run under sudo")
+        if wrong:
+            self.waived.append(f"{where}: {'; '.join(wrong)}")
 
 
-def _trust(real: Path, uid: int, groups: set[int], writable=None) -> list[str]:
+def _trust(real: Path, uid: int, groups: set[int], writable=None, lenient=False) -> list[str]:
     """The checks of `_Trust` on a collector's file and its installation; the places root
     does not own (for tests and the summary)."""
-    trust = _Trust(uid, groups, writable)
+    trust = _Trust(uid, groups, writable, lenient)
     trust.collector(real)
     return sorted(trust.not_root.values())
 
