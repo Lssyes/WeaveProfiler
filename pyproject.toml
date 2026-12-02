@@ -11,6 +11,7 @@ dependencies = [
     "numpy>=1.26",     # reading record buffers: millions of 16-byte records per GPU
     "tree-sitter>=0.26",        # syntax tree of the kernel source, without preprocessing it
     "tree-sitter-cpp>=0.23.4",  # the C++ grammar for it
+    "matplotlib>=3.8",         # draws overview.png (UI 7)
 ]
 
 [project.scripts]
