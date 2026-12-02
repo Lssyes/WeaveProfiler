@@ -49,6 +49,25 @@ class RunOutcome:
 
 
 @dataclass(frozen=True)
+class HardwareData:
+    """GPU-wide hardware curves sampled during the captured range (Spec 4.1 item 4; PR 14).
+
+    The values are already converted as the device description says (percent of what
+    this device can do); the collector's raw counters stay in the raw collection,
+    which is deleted.
+    """
+
+    source: str  # what sampled them: the collector, the metric set, the frequency
+    frequency_hz: int
+    # Per device, by the collector's (physical) index: one row per sample: `time` (ns,
+    # the collector's clock, the one the kernel launches are on) and one column per
+    # curve of the device description, in percent; NaN where the collection lacked it.
+    samples: dict[int, Any]
+    uuids: dict[int, str]  # physical index -> the device's UUID, to match a process's device
+    missing: tuple[str, ...]  # curves of the description that the collection did not have
+
+
+@dataclass(frozen=True)
 class CaptureData:
     """Kernel windows and hardware counters collected around one run.
 
@@ -64,6 +83,9 @@ class CaptureData:
     kernels: Any
     names: tuple[str, ...]  # demangled, for people
     mangled: tuple[str, ...]  # the same kernels' mangled names: what a compiled file's symbols are
+    # The hardware curves, when they were asked for and collected; None otherwise (the
+    # figure and the summary say "not collected" by this field's name: review 21).
+    hardware: HardwareData | None = None
 
 
 @dataclass(frozen=True)

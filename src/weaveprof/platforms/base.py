@@ -31,6 +31,16 @@ class UnitLimits(Strict):
     shared_reserved: int  # bytes the system keeps out of each CTA's shared memory
 
 
+class HardwareCurve(Strict):
+    """One curve of the hardware panel and the summary (UI 4.2 `curves`): which of the
+    collector's metrics make it, and the factor that turns their sum into percent of
+    what this device can do (Spec 4.2: calibrated on the device)."""
+
+    name: str  # tensor_active_pct, sm_active_pct, memory_bw_pct, link_tx_pct, link_rx_pct
+    metrics: tuple[str, ...]  # the collector's metric names, summed
+    scale: float = 1.0
+
+
 class Platform(Strict):
     """One device.
 
@@ -51,6 +61,11 @@ class Platform(Strict):
     # checked. A static count moves with code layout (review 19 item 3).
     sync_instructions: tuple[str, ...]
     unit: UnitLimits
+    # Hardware counters (PR 14): the collector's metric set for this device, how often
+    # it samples, and the curves made from it.
+    metric_set: str
+    metric_frequency_hz: int
+    curves: tuple[HardwareCurve, ...]
 
 
 class Vendor(Protocol):
@@ -63,8 +78,18 @@ class Vendor(Protocol):
     # the run, after `wrap` (a lock) has set it (UI 1.4).
     devices_variable: str
 
+    # What the collector sets in the environment of the program it starts; kept when the
+    # program's own environment is put back after a raised collector (a prefix ends in "_").
+    collector_variables: tuple[str, ...]
+
     def collector_command(
-        self, mode: HardwareMode, trace_only: bool, env: Mapping[str, str], raw_dir: Path
+        self,
+        mode: HardwareMode,
+        trace_only: bool,
+        env: Mapping[str, str],
+        raw_dir: Path,
+        platform: Platform,
+        devices: Sequence[tuple[int, str]] = (),
     ) -> list[str]:
         """The collector command to put in front of the tested program.
 
@@ -73,11 +98,22 @@ class Vendor(Protocol):
         because a lock inside `wrap` chooses them only then (UI 1.4).
         `trace_only` asks for kernel start and end times without hardware
         counters; the timed runs use it to measure kernel durations (UI 1.7).
+        Otherwise `devices` (from `hardware_devices`) are sampled, in `mode`.
         """
 
-    def read(self, raw_dir: Path, platform: Platform, visible_devices: str | None) -> CaptureData:
+    def hardware_devices(self, env: Mapping[str, str]) -> list[tuple[int, str]]:
+        """The devices the run sees, as (the collector's index, UUID)."""
+
+    def read(
+        self,
+        raw_dir: Path,
+        platform: Platform,
+        visible_devices: str | None,
+        devices: Sequence[tuple[int, str]] = (),
+    ) -> CaptureData:
         """Kernel windows and hardware data from what the collector wrote (the caller
-        deletes it). `visible_devices` is what the launcher saw inside the run."""
+        deletes it). `visible_devices` is what the launcher saw inside the run;
+        `devices`, the ones it asked to sample."""
 
     def available(self, mode: HardwareMode) -> tuple[bool, str]:
         """Whether this mode works on this machine right now, and why not (UI 3.4)."""

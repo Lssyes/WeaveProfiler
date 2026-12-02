@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from weaveprof import capture, runner
@@ -139,10 +140,165 @@ def test_each_traced_process_is_matched_to_its_card_by_process_id(tmp_path):
     assert matched[101]["device"] == {"ordinal": 0} and matched[101]["one_device"]
 
 
-def test_hardware_counters_are_refused_until_they_exist(tmp_path):
-    with pytest.raises(NotImplementedError, match="PR 14"):
-        Nvidia().collector_command(HardwareMode.DIRECT, False, {}, tmp_path)
-    assert capture.available(H20, HardwareMode.SUDO)[0] is False
+# --- hardware counters (PR 14): no real sudo, nvidia-smi or GPU here ------------------
+
+FAKE_SMI = """#!/bin/sh
+printf '0, GPU-aaaa0000-1111\\n1, GPU-bbbb0000-2222\\n2, GPU-cccc0000-3333\\n'
+"""
+# Stands in for sudo: writes its arguments down and runs them with a cleared environment,
+# as sudo's env_reset does (only PATH kept, HOME root's).
+FAKE_SUDO = """#!/bin/sh
+printf '%s\\n' "$@" > "$(dirname "$0")/sudo_args.txt"
+shift  # -n
+exec env -i PATH="$PATH" HOME=/root USER=root SUDO_USER=me "$@"
+"""
+# Stands in for a raised nsys: skips its options, sets its injection variables, runs the program.
+FAKE_RAISED_NSYS = """#!/bin/sh
+shift  # profile
+while [ $# -gt 0 ] && [ "${1#--}" != "$1" ]; do shift; done
+NSYS_FAKE=1 LD_PRELOAD=inject.so exec "$@"
+"""
+
+
+@pytest.fixture
+def tools(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "tools"
+    bin_dir.mkdir()
+    for name, text in (("nvidia-smi", FAKE_SMI), ("sudo", FAKE_SUDO), ("nsys", FAKE_RAISED_NSYS)):
+        (bin_dir / name).write_text(text)
+        (bin_dir / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    return bin_dir
+
+
+def test_with_sudo_only_nsys_is_raised_and_it_runs_the_program_as_the_caller(tmp_path, monkeypatch):
+    from weaveprof.platforms import nvidia
+
+    monkeypatch.setattr(nvidia, "_trusted_nsys", lambda: "/opt/nsys/bin/nsys")
+    monkeypatch.setattr(nvidia, "_user", lambda: "me")
+    monkeypatch.setattr(nvidia, "_nsys", lambda: "/usr/local/bin/nsys")
+    devices = [(3, "GPU-a"), (5, "GPU-b")]
+    raised = Nvidia().collector_command(HardwareMode.SUDO, False, {}, tmp_path, H20, devices)
+    assert raised[:5] == ["sudo", "-n", "/opt/nsys/bin/nsys", "profile", "--run-as=me"]
+    assert "--gpu-metrics-devices=3,5" in raised and "--gpu-metrics-set=gh100" in raised
+    assert "--gpu-metrics-frequency=200000" in raised
+    assert not [a for a in raised if a.startswith(("-e", "--env-var"))]  # no values in argv
+    direct = Nvidia().collector_command(HardwareMode.DIRECT, False, {}, tmp_path, H20, devices)
+    assert direct[:2] == ["/usr/local/bin/nsys", "profile"] and "sudo" not in direct
+    timed = Nvidia().collector_command(HardwareMode.SUDO, True, {}, tmp_path, H20, devices)
+    assert "sudo" not in timed and not [a for a in timed if "gpu-metrics" in a]
+
+
+def test_the_devices_to_sample_are_the_ones_the_lock_gave(tools):
+    every = [(0, "GPU-aaaa0000-1111"), (1, "GPU-bbbb0000-2222"), (2, "GPU-cccc0000-3333")]
+    nv = Nvidia()
+    assert nv.hardware_devices({}) == every
+    assert nv.hardware_devices({"CUDA_VISIBLE_DEVICES": "2,0"}) == [every[2], every[0]]
+    assert nv.hardware_devices({"CUDA_VISIBLE_DEVICES": "GPU-bbbb0000"}) == [every[1]]
+    with pytest.raises(ValueError, match="not one GPU"):
+        nv.hardware_devices({"CUDA_VISIBLE_DEVICES": "7"})
+
+
+def test_an_nsys_that_is_not_roots_alone_is_never_run_under_sudo(tools):
+    ok, why = capture.available(H20, HardwareMode.SUDO)
+    assert not ok and "not root's" in why
+    assert not (tools / "sudo_args.txt").exists()  # sudo was not even asked
+
+
+def test_direct_without_permission_says_why(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "b"
+    bin_dir.mkdir()
+    (bin_dir / "nsys").write_text("#!/bin/sh\necho 'GPU 0 - Insufficient privilege, see ERR'\n")
+    (bin_dir / "nsys").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    ok, why = capture.available(H20, HardwareMode.DIRECT)
+    assert not ok and "ERR_NVGPUCTRPERM" in why
+
+
+def test_with_sudo_the_program_gets_its_own_environment_back_from_a_private_file(
+    tmp_path, tools, monkeypatch
+):
+    """sudo clears the environment; the program must still get the run's, plus what the
+    collector set for its injection, and the file that carried it is gone."""
+    from weaveprof.platforms import nvidia
+
+    monkeypatch.setattr(nvidia, "_trusted_nsys", lambda: str(tools / "nsys"))
+    monkeypatch.setattr(nvidia, "_user", lambda: "me")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    monkeypatch.setenv("RUN_VARIABLE", "from run.json")
+    monkeypatch.setenv("LD_PRELOAD", "mine.so")
+    raw, seen = tmp_path / "out" / capture.RAW_DIR, tmp_path / "seen.json"
+    program = [
+        sys.executable,
+        "-c",
+        f"import json, os; json.dump(dict(os.environ), open({str(seen)!r}, 'w'))",
+    ]
+    child = os.fork()
+    if child == 0:  # the launcher becomes the collector: only in a child
+        try:
+            capture.launch(H20, HardwareMode.SUDO, False, raw, program)
+        finally:
+            os._exit(99)
+    _, status = os.waitpid(child, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+    env = json.loads(seen.read_text())
+    assert env["RUN_VARIABLE"] == "from run.json" and env["CUDA_VISIBLE_DEVICES"] == "1"
+    assert env["NSYS_FAKE"] == "1" and env["LD_PRELOAD"] == "inject.so mine.so"
+    assert "SUDO_USER" not in env and env.get("HOME") != "/root"
+    assert not (raw / capture.ENV_FILE).exists()
+    args = (tools / "sudo_args.txt").read_text().split("\n")
+    assert args[:4] == ["-n", str(tools / "nsys"), "profile", "--run-as=me"]
+    assert "--gpu-metrics-devices=1" in args and "from run.json" not in "".join(args)
+    launched = json.loads((raw / capture.LAUNCH_FILE).read_text())
+    assert launched["mode"] == "sudo" and launched["hardware_devices"] == [[1, "GPU-bbbb0000-2222"]]
+
+
+def test_gpu_metrics_are_read_as_the_descriptions_curves(tmp_path):
+    """Per device: the samples' times and each curve, its metrics summed and scaled (H20:
+    Tensor Active x 4); curves whose metrics the collection lacked are NaN and listed."""
+    raw = tmp_path / capture.RAW_DIR
+    make_export(raw)
+    with sqlite3.connect(raw / "collect.sqlite") as db:
+        db.execute(
+            "CREATE TABLE TARGET_INFO_GPU_METRICS"
+            " (typeId INTEGER, metricId INTEGER, metricName TEXT)"
+        )
+        db.execute(
+            "CREATE TABLE GPU_METRICS"
+            " (timestamp INTEGER, typeId INTEGER, metricId INTEGER, value REAL)"
+        )
+        names = [
+            "Tensor Active [Throughput %]",
+            "SMs Active [Throughput %]",
+            "DRAM Read Bandwidth [Throughput %]",
+            "DRAM Write Bandwidth [Throughput %]",
+        ]
+        db.executemany(
+            "INSERT INTO TARGET_INFO_GPU_METRICS VALUES (?, ?, ?)",
+            [(t, i, n) for t in (7, 9) for i, n in enumerate(names)],
+        )
+        rows = [
+            (1000 + 5 * k, t, i, 10.0 + i + k + (100 if t == 9 else 0))
+            for t in (7, 9)
+            for k in range(3)
+            for i in range(4)
+        ]
+        db.executemany("INSERT INTO GPU_METRICS VALUES (?, ?, ?, ?)", rows)
+    launched = json.loads((raw / capture.LAUNCH_FILE).read_text())
+    launched["hardware_devices"] = [[4, "GPU-aaaa0000-1111"], [6, "GPU-bbbb0000-2222"]]
+    (raw / capture.LAUNCH_FILE).write_text(json.dumps(launched))
+    data = capture.read(H20, tmp_path)
+    hw = data.hardware
+    assert hw.frequency_hz == 200000 and set(hw.samples) == {4, 6}
+    assert hw.uuids == {4: "aaaa00001111", 6: "bbbb00002222"}
+    first = hw.samples[4]
+    assert first["time"].tolist() == [1000, 1005, 1010]
+    assert first["tensor_active_pct"].tolist() == [40.0, 44.0, 48.0]  # (10 + k) x 4
+    assert first["sm_active_pct"].tolist() == [11.0, 12.0, 13.0]
+    assert first["memory_bw_pct"].tolist() == [25.0, 27.0, 29.0]  # read + write
+    assert np.isnan(first["link_tx_pct"]).all() and hw.missing == ("link_tx_pct", "link_rx_pct")
+    assert hw.samples[6]["sm_active_pct"].tolist() == [111.0, 112.0, 113.0]
+    assert not raw.exists()
 
 
 def test_the_trace_is_available_when_nsys_is(fake_nsys):
@@ -182,10 +338,11 @@ def test_a_secret_in_the_collectors_report_is_found_by_name_and_the_report_delet
 
 def test_capture_data_carries_kernel_facts_only():
     """No text from the report but kernel names: source and visible devices are the
-    engine's and the launcher's own."""
+    engine's and the launcher's own. The hardware curves (PR 14) are numbers: their
+    names come from the device description, the UUIDs from the launcher's own query."""
     import dataclasses
 
-    from weaveprof.model import CaptureData
+    from weaveprof.model import CaptureData, HardwareData
 
     assert [f.name for f in dataclasses.fields(CaptureData)] == [
         "source",
@@ -193,6 +350,14 @@ def test_capture_data_carries_kernel_facts_only():
         "kernels",
         "names",
         "mangled",
+        "hardware",
+    ]
+    assert [f.name for f in dataclasses.fields(HardwareData)] == [
+        "source",
+        "frequency_hz",
+        "samples",
+        "uuids",
+        "missing",
     ]
     from weaveprof.platforms.nvidia import KERNEL
 

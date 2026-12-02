@@ -41,6 +41,21 @@ from weaveprof.platforms import vendor_of
 from weaveprof.platforms.base import Platform
 
 LAUNCH_FILE = "launch.json"  # in the raw directory: what the launcher saw inside the run
+ENV_FILE = "env.json"  # in the raw directory, 0600: the program's environment, while it starts
+# The program's first step when the collector runs raised (`sudo`): as the caller, put the
+# run's environment back (sudo cleared it), keep what the collector set for its injection,
+# delete the file, and become the program.
+_RESTORE = (
+    "import json, os, sys\n"
+    "path, keep, *command = sys.argv[1:]\n"
+    "env = json.load(open(path))\n"
+    "os.unlink(path)\n"
+    "for name, value in os.environ.items():\n"
+    "    if name.startswith(tuple(keep.split(','))):\n"
+    "        both = name == 'LD_PRELOAD' and env.get(name)\n"
+    "        env[name] = value + ' ' + env[name] if both else value\n"
+    "os.execvpe(command[0], command, env)\n"
+)
 RAW_DIR = "raw"  # inside the run's out_dir: the runner's search for secrets sees the report
 _ENGINE_ROOT = str(Path(weaveprof.__file__).resolve().parent.parent)
 
@@ -76,18 +91,36 @@ def command_prefix(
 def launch(
     platform: Platform, mode: HardwareMode, trace_only: bool, raw_dir: Path, command: Sequence[str]
 ) -> NoReturn:
-    """Inside the run: start the vendor's collector around `command` and become it."""
+    """Inside the run: start the vendor's collector around `command` and become it.
+
+    With hardware data asked for, the devices to sample are worked out here, as the
+    caller. With `sudo` only the collector is raised (it starts the program as the
+    caller); the program's environment, which sudo clears, goes through a file
+    only the caller can read, never through the command line: other users see
+    command lines, and run.json's `env` may hold a credential (PR 14)."""
     raw_dir.mkdir(mode=0o700, parents=True, exist_ok=True)  # the owner's only, as the
     raw_dir.chmod(0o700)  # runner's directories: whatever the umask, also if it was there
     vendor = vendor_of(platform)
-    collector = vendor.collector_command(mode, trace_only, os.environ, raw_dir)
+    hardware = mode != HardwareMode.OFF and not trace_only
+    devices = vendor.hardware_devices(os.environ) if hardware else []
+    collector = vendor.collector_command(mode, trace_only, os.environ, raw_dir, platform, devices)
+    program = list(command)
+    if hardware and mode == HardwareMode.SUDO:
+        env_file = raw_dir / ENV_FILE
+        handle = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(handle, "w") as f:
+            json.dump(dict(os.environ), f)
+        keep = ",".join(vendor.collector_variables)
+        program = [sys.executable, "-I", "-c", _RESTORE, str(env_file), keep, *command]
     seen = {
         "visible_devices": os.environ.get(vendor.devices_variable),
+        "hardware_devices": devices,
+        "mode": mode.value if hardware else HardwareMode.OFF.value,
         "collector": collector,
         "pid": os.getpid(),
     }
     (raw_dir / LAUNCH_FILE).write_text(json.dumps(seen, indent=1))
-    os.execvp(collector[0], [*collector, *command])
+    os.execvp(collector[0], [*collector, *program])
 
 
 def raw_files(out_dir: Path) -> list[Path]:
@@ -105,7 +138,8 @@ def read(platform: Platform, out_dir: Path) -> CaptureData:
     raw_dir = out_dir / RAW_DIR
     try:
         seen = json.loads((raw_dir / LAUNCH_FILE).read_text())
-        return vendor_of(platform).read(raw_dir, platform, seen.get("visible_devices"))
+        devices = [tuple(d) for d in seen.get("hardware_devices", [])]
+        return vendor_of(platform).read(raw_dir, platform, seen.get("visible_devices"), devices)
     finally:
         shutil.rmtree(raw_dir, ignore_errors=True)
 

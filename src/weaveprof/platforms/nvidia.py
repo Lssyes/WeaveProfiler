@@ -8,13 +8,18 @@ counts and the probes' tags (Spec 4.4 structure and occupancy).
 Not responsible for: deciding whether to elevate (the caller passes the
 mode), or choosing GPUs: it reads them from the environment of the run.
 
-Done so far: the CUDA trace without hardware counters and without elevation
-(the `off` mode, and `trace_only`): kernel start and end times of every
-process of the run, limited to the call the helper marks with
-cuProfilerStart and cuProfilerStop. Hardware counters (`direct`, `sudo`)
-come with PR 14. Reading compiled kernels with `cuobjdump` is done too.
+The CUDA trace (kernel start and end times of every process of the run,
+limited to the calls the helper marks with cuProfilerStart and cuProfilerStop)
+and, when asked for, the GPU metrics of the devices the run uses, sampled by
+`nsys --gpu-metrics-*` (PR 14). Without elevation (`direct`) as the caller;
+with `sudo`, only `nsys` itself is raised: `sudo -n <nsys> profile
+--run-as=<caller> ...`, so that `nsys` starts the program as the caller. Nothing
+else is ever run under sudo, and the `nsys` it runs must be root's and not
+writable by others. Reading compiled kernels with `cuobjdump` is done too.
 """
 
+import os
+import pwd
 import re
 import shutil
 import sqlite3
@@ -27,7 +32,7 @@ import numpy as np
 
 from weaveprof.formats.records import TAG_CLOCK, TAG_CLOSE, TAG_OPEN
 from weaveprof.formats.vocab import HardwareMode
-from weaveprof.model import CaptureData, Instance
+from weaveprof.model import CaptureData, HardwareData, Instance
 from weaveprof.platforms.base import Platform
 
 REPORT = "collect"  # the collector's file in the raw directory: collect.nsys-rep, collect.sqlite
@@ -43,15 +48,38 @@ class Nvidia:
     # the runner leaves out any name that looks like a secret's, prefix or not.
     environment = ("CUDA_", "NVIDIA_")
     devices_variable = "CUDA_VISIBLE_DEVICES"
+    # What nsys sets in the environment of the program it starts (its injection): kept when
+    # the program's own environment is put back after a raised nsys (capture.launch).
+    collector_variables = (
+        "NSYS_",
+        "QUADD_",
+        "CUPTI_",
+        "CUDA_INJECTION64_PATH",
+        "TRACE_START_IMMEDIATELY",
+        "__GL_",
+        "LD_PRELOAD",
+    )
 
     def collector_command(
-        self, mode: HardwareMode, trace_only: bool, env: Mapping[str, str], raw_dir: Path
+        self,
+        mode: HardwareMode,
+        trace_only: bool,
+        env: Mapping[str, str],
+        raw_dir: Path,
+        platform: Platform,
+        devices: Sequence[tuple[int, str]] = (),
     ) -> list[str]:
+        command = [_nsys(), "profile"]
         if mode != HardwareMode.OFF and not trace_only:
-            raise NotImplementedError("hardware counters (direct, sudo) come with PR 14")
+            if mode == HardwareMode.SUDO:
+                command = ["sudo", "-n", _trusted_nsys(), "profile", f"--run-as={_user()}"]
+            command += [
+                f"--gpu-metrics-devices={','.join(str(index) for index, _ in devices)}",
+                f"--gpu-metrics-set={platform.metric_set}",
+                f"--gpu-metrics-frequency={platform.metric_frequency_hz}",
+            ]
         return [
-            _nsys(),
-            "profile",
+            *command,
             "--trace=cuda",
             "--sample=none",
             "--cpuctxsw=none",
@@ -61,7 +89,40 @@ class Nvidia:
             f"--output={raw_dir / REPORT}",
         ]
 
-    def read(self, raw_dir: Path, platform: Platform, visible_devices: str | None) -> CaptureData:
+    def hardware_devices(self, env: Mapping[str, str]) -> list[tuple[int, str]]:
+        """The devices the run sees, as (physical index, UUID): what --gpu-metrics-devices
+        takes, from the visible-devices variable the lock set (indices or UUIDs). sudo
+        clears that variable, so the indices are worked out here, as the caller."""
+        listed = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        every = [
+            (int(i), u.strip())
+            for i, u in (row.split(",") for row in listed.splitlines() if row.strip())
+        ]
+        visible = env.get(self.devices_variable)
+        if visible is None:
+            return every
+        found = []
+        for token in (t.strip() for t in visible.split(",") if t.strip()):
+            match = [d for d in every if str(d[0]) == token or _uuid(d[1]).startswith(_uuid(token))]
+            if len(match) != 1:
+                raise ValueError(
+                    f"{self.devices_variable} names {token!r}: not one GPU of this machine"
+                )
+            found.append(match[0])
+        return found
+
+    def read(
+        self,
+        raw_dir: Path,
+        platform: Platform,
+        visible_devices: str | None,
+        devices: Sequence[tuple[int, str]] = (),
+    ) -> CaptureData:
         database = raw_dir / f"{REPORT}.sqlite"
         if not database.exists():
             subprocess.run(
@@ -77,13 +138,36 @@ class Nvidia:
                 capture_output=True,
             )
         kernels, names, mangled = _kernels(database)
-        return CaptureData("nsys cuda trace", visible_devices, kernels, names, mangled)
+        hardware = _hardware(database, platform, devices) if devices else None
+        return CaptureData("nsys cuda trace", visible_devices, kernels, names, mangled, hardware)
 
     def available(self, mode: HardwareMode) -> tuple[bool, str]:
-        if mode != HardwareMode.OFF:
-            return False, "hardware counters (direct, sudo) are not implemented yet (PR 14)"
         found = shutil.which("nsys")
-        return (True, f"nsys at {found}") if found else (False, "nsys is not on PATH")
+        if not found:
+            return False, "nsys is not on PATH"
+        if mode == HardwareMode.OFF:
+            return True, f"nsys at {found}"
+        if mode == HardwareMode.DIRECT:
+            listed = subprocess.run(
+                [found, "profile", "--gpu-metrics-devices=help"], capture_output=True, text=True
+            )
+            if "Insufficient privilege" in listed.stdout + listed.stderr:
+                return False, (
+                    "this user may not read the GPU performance counters (ERR_NVGPUCTRPERM): "
+                    "the driver keeps them for administrators"
+                )
+            return True, f"nsys at {found} can sample GPU metrics as this user"
+        try:
+            trusted = _trusted_nsys()
+        except PermissionError as error:
+            return False, str(error)
+        asked = subprocess.run(["sudo", "-n", "-l", trusted], capture_output=True, text=True)
+        if asked.returncode != 0:
+            return False, (
+                "sudo -n may not run nsys here: it asks for a password, or nsys is not among "
+                "what this user may run"
+            )
+        return True, f"sudo -n may run {trusted}"
 
     def read_binaries(self, files: Sequence[Path]) -> tuple[Instance, ...]:
         """Each function in each file's SASS (`cuobjdump -sass`), with its registers
@@ -208,6 +292,77 @@ def _literal(body: list[str], end: int, register: str, depth: int = 0) -> int | 
         ):
             return None  # written by something else
     return None
+
+
+def _trusted_nsys() -> str:
+    """The real nsys file, when root owns it and its directory and nobody else may write
+    either: sudo would otherwise run whatever someone put in its place."""
+    path = Path(os.path.realpath(_nsys()))
+    for p in (path, path.parent):
+        st = p.stat()
+        if st.st_uid != 0 or st.st_mode & 0o022:
+            raise PermissionError(f"{p} is not root's alone: not run under sudo")
+    return str(path)
+
+
+def _user() -> str:
+    return pwd.getpwuid(os.getuid()).pw_name
+
+
+def _uuid(text: str) -> str:
+    """A GPU UUID as the helper reports it: no GPU- prefix, no dashes, lower case."""
+    return text.strip().removeprefix("GPU-").replace("-", "").lower()
+
+
+def _hardware(
+    database: Path, platform: Platform, devices: Sequence[tuple[int, str]]
+) -> HardwareData | None:
+    """The GPU metrics of the export, as the device description's curves. One collector
+    source (typeId) per device, in the order of the devices asked for."""
+    with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as db:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"GPU_METRICS", "TARGET_INFO_GPU_METRICS"} <= tables:
+            return None
+        names = dict(
+            db.execute("SELECT DISTINCT metricId, metricName FROM TARGET_INFO_GPU_METRICS")
+        )
+        rows = db.execute(
+            "SELECT typeId, timestamp, metricId, value FROM GPU_METRICS ORDER BY typeId, timestamp"
+        ).fetchall()
+    data = np.array(rows, dtype=float).reshape(-1, 4)
+    sources = sorted(set(data[:, 0].astype(np.int64).tolist()))
+    if len(sources) != len(devices):
+        raise ValueError(
+            f"the GPU metrics have {len(sources)} devices, {len(devices)} were asked for"
+        )
+    ids = {name: metric for metric, name in names.items()}
+    have = {c.name for c in platform.curves if all(m in ids for m in c.metrics)}
+    missing = tuple(c.name for c in platform.curves if c.name not in have)
+    dtype = np.dtype([("time", "<i8")] + [(c.name, "<f8") for c in platform.curves])
+    samples = {}
+    for source, (index, _) in zip(sources, devices, strict=True):
+        mine = data[data[:, 0] == source]
+        times = np.unique(mine[:, 1].astype(np.int64))
+        table = np.zeros(len(times), dtype)
+        table["time"] = times
+        at = np.searchsorted(times, mine[:, 1].astype(np.int64))
+        for curve in platform.curves:
+            if curve.name not in have:
+                table[curve.name] = np.nan
+                continue
+            total = np.zeros(len(times))
+            for metric in curve.metrics:
+                pick = mine[:, 2] == ids[metric]
+                np.add.at(total, at[pick], mine[pick, 3])
+            table[curve.name] = total * curve.scale
+        samples[index] = table
+    return HardwareData(
+        f"nsys gpu metrics {platform.metric_set}, {platform.metric_frequency_hz} Hz",
+        platform.metric_frequency_hz,
+        samples,
+        {index: _uuid(uuid) for index, uuid in devices},
+        missing,
+    )
 
 
 def _nsys() -> str:
