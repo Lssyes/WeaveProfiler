@@ -279,7 +279,12 @@ def profiled_windows(data: CaptureData, mangled: str, pid: int) -> list[tuple[in
 
 def available(platform: Platform, mode: HardwareMode) -> tuple[bool, str]:
     """Whether `mode` works on this machine right now, and if not, why (UI 3.4)."""
-    return vendor_of(platform).available(mode)
+    return vendor_of(platform).available(mode, platform)
+
+
+def collector_facts(platform: Platform, mode: HardwareMode) -> dict:
+    """Which collector `mode` uses, and what about it the summary says (env.hardware)."""
+    return vendor_of(platform).collector_facts(mode, platform)
 
 
 def _main(argv: Sequence[str] | None = None) -> NoReturn:

@@ -177,7 +177,7 @@ def tools(tmp_path, monkeypatch):
 def test_with_sudo_only_nsys_is_raised_and_it_runs_the_program_as_the_caller(tmp_path, monkeypatch):
     from weaveprof.platforms import nvidia
 
-    monkeypatch.setattr(nvidia, "_trusted_nsys", lambda: "/opt/nsys/bin/nsys")
+    monkeypatch.setattr(nvidia, "_trusted_nsys", lambda platform: ("/opt/nsys/bin/nsys", []))
     monkeypatch.setattr(nvidia, "_user", lambda: "me")
     monkeypatch.setattr(nvidia, "_nsys", lambda: "/usr/local/bin/nsys")
     devices = [(3, "GPU-a"), (5, "GPU-b")]
@@ -202,10 +202,55 @@ def test_the_devices_to_sample_are_the_ones_the_lock_gave(tools):
         nv.hardware_devices({"CUDA_VISIBLE_DEVICES": "7"})
 
 
-def test_an_nsys_that_is_not_roots_alone_is_never_run_under_sudo(tools):
+def test_the_sudo_mode_runs_only_the_nsys_the_description_names(tools):
+    """User's decision 29: not the first nsys on PATH (H20: the CUDA toolkit's), only the
+    description's; when it is not there, the mode is not available and sudo is not asked."""
     ok, why = capture.available(H20, HardwareMode.SUDO)
-    assert not ok and "not root's" in why
+    assert not ok and H20.sudo_collector in why and "not there" in why
     assert not (tools / "sudo_args.txt").exists()  # sudo was not even asked
+    none = H20.model_copy(update={"sudo_collector": None})
+    assert "names no collector" in capture.available(none, HardwareMode.SUDO)[1]
+    facts = capture.collector_facts(H20, HardwareMode.SUDO)
+    assert facts["collector"] == H20.sudo_collector and "not there" in facts["refused"]
+
+
+def test_what_a_raised_nsys_runs_must_be_out_of_the_callers_reach(tmp_path):
+    """User's decision 29: nothing on nsys's way, nor in its installation (a link there by
+    what it leads to), may be the caller's, writable by anyone, or writable by a group of
+    the caller's. Writable by a group the caller is not in passes, and is said when root
+    does not own it. Here the test's own files stand for root's: the caller is someone else."""
+    from weaveprof.platforms.nvidia import _trust
+
+    me, gid = os.getuid(), os.getgid()
+    other = me + 1  # the caller, in these cases
+    version = tmp_path / "nsight" / "2026.1.3"
+    (version / "target-linux-x64").mkdir(parents=True)
+    (version / "host-linux-x64").mkdir()
+    nsys = version / "target-linux-x64" / "nsys"
+    nsys.write_text("")
+    (version / "host-linux-x64" / "lib.so").write_text("")
+    for p in (nsys, version / "host-linux-x64" / "lib.so"):
+        p.chmod(0o755)
+    for d in (version / "target-linux-x64", version / "host-linux-x64", version, version.parent):
+        d.chmod(0o755)
+    version.chmod(0o775)  # group-writable, by the test's own group
+    found = _trust(nsys, other, set())  # the caller is not in that group: passes
+    assert any(str(version) in w and "mode=775" in w for w in found)
+    with pytest.raises(PermissionError, match="a group of the caller's"):
+        _trust(nsys, other, {gid})
+    with pytest.raises(PermissionError, match="the caller owns it"):
+        _trust(nsys, me, set())
+    version.chmod(0o755)
+    (version / "host-linux-x64" / "lib.so").chmod(0o757)
+    with pytest.raises(PermissionError, match="anyone may write it"):
+        _trust(nsys, other, set())
+    (version / "host-linux-x64" / "lib.so").chmod(0o755)
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    outside.chmod(0o777)
+    (version / "host-linux-x64" / "plugins").symlink_to(outside)  # a link out of the tree
+    with pytest.raises(PermissionError, match=f"{outside}.*anyone may write it"):
+        _trust(nsys, other, set())
 
 
 def test_direct_without_permission_says_why(tmp_path, monkeypatch):
@@ -225,7 +270,7 @@ def test_with_sudo_the_program_gets_its_own_environment_back_from_a_private_file
     collector set for its injection, and the file that carried it is gone."""
     from weaveprof.platforms import nvidia
 
-    monkeypatch.setattr(nvidia, "_trusted_nsys", lambda: str(tools / "nsys"))
+    monkeypatch.setattr(nvidia, "_trusted_nsys", lambda platform: (str(tools / "nsys"), []))
     monkeypatch.setattr(nvidia, "_user", lambda: "me")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
     monkeypatch.setenv("RUN_VARIABLE", "from run.json")

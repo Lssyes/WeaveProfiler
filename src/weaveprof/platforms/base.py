@@ -65,6 +65,9 @@ class Platform(Strict):
     # it samples, and the curves made from it.
     metric_set: str
     metric_frequency_hz: int
+    # The collector `sudo` may run, by its full path (never the first on PATH); None: the
+    # sudo mode is not offered on this device.
+    sudo_collector: str | None
     curves: tuple[HardwareCurve, ...]
 
 
@@ -115,8 +118,11 @@ class Vendor(Protocol):
         deletes it). `visible_devices` is what the launcher saw inside the run;
         `devices`, the ones it asked to sample."""
 
-    def available(self, mode: HardwareMode) -> tuple[bool, str]:
+    def available(self, mode: HardwareMode, platform: Platform) -> tuple[bool, str]:
         """Whether this mode works on this machine right now, and why not (UI 3.4)."""
+
+    def collector_facts(self, mode: HardwareMode, platform: Platform) -> dict:
+        """What summary.json says about the collector this mode uses."""
 
     def read_binaries(self, files: Sequence[Path]) -> tuple[Instance, ...]:
         """Every kernel function compiled into the files, for every architecture

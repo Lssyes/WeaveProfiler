@@ -11,6 +11,7 @@
   "sync_instructions": ["SYNCS", "BAR"],
   "metric_set": "gh100",
   "metric_frequency_hz": 200000,
+  "sudo_collector": "/opt/nvidia/nsight-systems/2026.1.3/target-linux-x64/nsys",
   "curves": [
     {"name": "tensor_active_pct", "metrics": ["Tensor Active [Throughput %]"], "scale": 4.0},
     {"name": "sm_active_pct", "metrics": ["SMs Active [Throughput %]"]},

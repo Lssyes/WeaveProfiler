@@ -188,7 +188,7 @@ def test_hardware_asked_for_and_not_possible_runs_through_and_ends_with_code_2(c
     (problem,) = json.loads((out / "feedback.json").read_text())["problems"]
     assert problem["check"] == "environment" and why in problem["what"]
     summary = json.loads((out / "summary.json").read_text())
-    assert summary["env"]["hardware"] == "sudo"
+    assert summary["env"]["hardware"]["mode"] == "sudo"
     assert summary["per_gpu"][0]["hardware"] == {"available": False, "why": f"not collected: {why}"}
     assert all(c["pass"] for c in summary["checks"].values())
     assert (out / "overview.png").exists() and not (out / "records.bin").exists()

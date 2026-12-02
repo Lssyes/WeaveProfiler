@@ -14,8 +14,9 @@ and, when asked for, the GPU metrics of the devices the run uses, sampled by
 `nsys --gpu-metrics-*` (PR 14). Without elevation (`direct`) as the caller;
 with `sudo`, only `nsys` itself is raised: `sudo -n <nsys> profile
 --run-as=<caller> ...`, so that `nsys` starts the program as the caller. Nothing
-else is ever run under sudo, and the `nsys` it runs must be root's and not
-writable by others. Reading compiled kernels with `cuobjdump` is done too.
+else is ever run under sudo; the `nsys` it runs is the one the device
+description names, and the caller must not be able to change it or anything it
+loads (`_trust`). Reading compiled kernels with `cuobjdump` is done too.
 """
 
 import os
@@ -24,10 +25,13 @@ import re
 import secrets
 import shutil
 import sqlite3
+import stat
 import subprocess
+import sys
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -73,7 +77,8 @@ class Nvidia:
         command = [_nsys(), "profile"]
         if mode != HardwareMode.OFF and not trace_only:
             if mode == HardwareMode.SUDO:
-                command = ["sudo", "-n", _trusted_nsys(), "profile", f"--run-as={_user()}"]
+                nsys = _trusted_nsys(platform)[0]
+                command = ["sudo", "-n", nsys, "profile", f"--run-as={_user()}"]
             command += [
                 f"--gpu-metrics-devices={','.join(str(index) for index, _ in devices)}",
                 f"--gpu-metrics-set={platform.metric_set}",
@@ -148,7 +153,7 @@ class Nvidia:
         hardware = _hardware(database, platform, devices) if devices else None
         return CaptureData("nsys cuda trace", visible_devices, kernels, names, mangled, hardware)
 
-    def available(self, mode: HardwareMode) -> tuple[bool, str]:
+    def available(self, mode: HardwareMode, platform: Platform) -> tuple[bool, str]:
         found = shutil.which("nsys")
         if not found:
             return False, "nsys is not on PATH"
@@ -165,15 +170,28 @@ class Nvidia:
                 )
             return True, f"nsys at {found} can sample GPU metrics as this user"
         try:
-            trusted = _trusted_nsys()
-        except PermissionError as error:
+            trusted, not_root = _trusted_nsys(platform)
+        except (PermissionError, FileNotFoundError) as error:
             return False, str(error)
         if not shutil.which("sudo"):
             return False, "sudo is not on PATH"
         # Not `sudo -n -l` here: every sudo the tool runs is one the user approved, and
         # that one is the collector's. If sudo then refuses (a password, a rule), run 6
         # fails, is run again with the trace only, and the call says so (code 2).
-        return True, f"{trusted} is root's alone; sudo -n will be asked for it in run 6"
+        return True, f"{trusted}, the caller cannot change it" + (
+            f"; not root's: {not_root}" if not_root else ""
+        )
+
+    def collector_facts(self, mode: HardwareMode, platform: Platform) -> dict[str, Any]:
+        """For summary.json's env.hardware: which collector, and for sudo the places on its
+        way that root does not own (user's decision 29: said, not hidden)."""
+        if mode == HardwareMode.SUDO:
+            try:
+                path, not_root = _trusted_nsys(platform)
+            except (PermissionError, FileNotFoundError) as error:
+                return {"collector": platform.sudo_collector, "refused": str(error)}
+            return {"collector": path, "not_root_owned": not_root}
+        return {"collector": shutil.which("nsys")}
 
     def read_binaries(self, files: Sequence[Path]) -> tuple[Instance, ...]:
         """Each function in each file's SASS (`cuobjdump -sass`), with its registers
@@ -300,19 +318,67 @@ def _literal(body: list[str], end: int, register: str, depth: int = 0) -> int | 
     return None
 
 
-def _trusted_nsys() -> str:
-    """The real nsys file, when nothing it is or loads can be changed by anyone but root:
-    the file, every directory from it up to /, and its whole installation (the version's
-    directory: its libraries and scripts run as root too) are root's, and neither group
-    nor others may write them (review 23). Otherwise sudo would run whatever someone put
-    in their place."""
-    path = Path(os.path.realpath(_nsys()))
-    for p in [path, *path.parents]:
-        _root_alone(p)
-    for root, dirs, files in os.walk(_install_root(path)):
+def _trusted_nsys(platform: Platform) -> tuple[str, list[str]]:
+    """The nsys sudo may run: the one the device description names (never the first on
+    PATH: H20's CUDA toolkit has its own), when nothing it is or loads can be changed by
+    the caller, whose program runs at the same time (`_trust`; user's decision 29). Returns
+    its real path and the places on its way that root does not own, to be said."""
+    if not platform.sudo_collector:
+        raise FileNotFoundError(f"the description of {platform.name} names no collector for sudo")
+    given = Path(platform.sudo_collector)
+    if not given.is_file():
+        raise FileNotFoundError(f"{given} is not there")
+    real = Path(os.path.realpath(given))
+    return str(real), _trust(real, os.getuid(), _caller_groups(os.getuid()))
+
+
+def _trust(real: Path, uid: int, groups: set[int]) -> list[str]:
+    """Check what a raised nsys would run or load: the real file, every directory from it
+    up to /, and the whole installation (the version's directory), a link in it by what
+    it leads to and that place's directories. Refused (PermissionError) when any of them
+    is the caller's (it could make it writable again), anyone may write it, or a group of
+    the caller's may. Not refused, but returned: the ones root does not own."""
+    not_root: dict[str, str] = {}
+    seen: set[Path] = set()
+
+    def check(p: Path) -> None:
+        if p in seen:
+            return
+        seen.add(p)
+        st = p.stat()  # through a link: what it leads to is what gets loaded
+        where = f"{p} uid={st.st_uid} gid={st.st_gid} mode={oct(st.st_mode & 0o777)[2:]}"
+        if st.st_uid == uid:
+            raise PermissionError(f"{where}: the caller owns it, nsys is not run under sudo")
+        # A sticky directory (/tmp) lets no one rename or remove an entry not theirs; the
+        # entry under it is checked on its own.
+        sticky = stat.S_ISDIR(st.st_mode) and st.st_mode & stat.S_ISVTX
+        if st.st_mode & 0o002 and not sticky:
+            raise PermissionError(f"{where}: anyone may write it, nsys is not run under sudo")
+        if st.st_mode & 0o020 and st.st_gid in groups:
+            raise PermissionError(f"{where}: a group of the caller's may write it")
+        if st.st_uid != 0:
+            not_root[str(p)] = where
+
+    for p in [real, *real.parents]:
+        check(p)
+    for root, dirs, files in os.walk(_install_root(real)):
         for name in dirs + files:
-            _root_alone(Path(root) / name)
-    return str(path)
+            p = Path(root) / name
+            target = Path(os.path.realpath(p))
+            if not target.exists():
+                continue  # a dangling link: nothing to run or load
+            for q in [target, *target.parents]:
+                check(q)
+    return sorted(not_root.values())
+
+
+def _caller_groups(uid: int) -> set[int]:
+    """The caller's groups as the system lists them for its name (not $USER); where that
+    list is not to be had (not Linux), the process's own."""
+    if sys.platform.startswith("linux"):
+        entry = pwd.getpwuid(uid)
+        return set(os.getgrouplist(entry.pw_name, entry.pw_gid))
+    return set(os.getgroups()) | {os.getgid()}
 
 
 def _install_root(path: Path) -> Path:
@@ -323,13 +389,6 @@ def _install_root(path: Path) -> Path:
     if here.name == "bin" or here.name.startswith(("host-", "target-")):
         return here.parent
     return here
-
-
-def _root_alone(path: Path) -> None:
-    st = path.lstat()
-    writable = st.st_mode & 0o022 and not path.is_symlink()  # a link's own mode means nothing
-    if st.st_uid != 0 or writable:
-        raise PermissionError(f"{path} is not root's alone: nsys is not run under sudo")
 
 
 def _user() -> str:

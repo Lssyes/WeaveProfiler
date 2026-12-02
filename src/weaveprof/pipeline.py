@@ -566,7 +566,14 @@ class _Call:
                 "gpus_used": cards,
                 "gpus_by_run": by_run,
                 "weaveprof": getattr(weaveprof, "__version__", None),
-                "hardware": self.hardware.value,
+                # The mode, and for a raised collector which file and what of its way root
+                # does not own (user's decision 29: said, not hidden).
+                "hardware": {"mode": self.hardware.value}
+                | (
+                    capture.collector_facts(platform, self.hardware)
+                    if self.hardware == HardwareMode.SUDO
+                    else {}
+                ),
                 "collector": trace.source if trace else None,
                 "wrap": list(spec.wrap),
             },
