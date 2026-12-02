@@ -234,7 +234,7 @@ def leaked(files: list[Path], environ: os._Environ | dict[str, str]) -> tuple[st
     """
     secrets = _secrets(environ)
     found: set[str] = set()
-    overlap = max((len(value) for value in secrets.values()), default=0)
+    overlap = max((len(form) for forms in secrets.values() for form in forms), default=0)
     for path in files:
         if not secrets or path.suffix == ".bin":
             continue
@@ -242,7 +242,7 @@ def leaked(files: list[Path], environ: os._Environ | dict[str, str]) -> tuple[st
             tail = b""
             while piece := f.read(_CHUNK):
                 data = tail + piece  # a value across two pieces is found too
-                found |= {name for name, value in secrets.items() if value in data}
+                found |= {n for n, forms in secrets.items() if any(f in data for f in forms)}
                 tail = data[-overlap:]
     return tuple(sorted(found))
 
@@ -253,7 +253,10 @@ def mask(files: list[Path], environ: os._Environ | dict[str, str]) -> dict[Path,
 
     For the small files a call keeps (log tails, summary, feedback, the diff, the
     inputs): each is read whole. Saved outputs and records (`*.bin`) are not read, as
-    in `leaked`. A file that is not text and holds a value is deleted, not edited.
+    in `leaked`. A value is looked for as it is and as JSON escapes it (a value with a
+    quote, a backslash or a non-ASCII letter is written differently in summary.json).
+    A file with a NUL byte is binary, whatever its name: editing it would break it, so
+    one that holds a value is deleted (the caller sees it gone), not edited.
     """
     secrets = _secrets(environ)
     changed: dict[Path, tuple[str, ...]] = {}
@@ -261,28 +264,45 @@ def mask(files: list[Path], environ: os._Environ | dict[str, str]) -> dict[Path,
         if not secrets or path.suffix == ".bin" or not path.is_file():
             continue
         data = path.read_bytes()
-        found = tuple(sorted(name for name, value in secrets.items() if value in data))
+        found = tuple(sorted(n for n, forms in secrets.items() if any(f in data for f in forms)))
         if not found:
             continue
         changed[path] = found
-        if path.suffix in _BINARY:
+        if b"\0" in data:
             path.unlink()
             continue
-        for name in found:
-            data = data.replace(secrets[name], f"[{name} removed]".encode())
-        path.write_bytes(data)
+        path.write_bytes(_replace(data, {n: secrets[n] for n in found}))
     return changed
 
 
-_BINARY = (".png", ".gz", ".so", ".o")  # deleted rather than edited when they hold a value
+def mask_text(text: str, environ: os._Environ | dict[str, str]) -> str:
+    """`text` with each value of the engine's secret-looking variables replaced by
+    `[NAME removed]`: for what is returned rather than written (an error message)."""
+    secrets = _secrets(environ)
+    return _replace(text.encode(), secrets).decode("utf-8", errors="replace")
 
 
-def _secrets(environ: os._Environ | dict[str, str]) -> dict[str, bytes]:
-    return {
-        name: value.encode()
-        for name, value in environ.items()
-        if SECRET_NAME.search(name) and len(value) >= 8
-    }
+def _replace(data: bytes, secrets: dict[str, tuple[bytes, ...]]) -> bytes:
+    for name, forms in secrets.items():
+        for form in sorted(forms, key=len, reverse=True):
+            data = data.replace(form, f"[{name} removed]".encode())
+    return data
+
+
+def _secrets(environ: os._Environ | dict[str, str]) -> dict[str, tuple[bytes, ...]]:
+    """Per secret-looking name, its value as bytes and as JSON writes it (both escaped
+    forms: with non-ASCII kept and escaped). Values shorter than 8 characters are not
+    searched: too likely to turn up by chance."""
+    found = {}
+    for name, value in environ.items():
+        if SECRET_NAME.search(name) and len(value) >= 8:
+            forms = {
+                value.encode(),
+                json.dumps(value)[1:-1].encode(),
+                json.dumps(value, ensure_ascii=False)[1:-1].encode(),
+            }
+            found[name] = tuple(sorted(forms))
+    return found
 
 
 def _environment(spec: RunSpec, copy_dir: Path, extra: dict[str, str]) -> dict[str, str]:

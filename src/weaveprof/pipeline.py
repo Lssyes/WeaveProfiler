@@ -98,11 +98,11 @@ def profile(
         work = runner.private_dir(Path(tempfile.mkdtemp(prefix="weaveprof-")))
         call = _Call(Path(source_dir), Path(input_dir), hardware, artifacts, work)
         code = call.run()
-        code = _keep_secrets_out(artifacts, code)
+        _keep_secrets_out(artifacts, code)
         return _result(code, host, artifacts, call.failed)
     except Rejected as rejected:
         code = _write_feedback(artifacts, rejected.problems, rejected.next)
-        code = _keep_secrets_out(artifacts, code)
+        _keep_secrets_out(artifacts, code)
         return _result(code, host, artifacts, ())
     except Exception as error:  # the engine's own: said, never raised (UI 3.2)
         if artifacts is not None:  # a minimal account in the directory too (review 21)
@@ -131,7 +131,7 @@ def profile(
             flagged=0,
             read=None,
             files=files,
-            error=f"{type(error).__name__}: {error}",
+            error=runner.mask_text(f"{type(error).__name__}: {error}", os.environ),
         )
     finally:
         if work is not None:
@@ -536,22 +536,30 @@ def _leak_notices(leaks: dict[str, tuple[tuple[str, ...], tuple[str, ...]]]) -> 
     return found
 
 
-def _keep_secrets_out(artifacts: Path, code: ExitCode) -> ExitCode:
+def _keep_secrets_out(artifacts: Path, code: ExitCode) -> None:
     """No secret value stays in the artifact directory (review 21; initial intent 25).
     Every file kept there is searched for the values of the tool's secret-like variables;
-    a value is replaced by its name in brackets (a file that is not text is deleted),
-    and feedback.json says which names in which files, `who: user`: what printed them
-    is the program or `wrap`, and the user decides about it."""
+    a value is replaced by its name in brackets (a binary file is deleted). Said, never
+    a verdict: the code stays what the measurement earned (review 21 recheck; appendix
+    58 item 9), and a reminder goes into summary.json's notices and feedback.json
+    (written for this even when the call passed), `who: user`, names and files only:
+    what printed the values is the program or `wrap`, and the user decides about it."""
     changed = runner.mask(sorted(p for p in artifacts.rglob("*") if p.is_file()), os.environ)
     if not changed:
-        return code
+        return
     names = sorted({n for ns in changed.values() for n in ns})
     files = sorted(str(p.relative_to(artifacts)) for p in changed)
+    removed = sorted(str(p.relative_to(artifacts)) for p in changed if not p.exists())
+    what = (
+        f"values of the tool's secret-like variables {names} turned up in what this call keeps "
+        f"({', '.join(files)}): replaced by the names"
+        + (f"; {', '.join(removed)} not kept (binary)" if removed else "")
+        + ". The measurement is not affected"
+    )
     problem = Problem(
         check=Check.ENVIRONMENT,
-        what=f"values of the tool's secret-like variables {names} turned up in what this call "
-        f"keeps ({', '.join(files)}): replaced by the names there",
-        measured={"names": names, "files": files},
+        what=what,
+        measured={"names": names, "files": files, "removed": removed},
         action=Action.NONE,
         who="user",
     )
@@ -565,15 +573,13 @@ def _keep_secrets_out(artifacts: Path, code: ExitCode) -> ExitCode:
         earlier = Feedback.model_validate_json(feedback_file.read_text())
         problems = [*earlier.problems, problem]
         then = f"{earlier.next} {then}"
-    new_code = code if code == ExitCode.INTERNAL else _code(problems)
-    feedback = Feedback(code=new_code, problems=tuple(problems), next=then)
+    feedback = Feedback(code=code, problems=tuple(problems), next=then)
     feedback_file.write_text(feedback.model_dump_json(by_alias=True, indent=1, exclude_none=True))
     summary_file = artifacts / "summary.json"
     if summary_file.exists():
         summary = json.loads(summary_file.read_text())
-        summary["code"] = int(new_code)
+        summary.setdefault("notices", []).append(what)
         summary_file.write_text(json.dumps(summary, indent=1))
-    return new_code
 
 
 _LAUNCHES_NEXT = (

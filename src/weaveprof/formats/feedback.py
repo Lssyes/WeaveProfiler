@@ -34,7 +34,8 @@ class Problem(Strict):
 
 
 class Feedback(Strict):
-    """The whole of feedback.json. Written whenever `code` is 1 or 2."""
+    """The whole of feedback.json. Written whenever `code` is 1 or 2; also when a call
+    masked a secret value in what it keeps, as a reminder, whatever the code."""
 
     schema_: Literal[1] = Field(default=1, alias="schema")
     code: ExitCode

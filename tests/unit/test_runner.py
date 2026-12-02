@@ -442,14 +442,37 @@ def test_a_runs_directory_outside_the_working_directory_is_refused(copy, tmp_pat
     assert not (tmp_path / "artifacts").exists()
 
 
-def test_mask_replaces_values_by_names_and_deletes_a_picture_that_holds_one(tmp_path):
-    """Review 21: what a call keeps holds no secret value."""
-    log, picture, saved = tmp_path / "run.log", tmp_path / "overview.png", tmp_path / "x.4.bin"
+def test_mask_replaces_values_by_names_and_deletes_a_binary_that_holds_one(tmp_path):
+    """Review 21: what a call keeps holds no secret value. Binary is told by content
+    (a NUL byte), not by the name: a .txt that is binary is deleted, not edited."""
+    log, picture, odd, saved = (
+        tmp_path / n for n in ("run.log", "overview.png", "data.txt", "x.4.bin")
+    )
     value = "v4lue-of-a-t0ken-123"
     log.write_text(f"token {value} and again {value}\n")
-    picture.write_bytes(b"\x89PNG" + value.encode())
+    picture.write_bytes(b"\x89PNG\0" + value.encode())
+    odd.write_bytes(b"\0\1" + value.encode())
     saved.write_bytes(value.encode())  # saved outputs are not read
-    changed = runner.mask([log, picture, saved], {"A_TOKEN": value, "PATH": "/usr/bin:/bin"})
-    assert changed == {log: ("A_TOKEN",), picture: ("A_TOKEN",)}
+    secrets = {"A_TOKEN": value, "PATH": "/usr/bin:/bin"}
+    changed = runner.mask([log, picture, odd, saved], secrets)
+    assert changed == {log: ("A_TOKEN",), picture: ("A_TOKEN",), odd: ("A_TOKEN",)}
     assert log.read_text() == "token [A_TOKEN removed] and again [A_TOKEN removed]\n"
-    assert not picture.exists() and saved.exists()
+    assert not picture.exists() and not odd.exists() and saved.exists()
+
+
+def test_mask_finds_a_value_as_json_escapes_it_and_masks_returned_text(tmp_path):
+    """Review 21 recheck: a value with a quote, a backslash or a non-ASCII letter is
+    written differently in summary.json; error messages are masked as well."""
+    value = 'p\\a"ss-wörd-123'
+    summary = tmp_path / "summary.json"
+    summary.write_text(json.dumps({"line": f"x {value} y"}))
+    plain = tmp_path / "plain.json"
+    plain.write_text(json.dumps({"line": value}, ensure_ascii=False))
+    assert runner.mask([summary, plain], {"DB_PASSWORD": value}) == {
+        summary: ("DB_PASSWORD",),
+        plain: ("DB_PASSWORD",),
+    }
+    assert json.loads(summary.read_text()) == {"line": "x [DB_PASSWORD removed] y"}
+    assert runner.mask_text(f"failed: {value}", {"DB_PASSWORD": value}) == (
+        "failed: [DB_PASSWORD removed]"
+    )
