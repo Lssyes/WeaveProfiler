@@ -385,3 +385,23 @@ def test_the_leak_notices_say_where_once_for_all_runs():
     assert "other processes" in report and "deleted" in report
     assert "run3-inst" in own and "run1-orig" not in own and "masked" in own
     assert pipeline._leak_notices({}) == []
+
+
+def test_a_report_the_raised_collector_left_in_tmp_ends_the_call_with_code_2(call, monkeypatch):
+    """S1 on H20: blocked from its --output, a raised nsys wrote its report to /tmp, root's
+    and readable by all. Run 6 is then done again without hardware, and the call says where
+    that report is, for root to remove (who: user, code 2)."""
+    source, inputs, out, _ = call
+    stray = "/tmp/nsys-report-acf2.nsys-rep mode=664"
+    monkeypatch.setattr(
+        pipeline.capture, "available", lambda p, mode, full=False: (mode != HardwareMode.OFF, "x")
+    )
+    monkeypatch.setattr(pipeline.capture, "full_sudo", lambda p: True)
+    monkeypatch.setattr(pipeline.capture, "command_prefix", lambda *a, **k: [])
+    monkeypatch.setattr(pipeline.capture, "stray_reports", lambda p, since: [stray])
+    result = pipeline.profile(source, inputs, HardwareMode.SUDO, out)
+    assert (result.code, result.who) == (ExitCode.STOP, "user")
+    (problem,) = json.loads((out / "feedback.json").read_text())["problems"]
+    assert problem["check"] == "environment" and stray in problem["what"]
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["per_gpu"][0]["hardware"]["available"] is False

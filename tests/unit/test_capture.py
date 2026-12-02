@@ -7,6 +7,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -606,7 +607,7 @@ def test_with_full_sudo_the_path_checks_are_recorded_not_enforced(tmp_path):
     assert waived and all("the caller owns it" in w for w in waived)
     facts = capture.collector_facts(described, HardwareMode.SUDO, True)
     assert facts["full_sudo"] and facts["path_checks_not_enforced"] == waived
-    assert "no boundary" in facts["note"]
+    assert "what the caller could change" in facts["note"] and "only_login_user" in facts
 
 
 @pytest.mark.parametrize(
@@ -649,3 +650,45 @@ def test_full_sudo_asks_one_listing_and_keeps_only_the_answer(tmp_path, monkeypa
         (bin_dir / "sudo").chmod(0o755)
         assert nvidia._full_sudo() is full
         assert (bin_dir / "args.txt").read_text().split() == ["-n", "-l"]
+
+
+def test_with_full_sudo_what_anyone_may_write_is_refused_unless_the_caller_logs_in_alone(tmp_path):
+    """Supervisor's rule after review 23's third recheck: full sudo waives what the caller
+    itself could change; what anyone could change (o+w) only when no one else can log in."""
+    from weaveprof.platforms.nvidia import _Trust
+
+    other = os.getuid() + 1
+    version, nsys = _install(tmp_path)
+    (version / "host-linux-x64" / "lib.so").chmod(0o757)
+    with pytest.raises(PermissionError, match="anyone may write it"):
+        _Trust(other, set(), _never, lenient=True, lenient_others=False).collector(nsys)
+    trust = _Trust(other, set(), _never, lenient=True, lenient_others=True)
+    trust.collector(nsys)
+    assert any("lib.so" in w and "anyone may write it" in w for w in trust.waived)
+    (version / "host-linux-x64" / "lib.so").chmod(0o755)
+    own = _Trust(os.getuid(), set(), _never, lenient=True, lenient_others=False)
+    own.collector(nsys)  # the caller's own files: waived with full sudo
+    assert own.waived and all("the caller owns it" in w for w in own.waived)
+
+
+def test_reports_a_raised_nsys_left_in_tmp_are_found(tmp_path, monkeypatch):
+    """S1 on H20: blocked from its --output, a raised nsys wrote /tmp/nsys-report-XXXX.nsys-rep
+    (root's, 664). Those changed since the run started and owned by root are listed; here a
+    stand-in /tmp and lstat say root."""
+    from weaveprof.platforms import nvidia
+
+    fake_tmp = tmp_path / "tmp"
+    fake_tmp.mkdir()
+    (fake_tmp / "nsys-report-acf2.nsys-rep").write_text("x")
+    (fake_tmp / "other.txt").write_text("y")
+    real_path = nvidia.Path
+
+    class Stand(type(real_path())):
+        def lstat(self):
+            st = super().lstat()
+            return os.stat_result((st.st_mode, *st[1:4], 0, *st[5:]))
+
+    monkeypatch.setattr(nvidia, "Path", lambda p: Stand(fake_tmp) if p == "/tmp" else real_path(p))
+    found = nvidia.stray_reports(0.0)
+    assert len(found) == 1 and "nsys-report-acf2.nsys-rep" in found[0]
+    assert nvidia.stray_reports(time.time() + 60) == []

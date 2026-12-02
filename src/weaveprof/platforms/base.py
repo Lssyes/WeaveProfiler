@@ -119,6 +119,10 @@ class Vendor(Protocol):
         deletes it). `visible_devices` is what the launcher saw inside the run;
         `devices`, the ones it asked to sample."""
 
+    def stray_reports(self, since: float) -> list[str]:
+        """Reports a raised collector wrote outside the run's directory since `since`
+        (the caller cannot remove them; they are said)."""
+
     def full_sudo(self) -> bool:
         """Whether the caller may run any command with sudo without a password (asked once
         per call, by the pipeline, in a mode that runs nothing as root)."""

@@ -412,8 +412,26 @@ class _Call:
             prefix = capture.command_prefix(platform, HardwareMode.OFF, True, out_dir)
         else:
             prefix = []
+        started_at = time.time()
         outcome = runner.run(copy, spec, plan, prefix, {}, out_dir)
         self._keep(outcome.log, f"{name}.log")
+        if mode == HardwareMode.SUDO:
+            strays = capture.stray_reports(platform, started_at - 1)
+            if strays:  # root's, readable by others, out of reach: said, and not used
+                raise Rejected(
+                    [
+                        Problem(
+                            check=Check.ENVIRONMENT,
+                            what=f"{name}: the raised collector wrote its report outside the "
+                            f"working directory: {strays}; root's, readable by other users, "
+                            "the caller cannot remove it; it holds environments (secrets)",
+                            measured={"reports": strays},
+                            action=Action.NONE,
+                            who="user",
+                        )
+                    ],
+                    "Tell the user to have these reports removed by root at once.",
+                )
         if outcome.leaked:  # which files: the report is deleted, the rest may be kept
             raw = set(capture.raw_files(out_dir))
             own = [p for p in out_dir.rglob("*") if p.is_file() and p not in raw]

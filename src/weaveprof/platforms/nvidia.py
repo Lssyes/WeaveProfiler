@@ -160,6 +160,9 @@ class Nvidia:
     def full_sudo(self) -> bool:
         return _full_sudo()
 
+    def stray_reports(self, since: float) -> list[str]:
+        return stray_reports(since)
+
     def available(
         self, mode: HardwareMode, platform: Platform, full_sudo: bool = False
     ) -> tuple[bool, str]:
@@ -205,7 +208,13 @@ class Nvidia:
                 path, not_root, waived, full = _trusted_nsys(platform, full_sudo)
             except (PermissionError, FileNotFoundError) as error:
                 return {"collector": platform.sudo_collector, "refused": str(error)}
-            facts = {"collector": path, "full_sudo": full, "not_root_owned": not_root}
+            alone = _only_login_user(os.getuid())
+            facts = {
+                "collector": path,
+                "full_sudo": full,
+                "only_login_user": alone,
+                "not_root_owned": not_root,
+            }
             if waived:
                 facts["path_checks_not_enforced"] = waived
                 facts["note"] = FULL_SUDO_NOTE
@@ -357,7 +366,8 @@ def _trusted_nsys(platform: Platform, full_sudo: bool) -> tuple[str, list[str], 
         raise FileNotFoundError(f"{given} is not there")
     uid = os.getuid()
     full = bool(full_sudo)
-    trust = _Trust(uid, _caller_groups(uid), lenient=full)
+    alone = _only_login_user(uid)
+    trust = _Trust(uid, _caller_groups(uid), lenient=full, lenient_others=full and alone)
     real = trust.collector(given)
     for temp in SUDO_TEMP:
         if os.path.lexists(temp):
@@ -405,10 +415,45 @@ def _grants_everything(listing: str) -> bool:
 
 
 FULL_SUDO_NOTE = (
-    "the caller may already run any command with sudo without a password, and the program "
-    "runs as the caller: on this machine the path checks are no boundary, so they are "
-    "recorded, not enforced (user's decision 30)"
+    "the caller may run any command as root with sudo, without a password (a NOPASSWD rule "
+    "for ALL); the program runs as the caller and could do more with sudo itself, so what "
+    "the caller could change (its own files, what it or its groups may write) is recorded "
+    "here, not refused (user's decision 30). What other users could change is refused, "
+    "unless the caller is the machine's only login user"
 )
+
+
+def _only_login_user(uid: int) -> bool:
+    """Whether no other account can log in here: /etc/passwd's users with uid >= 1000 and a
+    shell that is not nologin or false, the caller aside. Names are not kept."""
+    me = pwd.getpwuid(uid).pw_name
+    try:
+        lines = Path("/etc/passwd").read_text().splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        f = line.split(":")
+        if len(f) >= 7 and f[2].isdigit() and int(f[2]) >= 1000 and f[0] != me:
+            if not f[6].rstrip().endswith(("nologin", "false")):
+                return False
+    return True
+
+
+def stray_reports(since: float) -> list[str]:
+    """Reports a raised nsys wrote to /tmp instead of its --output (it does when it cannot
+    create that file: S1 on H20, nsys-report-XXXX.nsys-rep, root's, readable by all): the
+    ones root owns, changed since `since`. The caller cannot remove them."""
+    found = []
+    for p in Path("/tmp").glob("nsys-report-*"):
+        try:
+            st = p.lstat()
+        except OSError:
+            continue
+        if st.st_uid == 0 and st.st_mtime >= since:
+            found.append(f"{p} mode={oct(st.st_mode & 0o777)[2:]}")
+    return sorted(found)
+
+
 # Where a raised nsys keeps its temporary files: sudo clears TMPDIR (H20, S0: env_reset).
 SUDO_TEMP = ("/tmp/nvidia", "/tmp/nvidia/nsight_systems")
 
@@ -424,10 +469,20 @@ class _Trust:
     can rename or remove an entry not theirs); inside it, nothing may. Places root does not
     own are allowed and kept in `not_root`, to be said."""
 
-    def __init__(self, uid: int, groups: set[int], writable=None, lenient: bool = False) -> None:
+    def __init__(
+        self,
+        uid: int,
+        groups: set[int],
+        writable=None,
+        lenient: bool = False,
+        lenient_others: bool = False,
+    ) -> None:
         self.uid, self.groups = uid, groups
-        # The caller has full sudo (user's decision 30): record what is wrong, do not refuse.
-        self.lenient = lenient
+        # With full sudo (user's decision 30), what the caller itself could change (its own,
+        # what it or its groups may write) is recorded, not refused: the program, as the
+        # caller, could do more with sudo. What anyone could change is recorded instead only
+        # when the caller is the machine's only login user (supervisor's rule).
+        self.lenient, self.lenient_others = lenient, lenient_others
         self.waived: list[str] = []
         # Whether the caller may write a place: the kernel's answer for this process (the
         # caller), ACLs included; tests that stand for another caller give their own.
@@ -503,24 +558,25 @@ class _Trust:
         self.seen.add((p, above))
         st = p.lstat()
         where = f"{p} uid={st.st_uid} gid={st.st_gid} mode={oct(st.st_mode & 0o7777)[2:]}"
-        wrong = []
+        own, others = [], []  # what the caller could change; what anyone could
         if st.st_uid == self.uid:
-            wrong.append("the caller owns it")
+            own.append("the caller owns it")
         sticky = stat.S_ISDIR(st.st_mode) and st.st_mode & stat.S_ISVTX
         excepted = above and sticky and not (self.install and p.is_relative_to(self.install))
-        if not excepted:
-            if self.writable(p):
-                wrong.append("the caller may write it (bits or an ACL)")
-            if st.st_mode & 0o002:
-                wrong.append("anyone may write it")
+        anyone = not excepted and bool(st.st_mode & 0o002)
+        if anyone:
+            others.append("anyone may write it")
+        elif not excepted and self.writable(p):
+            own.append("the caller may write it (bits or an ACL)")
         if st.st_mode & 0o020 and st.st_gid in self.groups:
-            wrong.append("a group of the caller's may write it")
+            own.append("a group of the caller's may write it")
         if st.st_uid != 0:
             self.not_root[str(p)] = where
-        if wrong and not self.lenient:
-            raise PermissionError(f"{where}: {wrong[0]}, nsys is not run under sudo")
-        if wrong:
-            self.waived.append(f"{where}: {'; '.join(wrong)}")
+        refused = (own and not self.lenient) or (others and not self.lenient_others)
+        if refused:
+            raise PermissionError(f"{where}: {(others or own)[0]}, nsys is not run under sudo")
+        if own or others:
+            self.waived.append(f"{where}: {'; '.join(own + others)}")
 
 
 def _trust(real: Path, uid: int, groups: set[int], writable=None, lenient=False) -> list[str]:

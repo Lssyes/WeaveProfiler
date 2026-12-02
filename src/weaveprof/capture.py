@@ -299,6 +299,11 @@ def available(platform: Platform, mode: HardwareMode, full_sudo: bool = False) -
     return vendor_of(platform).available(mode, platform, full_sudo)
 
 
+def stray_reports(platform: Platform, since: float) -> list[str]:
+    """What a raised collector wrote outside the run's directory since `since`."""
+    return vendor_of(platform).stray_reports(since)
+
+
 def full_sudo(platform: Platform) -> bool:
     """Whether the caller may run any command with sudo without a password: asked once per
     call (the pipeline), in a mode that runs nothing as root; the launcher is told."""
