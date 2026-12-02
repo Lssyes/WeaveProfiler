@@ -910,35 +910,45 @@ def test_the_watch_notes_roots_new_entries_once_with_their_values_searched(tmp_p
     watch.before = capture.root_entries(tmp_path / "work", watch.watched, os.getuid())
     watch.start()
     (tree / "injection_config_0123abcd").write_text("x")
+    (tree / "logtail_check_point").write_text("y")  # not the collector's: not read
     time.sleep(0.3)
     assert watch.stop() is None
-    (record,) = watch.seen.values()
+    record = watch.seen[str(tree.resolve() / "injection_config_0123abcd")]
     assert record["values_held"] == ["A_KEY"] and record["values_checked"] == 3
     assert record["mode"] and record["regular"] and record["first_seen_s"] >= 0
+    other = watch.seen[str(tree.resolve() / "logtail_check_point")]
+    assert "values_held" not in other and "values" not in other
 
 
 def test_the_wait_is_for_this_runs_processes_only(tmp_path):
-    """Review 24, second recheck: root's processes naming this run's raw directory, and the
-    launcher's pid; not another user's sudo or nsys."""
+    """Review 24, second and third rechecks: root's processes naming this run's raw directory,
+    and the launcher's pid while it is that same process (start time) and raised (euid 0);
+    not another user's sudo or nsys, not a pid reused since."""
     out = tmp_path / "runs" / "run6"
     raw = out / capture.RAW_DIR
     raw.mkdir(parents=True)
-    (raw / capture.LAUNCH_FILE).write_text(json.dumps({"pid": 41}))
+    (raw / capture.LAUNCH_FILE).write_text(json.dumps({"pid": 41, "pid_start": 777}))
     proc = tmp_path / "proc"
 
-    def process(pid, uid, line):
-        (proc / str(pid)).mkdir(parents=True)
-        (proc / str(pid) / "status").write_text(f"Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+    def process(pid, uids, line, start=100):
+        (proc / str(pid)).mkdir(parents=True, exist_ok=True)
+        (proc / str(pid) / "status").write_text(f"Name:\tx\nUid:\t{uids}\n")
         (proc / str(pid) / "cmdline").write_bytes(line.replace(" ", "\0").encode())
+        fields = ["S"] + ["0"] * 18 + [str(start)] + ["0"] * 5
+        (proc / str(pid) / "stat").write_text(f"{pid} (a) name) " + " ".join(fields) + "\n")
 
-    process(41, 1000, "sudo -n x")
-    process(42, 0, f"/opt/nsys profile --output={raw}/collect-1")
-    process(43, 0, "sudo -n /opt/nsys profile --output=/tmp/someone-else/raw/collect-2")
-    process(44, 1000, f"python {raw}")
+    process(41, "1000\t0\t0\t0", "sudo -n x", start=777)  # the launcher, exec'd into sudo
+    process(42, "0\t0\t0\t0", f"/opt/nsys profile --output={raw}/collect-1")
+    process(43, "0\t0\t0\t0", "sudo -n /opt/nsys profile --output=/tmp/someone-else/raw/c-2")
+    process(44, "1000\t1000\t1000\t1000", f"python {raw}")
+    assert capture.process_start(41, proc) == 777
     found = capture.raised_processes(out, proc)
     assert [f.split()[0] for f in found] == ["41", "42"]
-    for pid in (41, 42):
-        shutil.rmtree(proc / str(pid))
+    process(41, "1000\t0\t0\t0", "sudo -n x", start=999)  # the pid, reused since
+    assert [f.split()[0] for f in capture.raised_processes(out, proc)] == ["42"]
+    process(41, "1000\t1000\t1000\t1000", "python y", start=777)  # not raised
+    assert [f.split()[0] for f in capture.raised_processes(out, proc)] == ["42"]
+    shutil.rmtree(proc / "42")
     assert capture.raised_processes(out, proc) == []
 
 

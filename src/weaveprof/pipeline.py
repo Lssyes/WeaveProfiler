@@ -425,12 +425,19 @@ class _Call:
             runner.private_dir(self.work / "runs")  # every level up to the work dir: 0700
             before = capture.root_entries(self.work)
             watch = capture.RaisedWatch(platform, self.work, _values).start()
+        findings: list[dict] = []
+        outcome = None
         try:
             outcome = runner.run(copy, spec, plan, prefix, {}, out_dir)
+        except Exception as error:
+            if not raised:
+                raise
+            # Review 24, third recheck: the run itself failing is one more finding; the
+            # checks, the removal and turning the sudo mode off still follow.
+            findings.append({"what": f"the run itself failed: {type(error).__name__}: {error}"})
         finally:
             running = capture.wait_raised(out_dir) if raised else []
             watch_error = watch.stop() if watch is not None else None
-        findings: list[dict] = []
         if running:  # not checked, not removed: the collector could still write
             self.keep_work = True
             what = f"root's processes of this run were still running {capture.WAIT_S} s after "
@@ -449,7 +456,7 @@ class _Call:
                 findings.append({"what": f"{what} failed: {type(error).__name__}: {error}"})
                 return None
 
-        step("keeping the log", lambda: self._keep(outcome.log, f"{name}.log"))
+        step("keeping the log", lambda: self._keep(out_dir / "run.log", f"{name}.log"))
         report = {}
         if raised:
             report = (
@@ -460,7 +467,7 @@ class _Call:
                 or {}
             )
             findings += report.get("findings", [])
-        if outcome.leaked:  # which files: the report is deleted, the rest may be kept
+        if outcome is not None and outcome.leaked:  # the report is deleted, the rest may be kept
             step("searching the run's files for values", lambda: self._leaks(name, out_dir))
         facts = out_dir / capture.COLLECTOR_FILE
         if raised and facts.exists():  # found by the launcher in run 6
@@ -484,9 +491,11 @@ class _Call:
             notices = report.get("notices", []) + kept
             for n in notices:
                 self.notices.append(f"{name}: {n['what']}")
-            self.raised_checks = _checks_after_run(findings, report, kept, outcome.unread)
+            unread = outcome.unread if outcome is not None else ()
+            self.raised_checks = _checks_after_run(findings, report, kept, unread)
             if findings:
                 raise _raised_failed(name, findings, report)
+        assert outcome is not None  # a raised run whose runner failed has raised above
         errors = [p["error"] for p in outcome.processes if p.get("error")]
         if outcome.timed_out or outcome.exit_code != 0 or not outcome.processes or errors:
             raise _run_failed(name, outcome, errors, original)

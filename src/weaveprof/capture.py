@@ -162,7 +162,8 @@ def launch(
         "hardware_devices": devices,
         "mode": mode.value if hardware else HardwareMode.OFF.value,
         "collector": collector,
-        "pid": os.getpid(),
+        "pid": os.getpid(),  # it becomes the collector (sudo): `raised_processes`
+        "pid_start": process_start(os.getpid()),
     }
     (raw_dir / LAUNCH_FILE).write_text(json.dumps(seen, indent=1))
     os.execvp(collector[0], [*collector, *program])
@@ -433,8 +434,9 @@ def new_root_entries(before: dict[str, tuple], after: dict[str, tuple]) -> list[
 class RaisedWatch:
     """While a raised run lasts, and until its root processes have all ended: every period,
     root's entries under WATCHED and the collector's shared tree that were not there before,
-    each noted once, when first seen: path, kind, owner, mode, and for a regular file, which
-    secret-looking values it holds (`values(path)` -> (names, how many values were known);
+    each noted once, when first seen: path, kind, owner, mode, and for a regular file of the
+    collector's family of names (no one else's files are read), which secret-looking values
+    it holds (`values(path)` -> (names, how many values were known);
     the pipeline gives the runner's search). Contents are otherwise never read. An error
     inside the watch is kept and said (`stop`)."""
 
@@ -443,6 +445,7 @@ class RaisedWatch:
     ):
         vendor = vendor_of(platform)
         self.watched = (*WATCHED, (vendor.raised_shared_tree, 6))
+        self.family = vendor.raised_family  # only the collector's files are searched for values
         self.skip, self.values, self.period, self.owner = skip, values, period, owner
         self.before = root_entries(skip, self.watched, owner)
         self.seen: dict[str, dict] = {}
@@ -481,7 +484,8 @@ class RaisedWatch:
                 "kind": "directory" if is_dir else "file",
                 "regular": stat.S_ISREG(st.st_mode),
             } | file_facts(st)
-            if record["regular"] and self.values is not None:
+            ours = self.family.search(os.path.basename(path))
+            if record["regular"] and ours and self.values is not None:
                 try:
                     names, count = self.values(Path(path))
                 except OSError as error:
@@ -509,10 +513,20 @@ def raised_processes(out_dir: Path, proc: Path = Path("/proc")) -> list[str]:
         return []
     launched = raw_dir / LAUNCH_FILE
     try:
-        pid = json.loads(launched.read_text()).get("pid") if launched.is_file() else None
+        seen = json.loads(launched.read_text()) if launched.is_file() else {}
     except (OSError, ValueError):
-        pid = None
-    found = [f"{pid} (the launcher, now sudo)"] if pid and (proc / str(pid)).exists() else []
+        seen = {}
+    pid, started = seen.get("pid"), seen.get("pid_start")
+    found = []
+    if pid and (proc / str(pid)).exists():
+        # The same process (exec keeps its start time) and raised (sudo): not a pid reused
+        # by another process since (review 24, third recheck).
+        try:
+            euid = (proc / str(pid) / "status").read_text().split("\nUid:")[1].split()[1]
+        except (OSError, IndexError):
+            euid = None
+        if euid == "0" and started is not None and process_start(pid, proc) == started:
+            found.append(f"{pid} (the launcher, now sudo)")
     for p in proc.iterdir():
         if not p.name.isdigit() or int(p.name) == pid:
             continue
@@ -524,6 +538,16 @@ def raised_processes(out_dir: Path, proc: Path = Path("/proc")) -> list[str]:
         if uid == "0" and str(raw_dir) in line:
             found.append(f"{p.name} {line[:160]}")
     return found
+
+
+def process_start(pid: int, proc: Path = Path("/proc")) -> int | None:
+    """When process `pid` started (clock ticks after boot: /proc/<pid>/stat field 22), None
+    where that cannot be read (not Linux)."""
+    try:
+        text = (proc / str(pid) / "stat").read_text()
+        return int(text[text.rindex(")") + 2 :].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
 
 
 def wait_raised(out_dir: Path, limit: float = WAIT_S, period: float = WATCH_PERIOD_S) -> list[str]:

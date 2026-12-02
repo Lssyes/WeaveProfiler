@@ -500,3 +500,26 @@ def test_a_raised_run_that_passes_says_what_it_checked(call, monkeypatch):
     assert checks["values_checked"] == 0 and "not checkable" in checks["values_note"]
     assert any("logtail_check_point" in n for n in summary["notices"])
     assert pipeline.capture.sudo_off() is None
+
+
+def test_a_raised_run_whose_runner_fails_is_still_checked_and_turns_sudo_off(call, monkeypatch):
+    """Review 24, third recheck: an exception from the run itself is one more finding; the
+    checks, the removal and the off mark still follow (code 2, not 3)."""
+    source, inputs, out, _ = call
+    _sudo_available(monkeypatch)
+    monkeypatch.setattr(pipeline.capture, "full_sudo", lambda p: True)
+    monkeypatch.setattr(pipeline.capture, "command_prefix", lambda *a, **k: [])
+    monkeypatch.setattr(pipeline.capture, "root_entries", lambda skip, *a, **k: {})
+    real_run = pipeline.runner.run
+
+    def run(copy, spec, plan, prefix, extra, out_dir):
+        if out_dir.name == "run6-record":
+            raise OSError("the runner broke")
+        return real_run(copy, spec, plan, prefix, extra, out_dir)
+
+    monkeypatch.setattr(pipeline.runner, "run", run)
+    result = pipeline.profile(source, inputs, HardwareMode.SUDO, out)
+    assert (result.code, result.who) == (ExitCode.STOP, "user")
+    (problem,) = json.loads((out / "feedback.json").read_text())["problems"]
+    assert "the run itself failed: OSError: the runner broke" in problem["what"]
+    assert pipeline.capture.sudo_off() is not None
