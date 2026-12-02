@@ -10,6 +10,7 @@ adding one module that implements Vendor.
 """
 
 import os
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Protocol
@@ -85,8 +86,18 @@ class Vendor(Protocol):
     # What the collector sets in the environment of the program it starts; kept when the
     # program's own environment is put back after a raised collector (a prefix ends in "_").
     collector_variables: tuple[str, ...]
-    # The raised collector's temporary directory, by name, inside the run's raw directory.
+    # The raised collector's temporary directory, by name, inside the run's raw directory, and
+    # the directories made in it beforehand, as the caller.
     raised_temp: str
+    raised_precreated: tuple[str, ...]
+    # The tree the collector shares between all its runs on a machine; names of what it makes
+    # (base names); the full paths of what it may leave outside its temporary directory while
+    # it collects (accepted under conditions: capture.after_raised).
+    raised_shared_tree: str
+    raised_family: re.Pattern
+    raised_transient: tuple[re.Pattern, ...]
+    # The variable by which the collector tells its injection where its temporary files are.
+    agent_temp_variable: str
 
     def collector_command(
         self,

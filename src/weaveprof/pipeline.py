@@ -92,7 +92,7 @@ def profile(
     MCP call have something to show (UI 3.2).
     """
     host = socket.gethostname()
-    artifacts = work = None
+    artifacts = work = call = None
     try:
         artifacts = _artifact_dir(input_dir, out_dir)
         work = runner.private_dir(Path(tempfile.mkdtemp(prefix="weaveprof-")))
@@ -134,7 +134,9 @@ def profile(
             error=runner.mask_text(f"{type(error).__name__}: {error}", os.environ),
         )
     finally:
-        if work is not None:
+        # Kept when a raised collector of this call was still running (review 24 recheck):
+        # removing its directory under it would send what it writes elsewhere.
+        if work is not None and not (call is not None and call.keep_work):
             shutil.rmtree(work, ignore_errors=True)
 
 
@@ -181,6 +183,8 @@ class _Call:
         self.collector_facts: dict = {}
         self.hardware_why: str | None = None
         self.hardware_measured: dict = {}  # what a failed run 6 with hardware found
+        self.raised_checks: dict = {}  # env.hardware.checks_after_run (review 24)
+        self.keep_work = False  # a raised collector outlived its run: its directory is kept
 
     def run(self) -> ExitCode:
         spec = run_format.load(self.inputs)
@@ -415,37 +419,74 @@ class _Call:
         else:
             prefix = []
         raised = mode == HardwareMode.SUDO
-        before = capture.root_entries(self.work) if raised else {}
-        outcome = runner.run(copy, spec, plan, prefix, {}, out_dir)
-        self._keep(outcome.log, f"{name}.log")
-        # Review 24: with a raised collector, what it printed must say it wrote only in the
-        # run's directory, nothing of root's may be new under /tmp or /var/tmp; then its raw
-        # directory must be removable. Otherwise nothing of the run is used, and the sudo
-        # mode is turned off on this machine.
-        findings = capture.after_raised(platform, out_dir, before, self.work) if raised else []
-        if outcome.leaked:  # which files: the report is deleted, the rest may be kept
-            raw = set(capture.raw_files(out_dir))
-            own = [p for p in out_dir.rglob("*") if p.is_file() and p not in raw]
-            self.leaks[name] = (
-                runner.leaked(sorted(raw), os.environ),
-                runner.leaked(own, os.environ),
-            )
-        facts = out_dir / capture.COLLECTOR_FILE
-        if mode == HardwareMode.SUDO and facts.exists():  # found by the launcher in run 6
-            self.collector_facts = json.loads(facts.read_text())
-        data = None
+        before: dict = {}
+        watch = None
+        if raised:  # review 24 and its rechecks: watched while it lasts, checked after
+            runner.private_dir(self.work / "runs")  # every level up to the work dir: 0700
+            before = capture.root_entries(self.work)
+            watch = capture.RaisedWatch(platform, self.work, _values).start()
         try:
-            if (
-                not findings
-                and (traced or mode != HardwareMode.OFF)
-                and (out_dir / capture.RAW_DIR / capture.LAUNCH_FILE).exists()
-            ):
-                data = capture.read(platform, out_dir)
+            outcome = runner.run(copy, spec, plan, prefix, {}, out_dir)
         finally:
-            if raised:
-                findings += capture.remove_raw(out_dir)
-                if findings:
-                    raise _raised_failed(name, findings)
+            running = capture.wait_raised(out_dir) if raised else []
+            watch_error = watch.stop() if watch is not None else None
+        findings: list[dict] = []
+        if running:  # not checked, not removed: the collector could still write
+            self.keep_work = True
+            what = f"root's processes of this run were still running {capture.WAIT_S} s after "
+            what += f"it ended: {running}; its working directory {self.work} is kept as it is"
+            raise _raised_failed(name, [{"what": what, "path": str(self.work)}], {})
+        if watch_error:
+            findings.append({"what": f"the watch while the run lasted failed: {watch_error}"})
+
+        def step(what: str, do):
+            """A step after the run; with a raised collector, a failure is a finding."""
+            if not raised:
+                return do()
+            try:
+                return do()
+            except Exception as error:  # noqa: BLE001 - said, and nothing of the run is used
+                findings.append({"what": f"{what} failed: {type(error).__name__}: {error}"})
+                return None
+
+        step("keeping the log", lambda: self._keep(outcome.log, f"{name}.log"))
+        report = {}
+        if raised:
+            report = (
+                step(
+                    "the checks after the run",
+                    lambda: capture.after_raised(platform, out_dir, before, self.work, watch.seen),
+                )
+                or {}
+            )
+            findings += report.get("findings", [])
+        if outcome.leaked:  # which files: the report is deleted, the rest may be kept
+            step("searching the run's files for values", lambda: self._leaks(name, out_dir))
+        facts = out_dir / capture.COLLECTOR_FILE
+        if raised and facts.exists():  # found by the launcher in run 6
+            self.collector_facts = (
+                step("reading collector.json", lambda: json.loads(facts.read_text()))
+                or self.collector_facts
+            )
+        data = None
+        if (
+            not findings
+            and (traced or mode != HardwareMode.OFF)
+            and (out_dir / capture.RAW_DIR / capture.LAUNCH_FILE).exists()
+        ):
+            data = step("reading the collection", lambda: capture.read(platform, out_dir))
+        if raised:
+            left, kept = step(
+                "removing the raw directory",
+                lambda: capture.remove_raw(platform, out_dir, self.work),
+            ) or ([], [])
+            findings += left
+            notices = report.get("notices", []) + kept
+            for n in notices:
+                self.notices.append(f"{name}: {n['what']}")
+            self.raised_checks = _checks_after_run(findings, report, kept, outcome.unread)
+            if findings:
+                raise _raised_failed(name, findings, report)
         errors = [p["error"] for p in outcome.processes if p.get("error")]
         if outcome.timed_out or outcome.exit_code != 0 or not outcome.processes or errors:
             raise _run_failed(name, outcome, errors, original)
@@ -508,6 +549,16 @@ class _Call:
             window = windows[launch] if len(windows) > launch else None
             rows[gpu] = decode.align_hardware(timeline, window, hw.samples[index], hw.source)
         return rows
+
+    def _leaks(self, name: str, out_dir: Path) -> None:
+        """Which secret-looking values the run's files hold: the collector's raw files (deleted)
+        apart from the rest (which may be kept)."""
+        raw = set(capture.raw_files(out_dir))
+        own = [p for p in out_dir.rglob("*") if p.is_file() and p not in raw]
+        self.leaks[name] = (
+            runner.leaked(sorted(raw), os.environ),
+            runner.leaked(own, os.environ),
+        )
 
     def _keep(self, log: Path, name: str) -> None:
         if log.exists():
@@ -598,7 +649,9 @@ class _Call:
                 "weaveprof": getattr(weaveprof, "__version__", None),
                 # The mode, and for a raised collector which file and what of its way root
                 # does not own (user's decision 29: said, not hidden).
-                "hardware": {"mode": self.hardware.value} | self.collector_facts,
+                "hardware": {"mode": self.hardware.value}
+                | self.collector_facts
+                | ({"checks_after_run": self.raised_checks} if self.raised_checks else {}),
                 "collector": trace.source if trace else None,
                 "wrap": list(spec.wrap),
             },
@@ -793,11 +846,57 @@ def _replace(process: checks.Process, kernel_ns) -> checks.Process:
     return checks.Process(process.directory, process.result, kernel_ns)
 
 
-def _raised_failed(name: str, findings: Sequence[dict]) -> Rejected:
+def _values(path: Path) -> tuple[tuple[str, ...], int]:
+    """For the watch of a raised run: which secret-looking values a file outside the run's
+    directory holds (names), and how many values were known to look for (0: not checkable)."""
+    unread: list[Path] = []
+    names = runner.leaked([path], os.environ, unread)
+    if unread:
+        raise PermissionError(f"{path} cannot be read")
+    return names, runner.secret_count(os.environ)
+
+
+def _checks_after_run(findings, report, kept, unread) -> dict:
+    """env.hardware.checks_after_run: whether a raised run passed its checks, what the watch
+    saw of the collector's accepted transient files, how many values the search knew, and
+    whether the directories made beforehand were used as they were."""
+    transient = [
+        {
+            k: t.get(k)
+            for k in ("path", "uid", "mode", "first_seen_s", "values_held", "values_checked")
+        }
+        for t in report.get("transient", [])
+    ]
+    counts = {t.get("values_checked") for t in report.get("transient", [])} - {None}
+    checked = max(counts) if counts else None
+    found = {
+        "passed": not findings,
+        "findings": [f["what"] for f in findings],
+        "transient_seen": transient,
+        "values_checked": checked,
+        "precreated_kept": not report.get("precreated_not_kept"),
+        "precreated_not_kept": report.get("precreated_not_kept", []),
+        "left_for_root": [n["what"] for n in kept],
+        "other_root_entries": [n["what"] for n in report.get("notices", [])],
+        "sudo_said": report.get("sudo", []),
+        "files_not_searched": list(unread),
+    }
+    if checked == 0:
+        found["values_note"] = "no secret-looking values were known to look for: not checkable"
+    return found
+
+
+def _raised_failed(name: str, findings: Sequence[dict], report: dict) -> Rejected:
     """A raised run that failed its checks (review 24): the sudo mode is turned off here, and
-    the problem says what was found, where, who may read it, what root must remove, and how
-    to turn the mode back on. code 2, who: user (run 6 is then done again, trace only)."""
-    mark = capture.turn_sudo_off(findings)
+    the problem says what was found, where, who may read it, what root must remove, what
+    sudo itself said, and how to turn the mode back on. code 2, who: user (run 6 is then
+    done again, trace only)."""
+    try:
+        mark: str | None = str(capture.turn_sudo_off(findings))
+        off = f"The sudo mode is now off on this machine; delete {mark} to turn it back on"
+    except OSError as error:
+        mark = None
+        off = f"The mark that turns the sudo mode off could NOT be written ({error}): it is not off"
     remove = [f["path"] for f in findings if f.get("root_must_remove")]
     what = f"{name}: the raised collector's checks failed: " + "; ".join(
         f["what"] + (f" (mode {f['mode']}, readable by {f['readable_by']})" if "mode" in f else "")
@@ -805,11 +904,17 @@ def _raised_failed(name: str, findings: Sequence[dict]) -> Rejected:
     )
     if remove:
         what += f". Someone with root must remove {remove}"
-    what += f". The sudo mode is now off on this machine; delete {mark} to turn it back on"
+    if report.get("sudo"):
+        what += f". sudo said: {report['sudo']}"
+    what += f". {off}"
     problem = Problem(
         check=Check.ENVIRONMENT,
         what=what,
-        measured={"raised_run": list(findings), "sudo_off_mark": str(mark)},
+        measured={
+            "raised_run": list(findings),
+            "sudo_off_mark": mark,
+            "sudo_said": report.get("sudo", []),
+        },
         action=Action.NONE,
         who="user",
     )

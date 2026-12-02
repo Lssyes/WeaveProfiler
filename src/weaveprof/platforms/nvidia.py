@@ -48,6 +48,28 @@ REPORT = "collect"  # the collector's file in the raw directory: collect.nsys-re
 # A raised nsys's TMPDIR, inside the raw directory (0700, made by the caller before sudo):
 # sudo clears the caller's TMPDIR, so it is given on sudo's command line (review 24).
 SUDO_TMP = "tmp"
+# Made by the caller inside SUDO_TMP before sudo, 0700, no sticky bit: the directories a raised
+# nsys keeps its session in. If it uses them as they are, what root leaves in them the caller,
+# their owner, can remove (V1: root made them itself, and the caller could not; review 24,
+# second recheck).
+SUDO_PRECREATED = ("nvidia", "nvidia/nsight_systems", "nvidia/nsight_systems/telemetry-0")
+# The tree nsys shares between all its runs on a machine, whoever runs them: a raised nsys given
+# its own TMPDIR does not touch it (V1); a new or changed root entry there is a failure.
+SHARED_TREE = "/tmp/nvidia"
+# Names of what nsys makes (base names, any case): seen on H20 in V1 and in the run as the user.
+FAMILY = re.compile(
+    r"^(nsys|injection_config_|sem\.nsys|quadd|telemetry-)|\.(qdstrm|nsys-rep|sqlite|qdlog)$",
+    re.IGNORECASE,
+)
+# The two things a raised nsys puts outside its TMPDIR while it collects, whatever TMPDIR says
+# (V1, and the run as the user: 644, no secret's value, gone at the end). Accepted only as
+# root's regular files that neither group nor others may write, gone once root's processes of
+# the run have ended (review 24, second recheck). Full paths; anything else of the family is a
+# failure.
+TRANSIENT = (
+    re.compile(r"/tmp/injection_config_[0-9a-f]{8}"),
+    re.compile(r"/dev/shm/sem\.NSys-process_waiter-\d+-\d+-[0-9][0-9.]*"),
+)
 # The sudo mode needs the caller to have full password-free sudo (review 24): only there is
 # root writing temporary files into a directory the caller (the program) may write no
 # step up. Elsewhere it is not offered.
@@ -68,6 +90,13 @@ class Nvidia:
     environment = ("CUDA_", "NVIDIA_")
     devices_variable = "CUDA_VISIBLE_DEVICES"
     raised_temp = SUDO_TMP  # the raised collector's TMPDIR, inside the run's raw directory
+    raised_precreated = SUDO_PRECREATED
+    raised_shared_tree = SHARED_TREE
+    raised_family = FAMILY
+    raised_transient = TRANSIENT
+    # What nsys tells its injection to use as temporary directory: noted by the program's first
+    # step (capture._enter) and checked to be the run's own (review 24, second recheck).
+    agent_temp_variable = "NSYS_AGENT_TMP_DIR"
     # What nsys sets in the environment of the program it starts (its injection): kept when
     # the program's own environment is put back after a raised nsys (capture.launch).
     # A name ending in "_" is a prefix; any other, the whole name (review 23: listed, fixed).
@@ -103,6 +132,9 @@ class Nvidia:
                 temp = raw_dir / SUDO_TMP
                 temp.mkdir(mode=0o700)  # a new one: not there before, whatever the umask
                 temp.chmod(0o700)
+                for made in SUDO_PRECREATED:
+                    (temp / made).mkdir(mode=0o700)
+                    (temp / made).chmod(0o700)
                 # On sudo's command line, not --preserve-env: sudo is setuid, and the dynamic
                 # loader drops TMPDIR from its environment before sudo sees it (review 24).
                 # A rule for ALL implies SETENV, which the sudo mode requires (full sudo).
@@ -428,7 +460,8 @@ _RULE = re.compile(r"^\s*\((?P<runas>[^)]*)\)\s*(?P<rest>.*)$")
 
 def _grants_everything(listing: str) -> bool:
     """A listed rule `(<runas>) [TAG: ...] <commands>` with NOPASSWD among its tags, ALL
-    among its commands, and root or ALL among the users it runs as."""
+    among its commands, and root or ALL among the users it runs as; not one tagged NOSETENV
+    (the sudo mode gives TMPDIR on sudo's command line)."""
     for line in listing.splitlines():
         rule = _RULE.match(line)
         if not rule:
@@ -440,6 +473,8 @@ def _grants_everything(listing: str) -> bool:
         while (tag := re.match(r"^([A-Z_]+):\s*", rest)) is not None:
             tags.add(tag[1])
             rest = rest[tag.end() :]
+        if "NOSETENV" in tags:  # TMPDIR could not be given on sudo's command line
+            continue
         if "NOPASSWD" in tags and "ALL" in {c.strip() for c in rest.split(",")}:
             return True
     return False
@@ -451,9 +486,10 @@ FULL_SUDO_NOTE = (
     "itself, so the places on nsys's way that only the caller could change (its own files, "
     "what it or its groups may write) are recorded here, not refused (user's decision 30); "
     "places any user could change are refused, unless the caller is the machine's only "
-    "login user. The raised nsys kept its temporary files in the run's private directory "
-    "(TMPDIR on sudo's command line) and what it printed was checked to say so; this "
-    "assumes the program does not try on purpose to make nsys write elsewhere (review 24)"
+    "login user. The raised nsys is given the run's private directory as TMPDIR (on sudo's "
+    "command line); whether it kept to it is checked after the run (env.hardware."
+    "checks_after_run; feedback.json when it did not). This assumes the program does not try "
+    "on purpose to make nsys write elsewhere (review 24)"
 )
 
 

@@ -46,6 +46,7 @@ class RunOutcome:
     processes: tuple[dict, ...]  # what each tested process reported (the helper's result.json)
     log: Path  # everything the command wrote, `wrap` included
     leaked: tuple[str, ...]  # names of environment variables whose values turned up in the files
+    unread: tuple[str, ...] = ()  # files the search for values could not read (not searched)
 
 
 @dataclass(frozen=True)

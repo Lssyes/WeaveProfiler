@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -162,7 +163,7 @@ FAKE_RAISED_NSYS = """#!/bin/sh
 printf '%s\\n' "$TMPDIR" > "$(dirname "$0")/nsys_tmpdir.txt"
 shift  # profile
 while [ $# -gt 0 ] && [ "${1#--}" != "$1" ]; do shift; done
-NSYS_FAKE=1 LD_PRELOAD=inject.so exec "$@"
+NSYS_FAKE=1 NSYS_AGENT_TMP_DIR="$TMPDIR" LD_PRELOAD=inject.so exec "$@"
 """
 
 
@@ -201,6 +202,8 @@ def test_with_sudo_only_nsys_is_raised_and_it_runs_the_program_as_the_caller(tmp
         "--run-as=me",
     ]
     assert temp.is_dir() and stat.S_IMODE(temp.stat().st_mode) == 0o700
+    for made in ("nvidia", "nvidia/nsight_systems", "nvidia/nsight_systems/telemetry-0"):
+        assert stat.S_IMODE((temp / made).stat().st_mode) == 0o700  # made beforehand, no sticky
     assert not [a for a in raised if a.startswith("--preserve-env")]
     assert "--gpu-metrics-devices=3,5" in raised and "--gpu-metrics-set=gh100" in raised
     assert "--gpu-metrics-frequency=200000" in raised
@@ -406,6 +409,10 @@ def test_with_sudo_the_program_gets_its_own_environment_back_from_a_private_file
     assert env.get("TMPDIR") != str(raw / "tmp")
     facts = json.loads((raw.parent / capture.COLLECTOR_FILE).read_text())
     assert facts["collector"] == str(tools / "nsys") and facts["full_sudo"]
+    assert facts["fs_protected"] == {"protected_symlinks": 1, "protected_regular": 1}
+    # The program's first step noted where nsys told its injection to keep files.
+    entered = json.loads((raw / capture.ENTER_FILE).read_text())
+    assert entered == {"NSYS_AGENT_TMP_DIR": str(raw / "tmp")}
     assert "--gpu-metrics-devices=1" in args and "from run.json" not in "".join(args)
     launched = json.loads((raw / capture.LAUNCH_FILE).read_text())
     assert launched["mode"] == "sudo" and launched["hardware_devices"] == [[1, "GPU-bbbb0000-2222"]]
@@ -649,6 +656,7 @@ def test_with_full_sudo_the_path_checks_are_recorded_not_enforced(tmp_path):
         ("    (ALL) ALL", False),  # a password is asked
         ("    (root) NOPASSWD: /usr/bin/nsys", False),  # not every command
         ("    (bob) NOPASSWD: ALL", False),  # not as root
+        ("    (ALL) NOPASSWD: NOSETENV: ALL", False),  # TMPDIR= could not be given
         ("Matching Defaults entries:\n    env_reset, env_keep=ALL", False),
     ],
 )
@@ -775,42 +783,185 @@ def test_what_a_raised_nsys_prints_must_say_it_wrote_only_in_the_run(tmp_path):
     assert "not " + output in nv.raised_output(other, raw, output)[0]["what"]
 
 
-def test_after_a_raised_run_a_linked_raw_directory_and_roots_new_files_are_findings(
+def _findings(out, work, watched=None):
+    return capture.after_raised(H20, out, {}, work, watched)["findings"]
+
+
+def test_after_a_raised_run_a_linked_raw_directory_and_what_nsys_printed_are_judged(
     tmp_path, monkeypatch
 ):
     """The raw directory and nsys's temporary one must still be the caller's directories;
-    no launch.json: nsys was not started, its output is not looked for."""
-    out = tmp_path / "work" / "runs" / "run6"
+    no launch.json: nsys was not started, its output is not looked for; with it, what nsys
+    printed and where it told its injection to keep files (enter.json) are judged."""
+    work = tmp_path / "work"
+    out = work / "runs" / "run6"
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     out.mkdir(parents=True)
     (out / capture.RAW_DIR).symlink_to(elsewhere)
     monkeypatch.setattr(capture, "root_entries", lambda skip, *a, **k: {})
-    found = capture.after_raised(H20, out, {}, tmp_path / "work")
+    found = _findings(out, work)
     assert len(found) == 1 and "not the caller's directory" in found[0]["what"]
     (out / capture.RAW_DIR).unlink()
+    raw = out / capture.RAW_DIR
+    (raw / "tmp").mkdir(parents=True)
+    assert _findings(out, work) == []
+    launched = {"collector": ["sudo", f"--output={raw / 'collect-1'}"]}
+    (raw / capture.LAUNCH_FILE).write_text(json.dumps(launched))
+    (out / "run.log").write_text(GOOD_LOG.format(raw=raw) + "sudo: a note of sudo's\n")
+    assert "no enter.json" in _findings(out, work)[0]["what"]
+    (raw / capture.ENTER_FILE).write_text(json.dumps({"NSYS_AGENT_TMP_DIR": str(raw / "tmp")}))
+    report = capture.after_raised(H20, out, {}, work)
+    assert report["findings"] == [] and report["sudo"] == ["sudo: a note of sudo's"]
+    assert len(report["precreated_not_kept"]) == 3  # not made here
+    (raw / capture.ENTER_FILE).write_text(json.dumps({"NSYS_AGENT_TMP_DIR": "/tmp"}))
+    assert "not in the run's" in _findings(out, work)[0]["what"]
+    (raw / capture.ENTER_FILE).write_text(json.dumps({"NSYS_AGENT_TMP_DIR": str(raw / "tmp")}))
+    (out / "run.log").write_text(FELL_BACK_LOG.format(raw=raw))
+    assert len(_findings(out, work)) == 4
+
+
+def test_roots_files_seen_while_the_run_lasted_are_judged_by_the_fixed_list(tmp_path, monkeypatch):
+    """Review 24, second recheck: the two things on the list pass only as root's regular files
+    neither group nor others may write, holding no secret's value, gone after the run; any
+    other of nsys's names, or anything in /tmp/nvidia, is a finding; other names are said."""
+    work = tmp_path / "work"
+    out = work / "runs" / "run6"
     (out / capture.RAW_DIR / "tmp").mkdir(parents=True)
-    assert capture.after_raised(H20, out, {}, tmp_path / "work") == []
-    launched = {"collector": ["sudo", f"--output={out / 'raw' / 'collect-1'}"]}
-    (out / capture.RAW_DIR / capture.LAUNCH_FILE).write_text(json.dumps(launched))
-    (out / "run.log").write_text(GOOD_LOG.format(raw=out / "raw"))
-    assert capture.after_raised(H20, out, {}, tmp_path / "work") == []
-    (out / "run.log").write_text(FELL_BACK_LOG.format(raw=out / "raw"))
-    assert len(capture.after_raised(H20, out, {}, tmp_path / "work")) == 4
+    monkeypatch.setattr(capture, "root_entries", lambda skip, *a, **k: {})
+
+    def seen(path, mode="644", regular=True, **more):
+        record = {"path": path, "kind": "file", "regular": regular, "uid": 0, "mode": mode}
+        return {path: record | {"first_seen_s": 0.5, "values_held": [], "values_checked": 5} | more}
+
+    config = "/tmp/injection_config_0123abcd"
+    sem = "/dev/shm/sem.NSys-process_waiter-376411-4026544993-2026.1.3"
+    report = capture.after_raised(H20, out, {}, work, seen(config) | seen(sem))
+    assert report["findings"] == [] and len(report["transient"]) == 2
+    assert "group or others may write" in _findings(out, work, seen(config, "666"))[0]["what"]
+    held = seen(config, values_held=["SOME_API_KEY"])
+    assert "held the values of ['SOME_API_KEY']" in _findings(out, work, held)[0]["what"]
+    unread = {config: {**seen(config)[config], "values": "not searched: x"}}
+    del unread[config]["values_held"]
+    assert "could not be searched" in _findings(out, work, unread)[0]["what"]
+    assert "not a regular file" in _findings(out, work, seen(config, regular=False))[0]["what"]
+    left = tmp_path / "injection_config_feedbeef"
+    left.write_text("x")
+    monkeypatch.setattr(Nvidia, "raised_transient", (re.compile(re.escape(str(left))),))
+    assert "still there" in _findings(out, work, seen(str(left)))[0]["what"]
+    other = _findings(out, work, seen("/tmp/nsys-report-acf2.qdstrm"))
+    assert "the collector's, seen while the run lasted" in other[0]["what"]
+    tree = _findings(out, work, seen("/tmp/nvidia/nsight_systems/anything"))
+    assert tree and "/tmp/nvidia/" in tree[0]["what"]
+    service = capture.after_raised(H20, out, {}, work, seen("/tmp/logtail_check_point"))
+    assert service["findings"] == [] and "not judged" in service["notices"][0]["what"]
 
 
-def test_what_the_caller_cannot_remove_of_the_raw_directory_is_a_finding(tmp_path):
-    raw = tmp_path / capture.RAW_DIR
+def test_roots_new_entries_after_the_run_fail_only_when_they_are_the_collectors(
+    tmp_path, monkeypatch
+):
+    """H20 (V1): root's own services write to /tmp all the time; those are said, not judged."""
+    work = tmp_path / "work"
+    out = work / "runs" / "run6"
+    (out / capture.RAW_DIR / "tmp").mkdir(parents=True)
+    after = {
+        "/tmp/logtail_check_point": (1, False, 1),
+        "/tmp/nsys-report-acf2.nsys-rep": (2, False, 1),
+    }
+    monkeypatch.setattr(capture, "root_entries", lambda skip, *a, **k: after)
+    report = capture.after_raised(H20, out, {}, work)
+    assert [f["path"] for f in report["findings"]] == ["/tmp/nsys-report-acf2.nsys-rep"]
+    assert [n["path"] for n in report["notices"]] == ["/tmp/logtail_check_point"]
+
+
+def test_what_the_caller_cannot_remove_is_said_when_no_one_else_can_reach_it(tmp_path):
+    """Review 24, second recheck: left inside nsys's temporary directory, every level up to
+    the work directory the caller's and 0700: a notice for root to delete it, left in place;
+    a level others may enter: a finding."""
+    work = tmp_path / "work"
+    out = work / "runs" / "run6"
+    raw = out / capture.RAW_DIR
     (raw / "tmp" / "session").mkdir(parents=True)
+    for d in (work, work / "runs", out, raw, raw / "tmp"):
+        d.chmod(0o700)
     (raw / "tmp" / "session" / "x.qdstrm").write_text("x")
     (raw / "tmp" / "session").chmod(0o555)  # as root's would be, to the caller
     try:
-        found = capture.remove_raw(tmp_path)
-        assert found and all(f["root_must_remove"] for f in found)
-        assert any(f["path"].endswith("x.qdstrm") for f in found)
+        found, kept = capture.remove_raw(H20, out, work)
+        assert found == [] and len(kept) == 1 and "someone with root must delete" in kept[0]["what"]
+        assert any(i["path"].endswith("x.qdstrm") for i in kept[0]["left"])
+        assert all("no other user" in i["readable_by"] for i in kept[0]["left"])
+        (work / "runs").chmod(0o755)
+        found, kept = capture.remove_raw(H20, out, work)
+        assert kept == [] and found and all(f["root_must_remove"] for f in found)
     finally:
         (raw / "tmp" / "session").chmod(0o755)
-    assert capture.remove_raw(tmp_path) == [] and not raw.exists()
+    assert capture.remove_raw(H20, out, work) == ([], []) and not raw.exists()
+
+
+def test_the_watch_notes_roots_new_entries_once_with_their_values_searched(tmp_path):
+    """Here the test's own uid stands for root, a tree of the test's for /tmp."""
+    tree = tmp_path / "t"
+    tree.mkdir()
+    watch = capture.RaisedWatch(
+        H20, tmp_path / "work", lambda p: (("A_KEY",), 3), 0.05, os.getuid()
+    )
+    watch.watched = ((str(tree), 1),)
+    watch.before = capture.root_entries(tmp_path / "work", watch.watched, os.getuid())
+    watch.start()
+    (tree / "injection_config_0123abcd").write_text("x")
+    time.sleep(0.3)
+    assert watch.stop() is None
+    (record,) = watch.seen.values()
+    assert record["values_held"] == ["A_KEY"] and record["values_checked"] == 3
+    assert record["mode"] and record["regular"] and record["first_seen_s"] >= 0
+
+
+def test_the_wait_is_for_this_runs_processes_only(tmp_path):
+    """Review 24, second recheck: root's processes naming this run's raw directory, and the
+    launcher's pid; not another user's sudo or nsys."""
+    out = tmp_path / "runs" / "run6"
+    raw = out / capture.RAW_DIR
+    raw.mkdir(parents=True)
+    (raw / capture.LAUNCH_FILE).write_text(json.dumps({"pid": 41}))
+    proc = tmp_path / "proc"
+
+    def process(pid, uid, line):
+        (proc / str(pid)).mkdir(parents=True)
+        (proc / str(pid) / "status").write_text(f"Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+        (proc / str(pid) / "cmdline").write_bytes(line.replace(" ", "\0").encode())
+
+    process(41, 1000, "sudo -n x")
+    process(42, 0, f"/opt/nsys profile --output={raw}/collect-1")
+    process(43, 0, "sudo -n /opt/nsys profile --output=/tmp/someone-else/raw/collect-2")
+    process(44, 1000, f"python {raw}")
+    found = capture.raised_processes(out, proc)
+    assert [f.split()[0] for f in found] == ["41", "42"]
+    for pid in (41, 42):
+        shutil.rmtree(proc / str(pid))
+    assert capture.raised_processes(out, proc) == []
+
+
+def test_without_the_kernels_protections_the_sudo_mode_is_not_offered(tools, monkeypatch):
+    for value in ("0", "x"):
+        Path(capture.PROTECTED[1]).write_text(value)
+        ok, why = capture.available(H20, HardwareMode.SUDO, True)
+        assert not ok and "protected_regular" in why and "not offered" in why
+    assert not (tools / "sudo_args.txt").exists()
+
+
+def test_the_search_for_values_passes_by_what_it_cannot_read(tmp_path):
+    secret = tmp_path / "secret"
+    secret.write_text("x")
+    secret.chmod(0)
+    skipped: list[Path] = []
+    try:
+        assert runner.leaked([secret], {"A_TOKEN": "a-long-value-1"}, skipped) == ()
+        assert skipped == [secret] or os.getuid() == 0
+    finally:
+        secret.chmod(0o600)
+    assert runner.secret_count({"A_TOKEN": "a-long-value-1", "PLAIN": "x" * 20}) == 1
+    assert runner.secret_count({}) == 0
 
 
 def test_a_failed_raised_run_turns_the_sudo_mode_off_until_a_person_deletes_the_mark(tools):

@@ -50,3 +50,17 @@ def _real_sudo_listing():
 
 
 REAL_SUDO_LISTING = _real_sudo_listing()
+
+
+@pytest.fixture(autouse=True)
+def kernel_protections(tmp_path_factory, monkeypatch):
+    """The kernel's protections for sticky world-writable directories, read before sudo
+    (capture.PROTECTED): on in tests, from files of the test's own (macOS has none)."""
+    from weaveprof import capture
+
+    where = tmp_path_factory.mktemp("protected")
+    for name in ("protected_symlinks", "protected_regular"):
+        (where / name).write_text("1\n")
+    monkeypatch.setattr(
+        capture, "PROTECTED", (str(where / "protected_symlinks"), str(where / "protected_regular"))
+    )

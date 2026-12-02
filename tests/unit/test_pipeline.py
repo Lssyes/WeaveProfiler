@@ -9,6 +9,7 @@ kernel is given (no disassembler here); there is no collector trace.
 
 import hashlib
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -397,6 +398,23 @@ def _sudo_available(monkeypatch):
     monkeypatch.setattr(
         Nvidia, "available", lambda self, mode, p, full=False: (mode != HardwareMode.OFF, "x")
     )
+    monkeypatch.setattr(pipeline.capture, "RaisedWatch", _Watch)
+    monkeypatch.setattr(pipeline.capture, "wait_raised", lambda out_dir: [])
+
+
+class _Watch:
+    """Stands in for the watch while a raised run lasts: saw nothing (`seen` set by a test)."""
+
+    seen: dict = {}
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def start(self):
+        return self
+
+    def stop(self):
+        return None
 
 
 def test_a_raised_run_that_fails_its_checks_ends_with_code_2_and_turns_sudo_off(call, monkeypatch):
@@ -411,7 +429,7 @@ def test_a_raised_run_that_fails_its_checks_ends_with_code_2_and_turns_sudo_off(
     _sudo_available(monkeypatch)
     monkeypatch.setattr(pipeline.capture, "full_sudo", lambda p: asked.append(1) or True)
     monkeypatch.setattr(pipeline.capture, "command_prefix", lambda *a, **k: [])
-    monkeypatch.setattr(pipeline.capture, "root_entries", lambda skip: next(scans))
+    monkeypatch.setattr(pipeline.capture, "root_entries", lambda skip, *a, **k: next(scans))
     result = pipeline.profile(source, inputs, HardwareMode.SUDO, out)
     assert (result.code, result.who) == (ExitCode.STOP, "user") and asked == [1]
     (problem,) = json.loads((out / "feedback.json").read_text())["problems"]
@@ -433,8 +451,52 @@ def test_a_raised_run_that_passes_its_checks_leaves_no_mark(call, monkeypatch):
     _sudo_available(monkeypatch)
     monkeypatch.setattr(pipeline.capture, "full_sudo", lambda p: True)
     monkeypatch.setattr(pipeline.capture, "command_prefix", lambda *a, **k: [])
-    monkeypatch.setattr(pipeline.capture, "root_entries", lambda skip: {})
+    monkeypatch.setattr(pipeline.capture, "root_entries", lambda skip, *a, **k: {})
     result = pipeline.profile(source, inputs, HardwareMode.SUDO, out)
     hardware = json.loads((out / "summary.json").read_text())["per_gpu"][0]["hardware"]
     assert result.code == ExitCode.STOP and "holds no GPU metrics" in hardware["why"]
+    assert pipeline.capture.sudo_off() is None
+
+
+def test_a_raised_collector_that_outlives_its_run_keeps_the_directory_and_ends_with_code_2(
+    call, monkeypatch
+):
+    """Review 24 recheck: root's processes of the run still there after the wait: nothing is
+    checked or removed under them (the collector could still write), the working directory is
+    kept, the sudo mode is turned off."""
+    source, inputs, out, _ = call
+    _sudo_available(monkeypatch)
+    monkeypatch.setattr(pipeline.capture, "full_sudo", lambda p: True)
+    monkeypatch.setattr(pipeline.capture, "command_prefix", lambda *a, **k: [])
+    monkeypatch.setattr(pipeline.capture, "root_entries", lambda skip, *a, **k: {})
+    monkeypatch.setattr(pipeline.capture, "wait_raised", lambda out_dir: ["4242 nsys --output=x"])
+    result = pipeline.profile(source, inputs, HardwareMode.SUDO, out)
+    assert (result.code, result.who) == (ExitCode.STOP, "user")
+    (problem,) = json.loads((out / "feedback.json").read_text())["problems"]
+    assert "still running" in problem["what"] and "is kept" in problem["what"]
+    kept = Path(problem["measured"]["raised_run"][0]["path"])
+    assert kept.is_dir() and pipeline.capture.sudo_off() is not None
+    shutil.rmtree(kept)
+
+
+def test_a_raised_run_that_passes_says_what_it_checked(call, monkeypatch):
+    """env.hardware.checks_after_run: passed, the accepted transient files the watch saw, how
+    many values the search knew, root's other new entries as notices."""
+    source, inputs, out, _ = call
+    _sudo_available(monkeypatch)
+    monkeypatch.setattr(pipeline.capture, "full_sudo", lambda p: True)
+    monkeypatch.setattr(pipeline.capture, "command_prefix", lambda *a, **k: [])
+    monkeypatch.setattr(pipeline.capture, "root_entries", lambda skip, *a, **k: {})
+    config = "/tmp/injection_config_0123abcd"
+    record = {"path": config, "kind": "file", "regular": True, "uid": 0, "mode": "644"}
+    record |= {"first_seen_s": 0.5, "values_held": [], "values_checked": 0}
+    service = {"path": "/tmp/logtail_check_point", "kind": "file", "regular": True, "uid": 0}
+    service |= {"mode": "644", "first_seen_s": 1.0}
+    monkeypatch.setattr(_Watch, "seen", {config: record, service["path"]: service})
+    pipeline.profile(source, inputs, HardwareMode.SUDO, out)
+    summary = json.loads((out / "summary.json").read_text())
+    checks = summary["env"]["hardware"]["checks_after_run"]
+    assert checks["passed"] and checks["transient_seen"][0]["path"] == config
+    assert checks["values_checked"] == 0 and "not checkable" in checks["values_note"]
+    assert any("logtail_check_point" in n for n in summary["notices"])
     assert pipeline.capture.sudo_off() is None

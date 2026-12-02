@@ -206,6 +206,8 @@ def run(
     start = started.stat().st_mtime if started.exists() else None
     results = sorted(out_dir.glob("process-*/result.json"))
     files = [p for p in out_dir.rglob("*") if p.is_file()]
+    unread: list[Path] = []
+    found = leaked(files, os.environ, unread)
     return RunOutcome(
         exit_code=None if timed_out else exit_code,
         started=start is not None,
@@ -214,7 +216,8 @@ def run(
         ran_s=round(ended - start, 3) if start else 0.0,
         processes=tuple(json.loads(path.read_text()) for path in results),
         log=log,
-        leaked=leaked(files, os.environ),
+        leaked=found,
+        unread=tuple(str(p) for p in unread),
     )
 
 
@@ -225,12 +228,18 @@ def clean(work_dir: Path) -> None:
     shutil.rmtree(work_dir)
 
 
-def leaked(files: list[Path], environ: os._Environ | dict[str, str]) -> tuple[str, ...]:
+def leaked(
+    files: list[Path],
+    environ: os._Environ | dict[str, str],
+    skipped: list[Path] | None = None,
+) -> tuple[str, ...]:
     """Names (never values) of the engine's secret-looking environment
     variables whose values turn up in any of these files.
 
     Every file is searched whatever its size, a piece at a time, except the
     saved outputs and records (`*.bin`): raw numbers, and the largest files.
+    A file this user cannot read (a raised collector's, 0600) is passed by and,
+    when `skipped` is given, put in it: not searched is not "holds nothing".
     """
     secrets = _secrets(environ)
     found: set[str] = set()
@@ -238,13 +247,25 @@ def leaked(files: list[Path], environ: os._Environ | dict[str, str]) -> tuple[st
     for path in files:
         if not secrets or path.suffix == ".bin":
             continue
-        with path.open("rb") as f:
+        try:
+            f = path.open("rb")
+        except OSError:
+            if skipped is not None:
+                skipped.append(path)
+            continue
+        with f:
             tail = b""
             while piece := f.read(_CHUNK):
                 data = tail + piece  # a value across two pieces is found too
                 found |= {n for n, forms in secrets.items() if any(f in data for f in forms)}
                 tail = data[-overlap:]
     return tuple(sorted(found))
+
+
+def secret_count(environ: os._Environ | dict[str, str]) -> int:
+    """How many values `leaked` knows to look for: 0 means a search finds nothing because
+    there is nothing to look for, not because nothing is there (review 24)."""
+    return len(_secrets(environ))
 
 
 def mask(files: list[Path], environ: os._Environ | dict[str, str]) -> dict[Path, tuple[str, ...]]:

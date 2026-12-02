@@ -39,6 +39,7 @@ import shutil
 import socket
 import stat
 import sys
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -116,7 +117,7 @@ def launch(
     devices = vendor.hardware_devices(os.environ) if hardware else []
     raised = None
     if hardware and mode == HardwareMode.SUDO:  # one check: the summary's, and what is run
-        facts = vendor.collector_facts(mode, platform, full_sudo)
+        facts = vendor.collector_facts(mode, platform, full_sudo) | {"fs_protected": fs_protected()}
         (raw_dir.parent / COLLECTOR_FILE).write_text(json.dumps(facts, indent=1))
         if "refused" in facts:
             raise PermissionError(facts["refused"])
@@ -151,6 +152,8 @@ def launch(
             str(env_file),
             "--keep",
             ",".join(vendor.collector_variables),
+            "--note",
+            vendor.agent_temp_variable,
             "--",
             *command,
         ]
@@ -191,6 +194,8 @@ def _enter(argv: Sequence[str] | None = None) -> NoReturn:
         sys.stderr.write("weaveprof: the program was not started: " + "; ".join(wrong) + "\n")
         os._exit(NOT_THE_CALLER)
     path = Path(options["--env"])
+    if note := options.get("--note"):  # where the collector told its injection to keep files
+        (path.parent / ENTER_FILE).write_text(json.dumps({note: os.environ.get(note)}))
     env = json.loads(path.read_text())
     path.unlink()
     os.execvpe(command[0], command, injected(env, os.environ, options["--keep"].split(",")))
@@ -311,17 +316,51 @@ def profiled_windows(data: CaptureData, mangled: str, pid: int) -> list[tuple[in
 
 def available(platform: Platform, mode: HardwareMode, full_sudo: bool = False) -> tuple[bool, str]:
     """Whether `mode` works on this machine right now, and if not, why (UI 3.4). The sudo
-    mode is not, once a raised run here has failed its checks (`turn_sudo_off`)."""
-    if mode == HardwareMode.SUDO and (off := sudo_off()) is not None:
-        return False, sudo_off_text(off)
+    mode is not, once a raised run here has failed its checks (`turn_sudo_off`), nor where
+    the kernel does not protect links and files in world-writable sticky directories."""
+    if mode == HardwareMode.SUDO:
+        if (off := sudo_off()) is not None:
+            return False, sudo_off_text(off)
+        protected = fs_protected()
+        if not all((v or 0) >= 1 for v in protected.values()):
+            return False, (
+                f"the kernel's protections for world-writable sticky directories are not all "
+                f"on here ({protected}): a raised collector makes files in /tmp and /dev/shm, "
+                "which others could then redirect or take first; the sudo mode is not offered "
+                "(review 24, second recheck)"
+            )
     return vendor_of(platform).available(mode, platform, full_sudo)
 
 
+# Read before sudo, as anyone may (review 24, second recheck): root makes files in /tmp and
+# /dev/shm while it collects; these keep it from following another user's link there, or
+# writing into a file another user made first.
+PROTECTED = ("/proc/sys/fs/protected_symlinks", "/proc/sys/fs/protected_regular")
+
+
+def fs_protected() -> dict[str, int | None]:
+    """Each of PROTECTED's values; None where it cannot be read (not Linux)."""
+    found: dict[str, int | None] = {}
+    for path in PROTECTED:
+        try:
+            found[Path(path).name] = int(Path(path).read_text().strip())
+        except (OSError, ValueError):
+            found[Path(path).name] = None
+    return found
+
+
 # Where root's files are looked for after a raised run, and how deep (review 24): the
-# temporary directories every user can write, with the trees collectors keep in them.
-SCANNED = (("/tmp", 4), ("/var/tmp", 3))
+# temporary directories every user can write.
+SCANNED = (("/tmp", 4), ("/var/tmp", 3), ("/dev/shm", 2))
+# Looked at every WATCH_PERIOD_S while a raised run lasts, until its root processes have all
+# ended (review 24, second recheck), with the collector's shared tree (`raised_shared_tree`):
+# what lives only while it collects. Something that lives less than a period may be missed.
+WATCHED = (("/tmp", 1), ("/var/tmp", 1), ("/dev/shm", 1))
+WATCH_PERIOD_S = 0.5
+WAIT_S = 60  # at most, for a raised run's root processes to end once the run has
 SCAN_LIMIT = 200_000  # entries per scan, at most: past that, the scan says it stopped
 SCAN_STOPPED = "(the scan stopped)"
+ENTER_FILE = "enter.json"  # in the raw directory: what the program's first step noted
 
 
 def root_entries(skip: Path, scanned=SCANNED, owner: int = 0) -> dict[str, tuple]:
@@ -382,7 +421,7 @@ def new_root_entries(before: dict[str, tuple], after: dict[str, tuple]) -> list[
             found.append(
                 {
                     "what": f"{path}: root's {kind}, {'new' if new else 'changed'} since the run "
-                    "started (not necessarily this run's)",
+                    "started",
                     "path": path,
                     "root_must_remove": True,
                 }
@@ -391,19 +430,143 @@ def new_root_entries(before: dict[str, tuple], after: dict[str, tuple]) -> list[
     return found
 
 
+class RaisedWatch:
+    """While a raised run lasts, and until its root processes have all ended: every period,
+    root's entries under WATCHED and the collector's shared tree that were not there before,
+    each noted once, when first seen: path, kind, owner, mode, and for a regular file, which
+    secret-looking values it holds (`values(path)` -> (names, how many values were known);
+    the pipeline gives the runner's search). Contents are otherwise never read. An error
+    inside the watch is kept and said (`stop`)."""
+
+    def __init__(
+        self, platform: Platform, skip: Path, values=None, period=WATCH_PERIOD_S, owner: int = 0
+    ):
+        vendor = vendor_of(platform)
+        self.watched = (*WATCHED, (vendor.raised_shared_tree, 6))
+        self.skip, self.values, self.period, self.owner = skip, values, period, owner
+        self.before = root_entries(skip, self.watched, owner)
+        self.seen: dict[str, dict] = {}
+        self.error: str | None = None
+        self._started = time.time()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> "RaisedWatch":
+        self._started = time.time()
+        self._thread.start()
+        return self
+
+    def _run(self) -> None:
+        try:
+            while not self._stop.wait(self.period):
+                self.look()
+            self.look()
+        except Exception as error:  # noqa: BLE001 - said by `stop`, a failure of the run
+            self.error = f"{type(error).__name__}: {error}"
+
+    def look(self) -> None:
+        for path, (ino, is_dir, _) in root_entries(self.skip, self.watched, self.owner).items():
+            if path == SCAN_STOPPED or path in self.seen:
+                continue
+            then = self.before.get(path)
+            if then is not None and then[0] == ino:
+                continue
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            record = {
+                "path": path,
+                "first_seen_s": round(time.time() - self._started, 2),
+                "kind": "directory" if is_dir else "file",
+                "regular": stat.S_ISREG(st.st_mode),
+            } | file_facts(st)
+            if record["regular"] and self.values is not None:
+                try:
+                    names, count = self.values(Path(path))
+                except OSError as error:
+                    record["values"] = f"not searched: {error.strerror or error}"
+                else:
+                    record["values_held"], record["values_checked"] = list(names), count
+            self.seen[path] = record
+
+    def stop(self) -> str | None:
+        """End the watch (one last look); its error, if it had one or did not end."""
+        self._stop.set()
+        self._thread.join(timeout=30)
+        if self._thread.is_alive():
+            self.error = self.error or "the watch did not end within 30 s"
+        return self.error
+
+
+def raised_processes(out_dir: Path, proc: Path = Path("/proc")) -> list[str]:
+    """What is left of a raised run: the launcher's pid (it became sudo: launch.json) while
+    it is there, and root's processes whose command line names this run's raw directory (the
+    collector's --output, its temporary files). Not any sudo or collector on the machine:
+    another user's would be waited for too (review 24, second recheck)."""
+    raw_dir = out_dir / RAW_DIR
+    if not proc.is_dir():
+        return []
+    launched = raw_dir / LAUNCH_FILE
+    try:
+        pid = json.loads(launched.read_text()).get("pid") if launched.is_file() else None
+    except (OSError, ValueError):
+        pid = None
+    found = [f"{pid} (the launcher, now sudo)"] if pid and (proc / str(pid)).exists() else []
+    for p in proc.iterdir():
+        if not p.name.isdigit() or int(p.name) == pid:
+            continue
+        try:
+            uid = (p / "status").read_text().split("\nUid:")[1].split()[0]
+            line = (p / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+        except (OSError, IndexError):
+            continue
+        if uid == "0" and str(raw_dir) in line:
+            found.append(f"{p.name} {line[:160]}")
+    return found
+
+
+def wait_raised(out_dir: Path, limit: float = WAIT_S, period: float = WATCH_PERIOD_S) -> list[str]:
+    """Wait for `raised_processes` to be none, `limit` seconds at most; what is left."""
+    deadline = time.time() + limit
+    left = raised_processes(out_dir)
+    while left and time.time() < deadline:
+        time.sleep(period)
+        left = raised_processes(out_dir)
+    return left
+
+
+def _under(path: str, top: str) -> bool:
+    return path == top or path.startswith(top.rstrip(os.sep) + os.sep)
+
+
 def after_raised(
-    platform: Platform, out_dir: Path, before: dict[str, tuple], skip: Path
-) -> list[dict]:
-    """The checks after a run with a raised collector (review 24), as findings (empty: none):
-    the run's raw directory and the collector's temporary directory in it are still the
-    caller's own directories, not links; what the collector printed says it wrote only in
-    the raw directory (when it was started: the launcher wrote launch.json just before);
-    and nothing of root's is new under /tmp or /var/tmp (`root_entries`, taken before, both
-    leaving out `skip`: the call's working directory)."""
+    platform: Platform,
+    out_dir: Path,
+    before: dict[str, tuple],
+    skip: Path,
+    watched: dict[str, dict] | None = None,
+) -> dict[str, Any]:
+    """The checks after a run with a raised collector (review 24 and its rechecks), once its
+    root processes have ended. Findings (a failure) and notices (said, not judged):
+
+    - the run's raw directory and the collector's temporary directory in it are still the
+      caller's own directories, not links; whether the directories made in it beforehand
+      are still the caller's is noted;
+    - when the collector was started (launch.json): what it printed says it wrote only in
+      the raw directory; the temporary directory it gave its injection (noted by the
+      program's first step, ENTER_FILE) is the run's own; sudo's own lines are kept;
+    - root's entries new since `before` (taken before the run, `skip` left out) and those
+      `watched` while the run lasted (`RaisedWatch.seen`): in the collector's shared tree, or
+      of its family of names, a finding, but for the vendor's transient ones, which must be
+      root's regular files neither group nor others may write, holding no secret's value,
+      and gone now. Root's other new entries (a machine's own services) are notices."""
     raw_dir = out_dir / RAW_DIR
     vendor = vendor_of(platform)
+    temp = raw_dir / vendor.raised_temp
     found: list[dict] = []
-    for d in (raw_dir, raw_dir / vendor.raised_temp):
+    notes: list[dict] = []
+    for d in (raw_dir, temp):
         try:
             st = d.lstat()
         except OSError:
@@ -411,6 +574,16 @@ def after_raised(
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
             what = f"{d} is not the caller's directory any more (a link, or another owner's)"
             found.append({"what": what, "path": str(d)} | file_facts(st))
+    not_kept = []
+    for made in vendor.raised_precreated:
+        try:
+            st = (temp / made).lstat()
+        except OSError:
+            not_kept.append(f"{made}: not there")
+            continue
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            not_kept.append(f"{made}: uid {st.st_uid}, mode {oct(st.st_mode & 0o7777)[2:]}")
+    sudo_lines: list[str] = []
     launched = raw_dir / LAUNCH_FILE
     if launched.is_file():
         collector = json.loads(launched.read_text()).get("collector", [])
@@ -418,46 +591,137 @@ def after_raised(
         log = out_dir / "run.log"
         text = log.read_text(errors="replace") if log.exists() else ""
         found += vendor.raised_output(text, raw_dir, outputs[0] if outputs else "")
-    found += new_root_entries(before, root_entries(skip))
-    return found
+        sudo_lines = [ln.strip() for ln in text.splitlines() if ln.strip().startswith("sudo:")]
+        entered = raw_dir / ENTER_FILE
+        if not entered.is_file():
+            what = f"the program's first step left no {ENTER_FILE}: where the collector told "
+            found.append({"what": what + "its injection to keep temporary files is not known"})
+        else:
+            agent = json.loads(entered.read_text()).get(vendor.agent_temp_variable)
+            if not agent or not _under(os.path.normpath(agent), str(temp)):
+                what = f"the collector told its injection to keep temporary files in {agent!r}"
+                found.append({"what": what + f", not in the run's {temp}"})
+    family, shared = vendor.raised_family, vendor.raised_shared_tree
+    shared_real = os.path.realpath(shared)
+
+    def ours(path: str) -> bool:
+        in_tree = _under(path, shared) or _under(path, shared_real)  # as given, or resolved
+        return bool(family.search(os.path.basename(path))) or in_tree
+
+    for f in new_root_entries(before, root_entries(skip)):
+        if "path" not in f or ours(f["path"]):
+            found.append(f)
+        else:
+            notes.append(f | {"what": f["what"] + " (not a name of the collector's: not judged)"})
+    transient: list[dict] = []
+    known = {f.get("path") for f in found}
+    for path, record in sorted((watched or {}).items()):
+        listed = any(t.fullmatch(path) for t in vendor.raised_transient)
+        if not ours(path):
+            what = f"{path}: root's {record['kind']}, seen while the run lasted, at "
+            what += f"{record['first_seen_s']} s (not a name of the collector's: not judged)"
+            notes.append(record | {"what": what})
+        elif listed:
+            transient.append(record)
+            wrong = []
+            if not record.get("regular"):
+                wrong.append("not a regular file")
+            if int(record.get("mode", "0"), 8) & 0o022:
+                wrong.append("group or others may write it")
+            if record.get("values_held"):
+                wrong.append(f"it held the values of {record['values_held']}")
+            if "values_held" not in record:
+                wrong.append(f"it could not be searched ({record.get('values', 'not read')})")
+            if os.path.lexists(path):
+                wrong.append("it is still there after the run's root processes ended")
+            if wrong:
+                what = f"{path}: root's, which the collector may leave while it collects, but "
+                found.append(record | {"what": what + "; ".join(wrong), "root_must_remove": True})
+        elif path not in known:
+            what = f"{path}: root's {record['kind']}, the collector's, seen while the run lasted"
+            found.append(record | {"what": what, "root_must_remove": os.path.lexists(path)})
+    return {
+        "findings": found,
+        "notices": notes,
+        "transient": transient,
+        "precreated_not_kept": not_kept,
+        "sudo": sudo_lines,
+    }
 
 
-def remove_raw(out_dir: Path) -> list[dict]:
-    """Delete the run's raw directory; what is left of it (root's, which the caller could
-    not remove), as findings."""
+def remove_raw(platform: Platform, out_dir: Path, work: Path) -> tuple[list[dict], list[dict]]:
+    """Delete the run's raw directory. What is left (root's, which the caller could not
+    remove): a notice when all of it is inside the collector's temporary directory and every
+    directory from there up to `work` is the caller's, 0700, not a link (no other user can
+    reach it, review 24 second recheck); otherwise findings. Left where it is either way."""
     raw_dir = out_dir / RAW_DIR
     shutil.rmtree(raw_dir, ignore_errors=True)
     if not os.path.lexists(raw_dir):
-        return []
-    left = [raw_dir, *raw_dir.rglob("*")] if raw_dir.is_dir() else [raw_dir]
-    found = []
+        return [], []
+    temp = raw_dir / vendor_of(platform).raised_temp
+    left = (
+        [raw_dir, *raw_dir.rglob("*")]
+        if raw_dir.is_dir() and not raw_dir.is_symlink()
+        else [raw_dir]
+    )
+    contained = all(p in (raw_dir, temp) or p.is_relative_to(temp) for p in left)
+    chain = [temp, *temp.parents]
+    chain = chain[: chain.index(work) + 1] if work in chain else []
+    for d in chain:
+        try:
+            st = d.lstat()
+        except OSError:
+            contained = False
+            break
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o777 != 0o700:
+            contained = False
+            break
+    contained = contained and bool(chain)
+    items = []
     for p in left:
         try:
             facts = file_facts(p.lstat())
         except OSError:
-            continue
+            facts = {}
+        if contained:
+            facts["readable_by"] = "no other user: inside the caller's 0700 working directory"
         what = f"{p} is left in the run's directory: the caller could not remove it"
-        found.append({"what": what, "path": str(p), "root_must_remove": True} | facts)
-    return found
+        items.append({"what": what, "path": str(p), "root_must_remove": True} | facts)
+    if not contained:
+        return items, []
+    paths = [i["path"] for i in items]
+    what = (
+        f"left in the caller's working directory {work} (0700: no other user can reach it), "
+        f"which someone with root must delete: {paths}"
+    )
+    return [], [{"what": what, "path": str(work), "left": items}]
+
+
+def sudo_off_marks() -> list[Path]:
+    """Where the file that turns the sudo mode off on this machine may be: the caller's cache
+    directory (XDG_CACHE_HOME, else ~/.cache) and the one under the home the system gives
+    the caller (a different environment must not lose it), per host name (a home may be
+    shared by several machines). The first is where it is written."""
+    name = Path("weaveprof") / f"sudo-off-{socket.gethostname()}.json"
+    cache = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".cache"
+    return list(dict.fromkeys([Path(cache) / name, home / name]))
 
 
 def sudo_off_mark() -> Path:
-    """The file that turns the sudo mode off on this machine: in the caller's own cache
-    directory (XDG_CACHE_HOME, else ~/.cache), per host name (a home may be shared by
-    several machines)."""
-    cache = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
-    return Path(cache) / "weaveprof" / f"sudo-off-{socket.gethostname()}.json"
+    return sudo_off_marks()[0]
 
 
 def sudo_off() -> dict | None:
-    """What the mark says, when there is one (a mark that cannot be read still counts)."""
-    mark = sudo_off_mark()
-    if not os.path.lexists(mark):
-        return None
-    try:
-        return json.loads(mark.read_text()) | {"mark": str(mark)}
-    except (OSError, ValueError):
-        return {"mark": str(mark), "since": "?", "why": ["the mark could not be read"]}
+    """What a mark says, when there is one in either place (one that cannot be read counts)."""
+    for mark in sudo_off_marks():
+        if not os.path.lexists(mark):
+            continue
+        try:
+            return json.loads(mark.read_text()) | {"mark": str(mark)}
+        except (OSError, ValueError):
+            return {"mark": str(mark), "since": "?", "why": ["the mark could not be read"]}
+    return None
 
 
 def sudo_off_text(off: dict) -> str:
