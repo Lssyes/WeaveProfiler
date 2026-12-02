@@ -42,6 +42,9 @@ from weaveprof.platforms import vendor_of
 from weaveprof.platforms.base import Platform
 
 LAUNCH_FILE = "launch.json"  # in the raw directory: what the launcher saw inside the run
+# In the run's out_dir (beside raw, which `read` deletes): what the launcher found about a
+# raised collector when it started it (summary.json's env.hardware: no second check).
+COLLECTOR_FILE = "collector.json"
 ENV_FILE = "env.json"  # in the raw directory, 0600: the program's environment, while it starts
 NOT_THE_CALLER = 97  # the exit status of a program step that refused to start (`_enter`)
 RAW_DIR = "raw"  # inside the run's out_dir: the runner's search for secrets sees the report
@@ -49,7 +52,11 @@ _ENGINE_ROOT = str(Path(weaveprof.__file__).resolve().parent.parent)
 
 
 def command_prefix(
-    platform: Platform, mode: HardwareMode, trace_only: bool, out_dir: Path
+    platform: Platform,
+    mode: HardwareMode,
+    trace_only: bool,
+    out_dir: Path,
+    full_sudo: bool = False,
 ) -> list[str]:
     """The command to put in front of the tested program: it starts `launch`. The raw
     collection goes in the run's `out_dir` (RAW_DIR), so that the runner's search for
@@ -59,7 +66,7 @@ def command_prefix(
         f"import sys; sys.path.insert(0, {_ENGINE_ROOT!r}); "
         "from weaveprof import capture; capture._main()"
     )
-    flags = ["--trace-only"] if trace_only else []
+    flags = (["--trace-only"] if trace_only else []) + (["--full-sudo"] if full_sudo else [])
     return [
         sys.executable,
         "-I",
@@ -77,7 +84,12 @@ def command_prefix(
 
 
 def launch(
-    platform: Platform, mode: HardwareMode, trace_only: bool, raw_dir: Path, command: Sequence[str]
+    platform: Platform,
+    mode: HardwareMode,
+    trace_only: bool,
+    raw_dir: Path,
+    command: Sequence[str],
+    full_sudo: bool = False,
 ) -> NoReturn:
     """Inside the run: start the vendor's collector around `command` and become it.
 
@@ -91,7 +103,12 @@ def launch(
     vendor = vendor_of(platform)
     hardware = mode != HardwareMode.OFF and not trace_only
     devices = vendor.hardware_devices(os.environ) if hardware else []
-    collector = vendor.collector_command(mode, trace_only, os.environ, raw_dir, platform, devices)
+    if hardware and mode == HardwareMode.SUDO:  # what the summary says about it, found now
+        facts = vendor.collector_facts(mode, platform, full_sudo)
+        (raw_dir.parent / COLLECTOR_FILE).write_text(json.dumps(facts, indent=1))
+    collector = vendor.collector_command(
+        mode, trace_only, os.environ, raw_dir, platform, devices, full_sudo
+    )
     program = list(command)
     if hardware and mode == HardwareMode.SUDO:
         env_file = raw_dir / ENV_FILE
@@ -277,14 +294,20 @@ def profiled_windows(data: CaptureData, mangled: str, pid: int) -> list[tuple[in
     return [(int(s), int(e)) for s, e in zip(mine["start"], mine["end"], strict=True)]
 
 
-def available(platform: Platform, mode: HardwareMode) -> tuple[bool, str]:
+def available(platform: Platform, mode: HardwareMode, full_sudo: bool = False) -> tuple[bool, str]:
     """Whether `mode` works on this machine right now, and if not, why (UI 3.4)."""
-    return vendor_of(platform).available(mode, platform)
+    return vendor_of(platform).available(mode, platform, full_sudo)
 
 
-def collector_facts(platform: Platform, mode: HardwareMode) -> dict:
+def full_sudo(platform: Platform) -> bool:
+    """Whether the caller may run any command with sudo without a password: asked once per
+    call (the pipeline), in a mode that runs nothing as root; the launcher is told."""
+    return vendor_of(platform).full_sudo()
+
+
+def collector_facts(platform: Platform, mode: HardwareMode, full_sudo: bool = False) -> dict:
     """Which collector `mode` uses, and what about it the summary says (env.hardware)."""
-    return vendor_of(platform).collector_facts(mode, platform)
+    return vendor_of(platform).collector_facts(mode, platform, full_sudo)
 
 
 def _main(argv: Sequence[str] | None = None) -> NoReturn:
@@ -299,6 +322,7 @@ def _main(argv: Sequence[str] | None = None) -> NoReturn:
         "--trace-only" in options,
         Path(value["--raw"]),
         command,
+        "--full-sudo" in options,
     )
 
 

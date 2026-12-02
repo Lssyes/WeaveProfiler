@@ -177,7 +177,9 @@ def tools(tmp_path, monkeypatch):
 def test_with_sudo_only_nsys_is_raised_and_it_runs_the_program_as_the_caller(tmp_path, monkeypatch):
     from weaveprof.platforms import nvidia
 
-    monkeypatch.setattr(nvidia, "_trusted_nsys", lambda platform: ("/opt/nsys/bin/nsys", []))
+    monkeypatch.setattr(
+        nvidia, "_trusted_nsys", lambda p, full=False: ("/opt/nsys/bin/nsys", [], [], full)
+    )
     monkeypatch.setattr(nvidia, "_user", lambda: "me")
     monkeypatch.setattr(nvidia, "_nsys", lambda: "/usr/local/bin/nsys")
     devices = [(3, "GPU-a"), (5, "GPU-b")]
@@ -345,7 +347,9 @@ def test_with_sudo_the_program_gets_its_own_environment_back_from_a_private_file
     collector set for its injection, and the file that carried it is gone."""
     from weaveprof.platforms import nvidia
 
-    monkeypatch.setattr(nvidia, "_trusted_nsys", lambda platform: (str(tools / "nsys"), []))
+    monkeypatch.setattr(
+        nvidia, "_trusted_nsys", lambda p, full=False: (str(tools / "nsys"), [], [], full)
+    )
     monkeypatch.setattr(nvidia, "_user", lambda: "me")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
     monkeypatch.setenv("RUN_VARIABLE", "from run.json")
@@ -586,7 +590,7 @@ def test_a_raised_nsys_temporary_directory_the_caller_owns_is_refused(tmp_path):
     nvidia._Trust(os.getuid() + 1, set(), _never).inside(made)  # someone else's: passes
 
 
-def test_with_full_sudo_the_path_checks_are_recorded_not_enforced(tmp_path, monkeypatch):
+def test_with_full_sudo_the_path_checks_are_recorded_not_enforced(tmp_path):
     """User's decision 30: where the caller may already run anything with sudo without a
     password, the path checks are no boundary: what fails them is recorded (and said in
     env.hardware), the sudo mode is offered. Without full sudo they refuse as before."""
@@ -594,33 +598,54 @@ def test_with_full_sudo_the_path_checks_are_recorded_not_enforced(tmp_path, monk
 
     _, nsys = _install(tmp_path)  # the test's own files: the caller owns them all
     described = H20.model_copy(update={"sudo_collector": str(nsys)})
-    monkeypatch.setattr(nvidia, "_full_sudo", lambda: False)
     with pytest.raises(PermissionError, match="the caller owns it"):
-        nvidia._trusted_nsys(described)
-    assert not capture.available(described, HardwareMode.SUDO)[0]
-    monkeypatch.setattr(nvidia, "_full_sudo", lambda: True)
-    path, _, waived, full = nvidia._trusted_nsys(described)
+        nvidia._trusted_nsys(described, False)
+    assert not capture.available(described, HardwareMode.SUDO, False)[0]
+    path, _, waived, full = nvidia._trusted_nsys(described, True)
     assert path == str(nsys.resolve()) and full
     assert waived and all("the caller owns it" in w for w in waived)
-    facts = capture.collector_facts(described, HardwareMode.SUDO)
+    facts = capture.collector_facts(described, HardwareMode.SUDO, True)
     assert facts["full_sudo"] and facts["path_checks_not_enforced"] == waived
     assert "no boundary" in facts["note"]
 
 
-def test_full_sudo_is_asked_in_listing_mode_about_a_path_no_rule_names(tmp_path, monkeypatch):
-    """`sudo -n -l <a new random path>`: lists, runs nothing as root; exit 0 = full sudo."""
+@pytest.mark.parametrize(
+    ("listing", "full"),
+    [
+        ("    (ALL) NOPASSWD: ALL", True),
+        ("    (ALL : ALL) NOPASSWD: ALL", True),
+        ("    (root) NOPASSWD: SETENV: ALL", True),
+        ("    (ALL) ALL", False),  # a password is asked
+        ("    (root) NOPASSWD: /usr/bin/nsys", False),  # not every command
+        ("    (bob) NOPASSWD: ALL", False),  # not as root
+        ("Matching Defaults entries:\n    env_reset, env_keep=ALL", False),
+    ],
+)
+def test_full_sudo_is_read_from_the_listing_in_memory(listing, full):
+    """Review 23, third recheck: one `sudo -n -l`, its rules read for one that is ALL,
+    NOPASSWD, as root or ALL; only the answer is kept."""
+    from weaveprof.platforms import nvidia
+
+    text = f"User me may run the following commands on h:\n{listing}\n"
+    assert nvidia._grants_everything(text) is full
+
+
+def test_full_sudo_asks_one_listing_and_keeps_only_the_answer(tmp_path, monkeypatch):
+    """`sudo -n -l` with no command (listing mode, nothing run as root), here a fake sudo:
+    exit 0 with a full rule: True; a non-zero exit: False."""
+    from tests.conftest import REAL_SUDO_LISTING
     from weaveprof.platforms import nvidia
 
     bin_dir = tmp_path / "b"
     bin_dir.mkdir()
-    for code in (0, 1):
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(nvidia, "_sudo_listing", REAL_SUDO_LISTING)
+    for code, full in ((0, True), (1, False)):
         (bin_dir / "sudo").write_text(
-            f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {bin_dir}/args.txt\nexit {code}\n"
+            f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {bin_dir}/args.txt\n"
+            "echo '    (ALL) NOPASSWD: ALL'\n"
+            f"exit {code}\n"
         )
         (bin_dir / "sudo").chmod(0o755)
-        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-        nvidia._full_sudo.cache_clear()
-        assert nvidia._full_sudo() is (code == 0)
-        args = (bin_dir / "args.txt").read_text().split()
-        assert args[:2] == ["-n", "-l"] and args[2].startswith("/nonexistent/weaveprof-")
-    nvidia._full_sudo.cache_clear()
+        assert nvidia._full_sudo() is full
+        assert (bin_dir / "args.txt").read_text().split() == ["-n", "-l"]

@@ -178,7 +178,7 @@ def test_hardware_asked_for_and_not_possible_runs_through_and_ends_with_code_2(c
     source, inputs, out, _ = call
     why = "sudo -n may not run nsys here"
 
-    def available(platform, mode):  # no collector here at all; for sudo: not allowed
+    def available(platform, mode, full_sudo=False):  # no collector; for sudo: not allowed
         return False, why if mode == HardwareMode.SUDO else "no collector here"
 
     monkeypatch.setattr(pipeline.capture, "available", available)
@@ -188,7 +188,7 @@ def test_hardware_asked_for_and_not_possible_runs_through_and_ends_with_code_2(c
     (problem,) = json.loads((out / "feedback.json").read_text())["problems"]
     assert problem["check"] == "environment" and why in problem["what"]
     summary = json.loads((out / "summary.json").read_text())
-    assert summary["env"]["hardware"]["mode"] == "sudo"
+    assert summary["env"]["hardware"] == {"mode": "sudo", "refused": why}
     assert summary["per_gpu"][0]["hardware"] == {"available": False, "why": f"not collected: {why}"}
     assert all(c["pass"] for c in summary["checks"].values())
     assert (out / "overview.png").exists() and not (out / "records.bin").exists()
@@ -223,7 +223,9 @@ def test_collected_hardware_is_placed_on_the_records_and_weighted_by_region(call
     from weaveprof.model import CaptureData, HardwareData
 
     source, inputs, out, _ = call
-    monkeypatch.setattr(pipeline.capture, "available", lambda platform, mode: (True, "here"))
+    monkeypatch.setattr(
+        pipeline.capture, "available", lambda platform, mode, full=False: (True, "here")
+    )
     real_run = pipeline._Call._run
 
     def run(self, copy, spec, plan, name, platform, traced, original, mode=HardwareMode.OFF):

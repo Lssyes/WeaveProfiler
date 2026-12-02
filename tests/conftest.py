@@ -24,3 +24,22 @@ def write_input(tmp_path):
         return tmp_path
 
     return write
+
+
+@pytest.fixture(autouse=True)
+def no_real_sudo(monkeypatch):
+    """No test runs the machine's sudo, not even its listing mode: the engine's one
+    sudo listing (`sudo -n -l`) answers "no rules" in every test, unless a test puts its
+    own fake `sudo` on PATH and calls the real function it saved (`REAL_SUDO_LISTING`)."""
+    from weaveprof.platforms import nvidia
+
+    monkeypatch.setattr(nvidia, "_sudo_listing", lambda: (1, ""))
+
+
+def _real_sudo_listing():
+    from weaveprof.platforms import nvidia
+
+    return nvidia._sudo_listing
+
+
+REAL_SUDO_LISTING = _real_sudo_listing()

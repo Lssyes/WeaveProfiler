@@ -93,6 +93,7 @@ class Vendor(Protocol):
         raw_dir: Path,
         platform: Platform,
         devices: Sequence[tuple[int, str]] = (),
+        full_sudo: bool = False,
     ) -> list[str]:
         """The collector command to put in front of the tested program.
 
@@ -118,10 +119,18 @@ class Vendor(Protocol):
         deletes it). `visible_devices` is what the launcher saw inside the run;
         `devices`, the ones it asked to sample."""
 
-    def available(self, mode: HardwareMode, platform: Platform) -> tuple[bool, str]:
+    def full_sudo(self) -> bool:
+        """Whether the caller may run any command with sudo without a password (asked once
+        per call, by the pipeline, in a mode that runs nothing as root)."""
+
+    def available(
+        self, mode: HardwareMode, platform: Platform, full_sudo: bool = False
+    ) -> tuple[bool, str]:
         """Whether this mode works on this machine right now, and why not (UI 3.4)."""
 
-    def collector_facts(self, mode: HardwareMode, platform: Platform) -> dict:
+    def collector_facts(
+        self, mode: HardwareMode, platform: Platform, full_sudo: bool = False
+    ) -> dict:
         """What summary.json says about the collector this mode uses."""
 
     def read_binaries(self, files: Sequence[Path]) -> tuple[Instance, ...]:

@@ -174,6 +174,12 @@ class _Call:
         # Per run, the names whose values the collector's report held, and those whose
         # values were in the run's own files (log, results, outputs).
         self.leaks: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
+        # Hardware counters with sudo: whether the caller has full password-free sudo (asked
+        # once per call, here, and passed to the launcher), and what the launcher found
+        # about the raised collector in run 6 (summary.json's env.hardware).
+        self.full_sudo = False
+        self.collector_facts: dict = {}
+        self.hardware_why: str | None = None
 
     def run(self) -> ExitCode:
         spec = run_format.load(self.inputs)
@@ -187,8 +193,12 @@ class _Call:
         # else as usual, the call ends with code 2 saying what is missing (UI 3.4).
         hardware_why = None
         if self.hardware != HardwareMode.OFF:
-            ok, why_not = capture.available(platform, self.hardware)
+            if self.hardware == HardwareMode.SUDO:
+                self.full_sudo = capture.full_sudo(platform)  # the one listing of the call
+            ok, why_not = capture.available(platform, self.hardware, self.full_sudo)
             hardware_why = None if ok else f"not collected: {why_not}"
+            if not ok and self.hardware == HardwareMode.SUDO:
+                self.collector_facts = {"refused": why_not}
         plan = inject.plan(probe, self.source)
         frontend = frontend_of(plan.frontend)
         orig = runner.make_copy(self.source, self.inputs, self.work, "orig")
@@ -397,7 +407,7 @@ class _Call:
         the hardware counters, in `mode`, when that is not off)."""
         out_dir = self.work / "runs" / name
         if mode != HardwareMode.OFF:  # hardware counters: run 6 only
-            prefix = capture.command_prefix(platform, mode, False, out_dir)
+            prefix = capture.command_prefix(platform, mode, False, out_dir, self.full_sudo)
         elif traced:
             prefix = capture.command_prefix(platform, HardwareMode.OFF, True, out_dir)
         else:
@@ -411,6 +421,9 @@ class _Call:
                 runner.leaked(sorted(raw), os.environ),
                 runner.leaked(own, os.environ),
             )
+        facts = out_dir / capture.COLLECTOR_FILE
+        if mode == HardwareMode.SUDO and facts.exists():  # found by the launcher in run 6
+            self.collector_facts = json.loads(facts.read_text())
         data = None
         if (traced or mode != HardwareMode.OFF) and (
             out_dir / capture.RAW_DIR / capture.LAUNCH_FILE
@@ -568,12 +581,7 @@ class _Call:
                 "weaveprof": getattr(weaveprof, "__version__", None),
                 # The mode, and for a raised collector which file and what of its way root
                 # does not own (user's decision 29: said, not hidden).
-                "hardware": {"mode": self.hardware.value}
-                | (
-                    capture.collector_facts(platform, self.hardware)
-                    if self.hardware == HardwareMode.SUDO
-                    else {}
-                ),
+                "hardware": {"mode": self.hardware.value} | self.collector_facts,
                 "collector": trace.source if trace else None,
                 "wrap": list(spec.wrap),
             },

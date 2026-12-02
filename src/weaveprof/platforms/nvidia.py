@@ -19,7 +19,6 @@ description names, and the caller must not be able to change it or anything it
 loads (`_trust`). Reading compiled kernels with `cuobjdump` is done too.
 """
 
-import functools
 import os
 import pwd
 import re
@@ -75,11 +74,12 @@ class Nvidia:
         raw_dir: Path,
         platform: Platform,
         devices: Sequence[tuple[int, str]] = (),
+        full_sudo: bool = False,
     ) -> list[str]:
         command = [_nsys(), "profile"]
         if mode != HardwareMode.OFF and not trace_only:
             if mode == HardwareMode.SUDO:
-                nsys = _trusted_nsys(platform)[0]  # refuses unless out of reach or full sudo
+                nsys = _trusted_nsys(platform, full_sudo)[0]  # refuses unless out of reach
                 command = ["sudo", "-n", nsys, "profile", f"--run-as={_user()}"]
             command += [
                 f"--gpu-metrics-devices={','.join(str(index) for index, _ in devices)}",
@@ -157,7 +157,23 @@ class Nvidia:
         hardware = _hardware(database, platform, devices) if devices else None
         return CaptureData("nsys cuda trace", visible_devices, kernels, names, mangled, hardware)
 
-    def available(self, mode: HardwareMode, platform: Platform) -> tuple[bool, str]:
+    def full_sudo(self) -> bool:
+        return _full_sudo()
+
+    def available(
+        self, mode: HardwareMode, platform: Platform, full_sudo: bool = False
+    ) -> tuple[bool, str]:
+        if mode == HardwareMode.SUDO:
+            if not shutil.which("sudo"):
+                return False, "sudo is not on PATH"
+            try:
+                trusted, not_root, _, _ = _trusted_nsys(platform, full_sudo)
+            except (PermissionError, FileNotFoundError) as error:
+                return False, str(error)
+            # Not `sudo -n -l` here: the pipeline asked it once already (`full_sudo`). If sudo
+            # then refuses (a password, a rule), run 6 fails, is run again with the trace
+            # only, and the call says so (code 2).
+            return True, f"{trusted}" + (f"; not root's: {not_root}" if not_root else "")
         found = shutil.which("nsys")
         if not found:
             return False, "nsys is not on PATH"
@@ -177,25 +193,16 @@ class Nvidia:
                     "the driver keeps them for administrators"
                 )
             return True, f"nsys at {found} can sample GPU metrics as this user"
-        try:
-            trusted, not_root, _, _ = _trusted_nsys(platform)
-        except (PermissionError, FileNotFoundError) as error:
-            return False, str(error)
-        if not shutil.which("sudo"):
-            return False, "sudo is not on PATH"
-        # Not `sudo -n -l` here: every sudo the tool runs is one the user approved, and
-        # that one is the collector's. If sudo then refuses (a password, a rule), run 6
-        # fails, is run again with the trace only, and the call says so (code 2).
-        return True, f"{trusted}, the caller cannot change it" + (
-            f"; not root's: {not_root}" if not_root else ""
-        )
+        return False, f"unknown hardware mode {mode}"
 
-    def collector_facts(self, mode: HardwareMode, platform: Platform) -> dict[str, Any]:
+    def collector_facts(
+        self, mode: HardwareMode, platform: Platform, full_sudo: bool = False
+    ) -> dict[str, Any]:
         """For summary.json's env.hardware: which collector, and for sudo the places on its
         way that root does not own (user's decision 29: said, not hidden)."""
         if mode == HardwareMode.SUDO:
             try:
-                path, not_root, waived, full = _trusted_nsys(platform)
+                path, not_root, waived, full = _trusted_nsys(platform, full_sudo)
             except (PermissionError, FileNotFoundError) as error:
                 return {"collector": platform.sudo_collector, "refused": str(error)}
             facts = {"collector": path, "full_sudo": full, "not_root_owned": not_root}
@@ -330,14 +337,15 @@ def _literal(body: list[str], end: int, register: str, depth: int = 0) -> int | 
     return None
 
 
-def _trusted_nsys(platform: Platform) -> tuple[str, list[str], list[str], bool]:
+def _trusted_nsys(platform: Platform, full_sudo: bool) -> tuple[str, list[str], list[str], bool]:
     """The nsys sudo may run: the one the device description names (never the first on
     PATH: H20's CUDA toolkit has its own), when nothing it is or loads, nor the temporary
     directory a raised nsys writes into (root's TMPDIR is cleared by sudo: /tmp/nvidia),
     can be changed by the caller, whose program runs at the same time (`_Trust`; user's
     decision 29, review 23 recheck).
 
-    Where the caller may already run anything with sudo, without a password (`_full_sudo`),
+    Where the caller may already run anything with sudo, without a password (`full_sudo`,
+    asked once per call by the pipeline: `_full_sudo`),
     these path checks are no boundary: the program runs as the caller and could do that
     itself. There they are recorded, not enforced (user's decision 30); elsewhere they
     refuse. Returns the real path, the places root does not own, what was recorded instead
@@ -348,7 +356,7 @@ def _trusted_nsys(platform: Platform) -> tuple[str, list[str], list[str], bool]:
     if not given.is_file():
         raise FileNotFoundError(f"{given} is not there")
     uid = os.getuid()
-    full = _full_sudo()
+    full = bool(full_sudo)
     trust = _Trust(uid, _caller_groups(uid), lenient=full)
     real = trust.collector(given)
     for temp in SUDO_TEMP:
@@ -357,14 +365,43 @@ def _trusted_nsys(platform: Platform) -> tuple[str, list[str], list[str], bool]:
     return str(real), sorted(trust.not_root.values()), trust.waived, full
 
 
-@functools.lru_cache(maxsize=1)
 def _full_sudo() -> bool:
-    """Whether the caller may run any command with sudo without a password: asked in sudo's
-    listing mode, which runs nothing as root, about a path no rule can name (a new random
-    one); exit 0 means a rule covers every command. Nothing of the rules is read or kept."""
-    sentinel = f"/nonexistent/weaveprof-{secrets.token_hex(8)}"
-    asked = subprocess.run(["sudo", "-n", "-l", sentinel], capture_output=True, text=True)
-    return asked.returncode == 0
+    """Whether the caller may run any command as root with sudo without a password: one
+    `sudo -n -l` (listing mode, runs nothing as root), read in memory for a rule whose
+    command is ALL, tagged NOPASSWD, run as root or ALL. Its text is not kept, printed or
+    returned: only the answer. A non-zero exit, or nothing that reads so: False."""
+    if not shutil.which("sudo"):
+        return False
+    code, listing = _sudo_listing()
+    return code == 0 and _grants_everything(listing)
+
+
+def _sudo_listing() -> tuple[int, str]:
+    """`sudo -n -l`: the caller's rules, listed; nothing is run as root."""
+    asked = subprocess.run(["sudo", "-n", "-l"], capture_output=True, text=True)
+    return asked.returncode, asked.stdout
+
+
+_RULE = re.compile(r"^\s*\((?P<runas>[^)]*)\)\s*(?P<rest>.*)$")
+
+
+def _grants_everything(listing: str) -> bool:
+    """A listed rule `(<runas>) [TAG: ...] <commands>` with NOPASSWD among its tags, ALL
+    among its commands, and root or ALL among the users it runs as."""
+    for line in listing.splitlines():
+        rule = _RULE.match(line)
+        if not rule:
+            continue
+        users = rule["runas"].split(":")[0]
+        if not {"ALL", "root"} & {u.strip() for u in users.split(",")}:
+            continue
+        rest, tags = rule["rest"], set()
+        while (tag := re.match(r"^([A-Z_]+):\s*", rest)) is not None:
+            tags.add(tag[1])
+            rest = rest[tag.end() :]
+        if "NOPASSWD" in tags and "ALL" in {c.strip() for c in rest.split(",")}:
+            return True
+    return False
 
 
 FULL_SUDO_NOTE = (
