@@ -9,13 +9,26 @@ Adding a device of a known vendor is adding one JSON file. Adding a vendor is
 adding one module that implements Vendor.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Protocol
 
 from weaveprof.formats._base import Strict
 from weaveprof.formats.vocab import HardwareMode
-from weaveprof.model import CaptureData
+from weaveprof.model import CaptureData, Instance
+
+
+class UnitLimits(Strict):
+    """What one compute unit holds at most: how many CTAs of a kernel fit on it
+    follows from these (Spec 4.4 occupancy)."""
+
+    threads: int
+    ctas: int
+    registers: int
+    register_unit: int  # a warp's registers are given out in multiples of this
+    shared: int  # bytes of shared memory, with the most of the unit's memory given to it
+    shared_unit: int  # a CTA's shared memory is given out in multiples of this many bytes
+    shared_reserved: int  # bytes the system keeps out of each CTA's shared memory
 
 
 class Platform(Strict):
@@ -27,6 +40,13 @@ class Platform(Strict):
 
     name: str
     vendor: str  # selects the Vendor implementation
+    archs: tuple[str, ...]  # architectures of compiled code this device runs, the best first
+    warp_size: int
+    # Instructions whose number the instrumented build must not change (Spec 4.4
+    # structure): matrix operations and asynchronous copies, as the vendor's
+    # disassembly names them, without modifiers.
+    main_instructions: tuple[str, ...]
+    unit: UnitLimits
 
 
 class Vendor(Protocol):
@@ -53,3 +73,8 @@ class Vendor(Protocol):
 
     def available(self, mode: HardwareMode) -> tuple[bool, str]:
         """Whether this mode works on this machine right now, and why not (UI 3.4)."""
+
+    def read_binaries(self, files: Sequence[Path]) -> tuple[Instance, ...]:
+        """Every kernel function compiled into the files, for every architecture
+        they hold code for; a file with no device code gives none. The tags of
+        the probes are read from the recorder's stores (UI 2.4 item 9)."""

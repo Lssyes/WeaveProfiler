@@ -17,12 +17,14 @@ goes under its name in summary.json's `checks`, its problems, and the
 `next` sentence for when it fails; whether it passed is whether it found
 problems.
 
-Structure and occupancy are not implemented yet (PR 11).
+`compiled_kernel` finds the profiled kernel in the two builds before the
+checks run: the pipeline needs its name for the collector's trace too.
 """
 
 from collections.abc import Callable
 from typing import Any
 
+from weaveprof.checks._binary import compiled_kernel, occupancy, structure
 from weaveprof.checks._common import CheckResult, Evidence, Process, Run, _registered
 from weaveprof.checks._output import output
 from weaveprof.checks._overhead import LIMIT_PCT, overhead
@@ -36,6 +38,7 @@ __all__ = [
     "Evidence",
     "Process",
     "Run",
+    "compiled_kernel",
     "occupancy",
     "output",
     "overhead",
@@ -45,19 +48,9 @@ __all__ = [
 ]
 
 
-def structure(evidence: Evidence) -> CheckResult:
-    """The main instructions are equal in number before and after."""
-    raise NotImplementedError("checks.structure is not implemented yet")
-
-
-def occupancy(evidence: Evidence) -> CheckResult:
-    """Each SM still fits as many CTAs as before."""
-    raise NotImplementedError("checks.occupancy is not implemented yet")
-
-
 # The blocking checks the pipeline runs, in order. A check is listed here by
-# the change that implements it, and no call may pass before all five are.
-# In the order of their words in vocab.Check.
+# the change that implements it; all five are. In the order of their words in
+# vocab.Check.
 CHECKS: tuple[Callable[[Evidence], CheckResult], ...] = tuple(
     sorted(_registered, key=lambda check: list(Check).index(Check(check.__name__)))
 )

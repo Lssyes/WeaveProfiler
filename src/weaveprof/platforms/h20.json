@@ -1,4 +1,19 @@
 {
   "name": "H20",
-  "vendor": "nvidia"
+  "vendor": "nvidia",
+  "archs": ["sm_90a", "sm_90"],
+  "warp_size": 32,
+  "main_instructions": [
+    "HGMMA", "QGMMA", "IGMMA", "BGMMA", "HMMA", "IMMA", "DMMA",
+    "UTMALDG", "UTMASTG", "UTMAREDG", "UBLKCP", "UBLKRED", "LDGSTS"
+  ],
+  "unit": {
+    "threads": 2048,
+    "ctas": 32,
+    "registers": 65536,
+    "register_unit": 256,
+    "shared": 233472,
+    "shared_unit": 128,
+    "shared_reserved": 1024
+  }
 }

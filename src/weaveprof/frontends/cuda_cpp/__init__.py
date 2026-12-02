@@ -9,8 +9,6 @@ Not responsible for: the recorder itself (recorders), building or running.
     local       where probes go, as far as one function can tell
     scope       what probes need between functions: scope objects and call sites
     instrument  the text of the instrumented files
-
-Not implemented yet: `find_binaries`.
 """
 
 from dataclasses import asdict
@@ -54,4 +52,32 @@ class CudaCpp:
         return {}
 
     def find_binaries(self, copy_dir: Path, home_dir: Path, kernel: str) -> list[Path]:
-        raise NotImplementedError("cuda_cpp.find_binaries is not implemented yet")
+        """Files the build or the run wrote that hold compiled code and name the kernel:
+        in the copy, and in its HOME, where compilers that run inside the program keep
+        what they build. A link is not followed: it points at something this run did
+        not build."""
+        name = kernel.encode()
+        found = []
+        for root in (copy_dir, home_dir):
+            for path in sorted(root.rglob("*")) if root.is_dir() else ():
+                if path.is_file() and not path.is_symlink() and _holds(path, name):
+                    found.append(path)
+        return found
+
+
+# An ELF file (object, library, executable, cubin) or a fat binary on its own.
+_COMPILED = (b"\x7fELF", b"\x50\xed\x55\xba")
+_CHUNK = 16 << 20
+
+
+def _holds(path: Path, name: bytes) -> bool:
+    with path.open("rb") as f:
+        if f.read(4) not in _COMPILED:
+            return False
+        f.seek(0)
+        tail = b""
+        while chunk := f.read(_CHUNK):
+            if name in tail + chunk:
+                return True
+            tail = chunk[-len(name) :]
+    return False
