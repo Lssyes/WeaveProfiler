@@ -183,20 +183,17 @@ def test_hardware_asked_for_and_not_possible_runs_through_and_ends_with_code_2(c
     source, inputs, out, _ = call
     why = "sudo -n may not run nsys here"
 
-    def available(platform, mode, full_sudo=False, protected=None):  # for sudo: not allowed
+    def available(platform, mode, full_sudo=False):  # for sudo: not allowed
         return False, why if mode == HardwareMode.SUDO else "no collector here"
 
     monkeypatch.setattr(pipeline.capture, "available", available)
-    monkeypatch.setattr(
-        pipeline.capture, "sudo_ready", lambda p, f: available(p, HardwareMode.SUDO)
-    )
     result = pipeline.profile(source, inputs, HardwareMode.SUDO, out)
     assert (result.code, result.who) == (ExitCode.STOP, "user")
     assert Check.ENVIRONMENT in result.failed
     (problem,) = json.loads((out / "feedback.json").read_text())["problems"]
     assert problem["check"] == "environment" and why in problem["what"]
     summary = json.loads((out / "summary.json").read_text())
-    # Not ready without sudo: the protections were not read at all (review 24, fifth recheck).
+    # Not available: the protections were not read at all (review 24, fifth recheck).
     assert summary["env"]["hardware"] == {"mode": "sudo", "refused": why}
     assert summary["per_gpu"][0]["hardware"] == {"available": False, "why": f"not collected: {why}"}
     assert all(c["pass"] for c in summary["checks"].values())
@@ -233,9 +230,8 @@ def test_collected_hardware_is_placed_on_the_records_and_weighted_by_region(call
 
     source, inputs, out, _ = call
     monkeypatch.setattr(
-        pipeline.capture, "available", lambda platform, mode, full=False, prot=None: (True, "here")
+        pipeline.capture, "available", lambda platform, mode, full=False: (True, "here")
     )
-    monkeypatch.setattr(pipeline.capture, "sudo_ready", lambda platform, full: (True, "here"))
     real_run = pipeline._Call._run
 
     def run(self, copy, spec, plan, name, platform, traced, original, mode=HardwareMode.OFF):
@@ -424,10 +420,10 @@ class _Watch:
 
 
 def test_a_raised_run_that_fails_its_checks_ends_with_code_2_and_turns_sudo_off(call, monkeypatch):
-    """Review 24: root's new file under /tmp after run 6 (S1 on H20: the report nsys put
-    there when blocked from its --output). Run 6 is done again without hardware; the call
-    says which file, who may read it, that root must remove it (code 2, who: user); and the
-    sudo mode is off on this machine: the next call does not ask sudo at all."""
+    """Review 24: what the checks after run 6 find (here: nsys said it put its report
+    somewhere else than --output's). Run 6 is done again without hardware; the call says
+    what was found (code 2, who: user); and the sudo mode is off on this machine: the next
+    call does not ask sudo at all. Root's new file under /tmp is only said (14b)."""
     source, inputs, out, _ = call
     stray = "/tmp/nsys-report-acf2.nsys-rep"
     scans = iter([{}, {stray: (7, False, 1)}])
@@ -436,14 +432,22 @@ def test_a_raised_run_that_fails_its_checks_ends_with_code_2_and_turns_sudo_off(
     monkeypatch.setattr(pipeline.capture, "full_sudo", lambda p: asked.append(1) or True)
     monkeypatch.setattr(pipeline.capture, "command_prefix", lambda *a, **k: [])
     monkeypatch.setattr(pipeline.capture, "root_entries", lambda skip, *a, **k: next(scans))
+    real_after = pipeline.capture.after_raised
+
+    def after_raised(*args):
+        report = real_after(*args)
+        wrote = {"what": f"nsys generated ['{stray}'], not the run's alone", "path": stray}
+        return report | {"findings": [wrote | {"root_must_remove": True}]}
+
+    monkeypatch.setattr(pipeline.capture, "after_raised", after_raised)
     result = pipeline.profile(source, inputs, HardwareMode.SUDO, out)
     assert (result.code, result.who) == (ExitCode.STOP, "user") and asked == [1]
     (problem,) = json.loads((out / "feedback.json").read_text())["problems"]
-    assert problem["check"] == "environment" and stray in problem["what"]
+    assert problem["check"] == "environment" and "nsys generated" in problem["what"]
     assert "Someone with root must remove" in problem["what"]
     mark = Path(problem["measured"]["sudo_off_mark"])
     assert mark.exists() and stray in mark.read_text()
-    assert problem["measured"]["raised_run"][0]["path"] == stray
+    assert [f["path"] for f in problem["measured"]["raised_run"]] == [stray]
     summary = json.loads((out / "summary.json").read_text())
     assert summary["per_gpu"][0]["hardware"]["available"] is False
     again = pipeline.profile(source, inputs, HardwareMode.SUDO, out.parent / "again")
@@ -486,25 +490,32 @@ def test_a_raised_collector_that_outlives_its_run_keeps_the_directory_and_ends_w
 
 
 def test_a_raised_run_that_passes_says_what_it_checked(call, monkeypatch):
-    """env.hardware.checks_after_run: passed, the accepted transient files the watch saw, how
-    many values the search knew, root's other new entries as notices."""
+    """env.hardware.checks_after_run: passed, and what was only noted (14b): root's files the
+    watch saw, with the values found in them, root's new entries after the run, a watch that
+    failed, protections that are off."""
     source, inputs, out, _ = call
     _sudo_available(monkeypatch)
     monkeypatch.setattr(pipeline.capture, "full_sudo", lambda p: True)
     monkeypatch.setattr(pipeline.capture, "command_prefix", lambda *a, **k: [])
-    monkeypatch.setattr(pipeline.capture, "root_entries", lambda skip, *a, **k: {})
+    stray = "/tmp/nsys-report-acf2.nsys-rep"
+    scans = iter([{}, {stray: (7, False, 1)}])
+    monkeypatch.setattr(pipeline.capture, "root_entries", lambda skip, *a, **k: next(scans))
+    monkeypatch.setattr(_Watch, "stop", lambda self: "OSError: the watch broke")
+    Path(pipeline.capture.PROTECTED[1]).write_text("0\n")
     config = "/tmp/injection_config_0123abcd"
-    record = {"path": config, "kind": "file", "regular": True, "uid": 0, "mode": "644"}
-    record |= {"first_seen_s": 0.5, "values_held": [], "values_checked": 0}
+    record = {"path": config, "kind": "file", "regular": True, "uid": 0, "mode": "666"}
+    record |= {"first_seen_s": 0.5, "values_held": ["SOME_API_KEY"], "values_checked": 5}
     service = {"path": "/tmp/logtail_check_point", "kind": "file", "regular": True, "uid": 0}
     service |= {"mode": "644", "first_seen_s": 1.0}
     monkeypatch.setattr(_Watch, "seen", {config: record, service["path"]: service})
     pipeline.profile(source, inputs, HardwareMode.SUDO, out)
     summary = json.loads((out / "summary.json").read_text())
     checks = summary["env"]["hardware"]["checks_after_run"]
-    assert checks["passed"] and checks["transient_seen"][0]["path"] == config
-    assert checks["values_checked"] == 0 and "not checkable" in checks["values_note"]
-    assert any("logtail_check_point" in n for n in summary["notices"])
+    assert checks["passed"] and checks["findings"] == [] and len(checks["noted"]) == 3
+    assert "held the values of ['SOME_API_KEY']" in checks["noted"][0]
+    for said in ("logtail_check_point", stray, "the watch broke", "fs.protected_regular is 0"):
+        assert any(said in n for n in summary["notices"])
+    assert summary["env"]["hardware"]["fs_protected"]["protected_regular"] == 0
     assert pipeline.capture.sudo_off() is None
 
 
@@ -577,7 +588,7 @@ def test_a_reused_sudo_answer_may_be_a_range(call, monkeypatch):
 
 def test_the_protections_are_read_only_when_nothing_else_stands_in_the_way(call, monkeypatch):
     """Review 24, fifth recheck: what needs no sudo is checked first; when it says no, the
-    protections are not read (no sudo sysctl spent)."""
+    protections are not read (no sudo sysctl spent). They are only recorded (14b)."""
     source, inputs, out, _ = call
     monkeypatch.setattr(pipeline.capture, "available", REAL_AVAILABLE)
     monkeypatch.setattr(pipeline.capture, "full_sudo", lambda p: True)

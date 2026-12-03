@@ -22,7 +22,6 @@ from weaveprof.platforms import load
 from weaveprof.platforms.nvidia import Nvidia
 
 H20 = load("h20")
-ON = {"protected_symlinks": 1, "protected_regular": 1}  # the protections, read already
 # Stands in for nsys: writes its arguments down, skips its own options, runs the program.
 FAKE_NSYS = """#!/bin/sh
 printf '%s\\n' "$@" > "$(dirname "$0")/nsys_args.txt"
@@ -229,15 +228,13 @@ def test_the_sudo_mode_runs_only_the_nsys_the_description_names(tools):
     """User's decision 29: not the first nsys on PATH (H20: the CUDA toolkit's), only the
     description's; when it is not there, the mode is not available and sudo is not asked.
     Review 24: without full password-free sudo it is not offered at all."""
-    ok, why = capture.available(H20, HardwareMode.SUDO, False, ON)
+    ok, why = capture.available(H20, HardwareMode.SUDO, False)
     assert not ok and "only where the caller may run any command" in why
-    with pytest.raises(ValueError, match="never starts sudo itself"):
-        capture.available(H20, HardwareMode.SUDO, True)  # the protections not read: refused
-    ok, why = capture.available(H20, HardwareMode.SUDO, True, ON)
+    ok, why = capture.available(H20, HardwareMode.SUDO, True)
     assert not ok and H20.sudo_collector in why and "not there" in why
     assert not (tools / "sudo_args.txt").exists()  # sudo was not even asked
     none = H20.model_copy(update={"sudo_collector": None})
-    assert "names no collector" in capture.available(none, HardwareMode.SUDO, True, ON)[1]
+    assert "names no collector" in capture.available(none, HardwareMode.SUDO, True)[1]
     facts = capture.collector_facts(H20, HardwareMode.SUDO, True)
     assert facts["collector"] == H20.sudo_collector and "not there" in facts["refused"]
 
@@ -639,7 +636,7 @@ def test_with_full_sudo_the_path_checks_are_recorded_not_enforced(tmp_path):
     described = H20.model_copy(update={"sudo_collector": str(nsys)})
     with pytest.raises(PermissionError, match="only where the caller may run any command"):
         nvidia._trusted_nsys(described, False)
-    assert not capture.available(described, HardwareMode.SUDO, False, ON)[0]
+    assert not capture.available(described, HardwareMode.SUDO, False)[0]
     path, _, waived, full = nvidia._trusted_nsys(described, True)
     assert path == str(nsys.resolve()) and full
     assert waived and all("the caller owns it" in w for w in waived)
@@ -741,7 +738,7 @@ def test_roots_new_entries_are_found_by_path_never_by_content(tmp_path):
         ]
     )
     report = next(f for f in found if f["path"].endswith(".nsys-rep"))
-    assert report["root_must_remove"] and report["mode"] and "readable_by" in report
+    assert report["mode"] and "readable_by" in report
     assert "changed" in next(f for f in found if f["path"].endswith("old.txt"))["what"]
     deep = capture.root_entries(work, ((str(tree), 2),), owner=os.getuid())
     assert str(tree / "nvidia" / "nsight_systems") in deep
@@ -794,7 +791,8 @@ def test_after_a_raised_run_a_linked_raw_directory_and_what_nsys_printed_are_jud
 ):
     """The raw directory and nsys's temporary one must still be the caller's directories;
     no launch.json: nsys was not started, its output is not looked for; with it, what nsys
-    printed and where it told its injection to keep files (enter.json) are judged."""
+    printed is judged. Where it told its injection to keep files (enter.json) is only said
+    (14b: user's decision 39)."""
     work = tmp_path / "work"
     out = work / "runs" / "run6"
     elsewhere = tmp_path / "elsewhere"
@@ -811,69 +809,51 @@ def test_after_a_raised_run_a_linked_raw_directory_and_what_nsys_printed_are_jud
     launched = {"collector": ["sudo", f"--output={raw / 'collect-1'}"]}
     (raw / capture.LAUNCH_FILE).write_text(json.dumps(launched))
     (out / "run.log").write_text(GOOD_LOG.format(raw=raw) + "sudo: a note of sudo's\n")
-    assert "no enter.json" in _findings(out, work)[0]["what"]
+    report = capture.after_raised(H20, out, {}, work)
+    assert report["findings"] == [] and "no enter.json" in report["notices"][0]["what"]
     (raw / capture.ENTER_FILE).write_text(json.dumps({"NSYS_AGENT_TMP_DIR": str(raw / "tmp")}))
     report = capture.after_raised(H20, out, {}, work)
     assert report["findings"] == [] and report["sudo"] == ["sudo: a note of sudo's"]
-    assert len(report["precreated_not_kept"]) == 3  # not made here
+    assert report["notices"] == [] and len(report["precreated_not_kept"]) == 3  # not made here
     (raw / capture.ENTER_FILE).write_text(json.dumps({"NSYS_AGENT_TMP_DIR": "/tmp"}))
-    assert "not in the run's" in _findings(out, work)[0]["what"]
-    (raw / capture.ENTER_FILE).write_text(json.dumps({"NSYS_AGENT_TMP_DIR": str(raw / "tmp")}))
+    report = capture.after_raised(H20, out, {}, work)
+    assert report["findings"] == [] and "'/tmp', not in the run's" in report["notices"][0]["what"]
     (out / "run.log").write_text(FELL_BACK_LOG.format(raw=raw))
-    assert len(_findings(out, work)) == 4
+    assert len(_findings(out, work)) == 4  # what nsys printed is still judged
 
 
-def test_roots_files_seen_while_the_run_lasted_are_judged_by_the_fixed_list(tmp_path, monkeypatch):
-    """Review 24, second recheck: the two things on the list pass only as root's regular files
-    neither group nor others may write, holding no secret's value, gone after the run; any
-    other of nsys's names, or anything in /tmp/nvidia, is a finding; other names are said."""
-    work = tmp_path / "work"
-    out = work / "runs" / "run6"
-    (out / capture.RAW_DIR / "tmp").mkdir(parents=True)
-    monkeypatch.setattr(capture, "root_entries", lambda skip, *a, **k: {})
-
-    def seen(path, mode="644", regular=True, **more):
-        record = {"path": path, "kind": "file", "regular": regular, "uid": 0, "mode": mode}
-        return {path: record | {"first_seen_s": 0.5, "values_held": [], "values_checked": 5} | more}
-
-    config = "/tmp/injection_config_0123abcd"
-    sem = "/dev/shm/sem.NSys-process_waiter-376411-4026544993-2026.1.3"
-    report = capture.after_raised(H20, out, {}, work, seen(config) | seen(sem))
-    assert report["findings"] == [] and len(report["transient"]) == 2
-    assert "group or others may write" in _findings(out, work, seen(config, "666"))[0]["what"]
-    held = seen(config, values_held=["SOME_API_KEY"])
-    assert "held the values of ['SOME_API_KEY']" in _findings(out, work, held)[0]["what"]
-    unread = {config: {**seen(config)[config], "values": "not searched: x"}}
-    del unread[config]["values_held"]
-    assert "could not be searched" in _findings(out, work, unread)[0]["what"]
-    assert "not a regular file" in _findings(out, work, seen(config, regular=False))[0]["what"]
-    left = tmp_path / "injection_config_feedbeef"
-    left.write_text("x")
-    monkeypatch.setattr(Nvidia, "raised_transient", (re.compile(re.escape(str(left))),))
-    assert "still there" in _findings(out, work, seen(str(left)))[0]["what"]
-    other = _findings(out, work, seen("/tmp/nsys-report-acf2.qdstrm"))
-    assert "the collector's, seen while the run lasted" in other[0]["what"]
-    tree = _findings(out, work, seen("/tmp/nvidia/nsight_systems/anything"))
-    assert tree and "/tmp/nvidia/" in tree[0]["what"]
-    service = capture.after_raised(H20, out, {}, work, seen("/tmp/logtail_check_point"))
-    assert service["findings"] == [] and "not judged" in service["notices"][0]["what"]
-
-
-def test_roots_new_entries_after_the_run_fail_only_when_they_are_the_collectors(
+def test_roots_entries_while_the_run_lasted_and_after_it_are_noted_never_judged(
     tmp_path, monkeypatch
 ):
-    """H20 (V1): root's own services write to /tmp all the time; those are said, not judged."""
+    """14b (user's decisions 39 and 42): root's files and semaphores in /tmp and /dev/shm,
+    whatever their names, modes or the values found in them, and changes in /tmp/nvidia, are
+    said, each once; none is a finding."""
     work = tmp_path / "work"
     out = work / "runs" / "run6"
     (out / capture.RAW_DIR / "tmp").mkdir(parents=True)
-    after = {
-        "/tmp/logtail_check_point": (1, False, 1),
-        "/tmp/nsys-report-acf2.nsys-rep": (2, False, 1),
-    }
+    left = tmp_path / "nsys-report-acf2.nsys-rep"
+    left.write_text("x")
+    after = {"/tmp/logtail_check_point": (1, False, 1), str(left): (2, False, 1)}
     monkeypatch.setattr(capture, "root_entries", lambda skip, *a, **k: after)
-    report = capture.after_raised(H20, out, {}, work)
-    assert [f["path"] for f in report["findings"]] == ["/tmp/nsys-report-acf2.nsys-rep"]
-    assert [n["path"] for n in report["notices"]] == ["/tmp/logtail_check_point"]
+
+    def seen(path, mode="644", **more):
+        record = {"path": path, "kind": "file", "regular": True, "uid": 0, "mode": mode}
+        return {path: record | {"first_seen_s": 0.5, "values_held": [], "values_checked": 5} | more}
+
+    watched = (
+        seen("/tmp/injection_config_0123abcd", "666", values_held=["SOME_API_KEY"])
+        | seen("/dev/shm/sem.NSys-process_waiter-376411-4026544993-2026.1.3")
+        | seen("/tmp/nvidia/nsight_systems/anything")
+        | seen(str(left))
+    )
+    report = capture.after_raised(H20, out, {}, work, watched)
+    assert report["findings"] == []
+    whats = {n["path"]: n["what"] for n in report["notices"]}
+    assert len(whats) == len(report["notices"]) == 5  # the one seen twice is said once
+    config = whats["/tmp/injection_config_0123abcd"]
+    assert "mode 666" in config and "held the values of ['SOME_API_KEY']" in config
+    assert "gone now" in config and "still there" in whats[str(left)]
+    assert "new since the run started" in whats["/tmp/logtail_check_point"]
 
 
 def test_what_the_caller_cannot_remove_is_said_when_no_one_else_can_reach_it(tmp_path):
@@ -954,13 +934,19 @@ def test_the_wait_is_for_this_runs_processes_only(tmp_path):
     assert capture.raised_processes(out, proc) == []
 
 
-def test_without_the_kernels_protections_the_sudo_mode_is_not_offered(tools, monkeypatch):
+def test_without_the_kernels_protections_the_sudo_mode_is_offered_and_it_is_said(
+    tools, monkeypatch
+):
+    """14b (user's decision 39; H20 reads protected_regular=0): off or unknown, the sudo mode
+    is offered all the same, and a notice says what was read."""
     monkeypatch.setattr(Nvidia, "available", lambda self, mode, p, full=False: (True, "ready"))
-    for value in ("0", "x"):
+    assert capture.protected_notice(capture.protected_status(H20, False)) is None  # both on
+    for value, said in (("0", "fs.protected_regular is 0"), ("x", "is unknown")):
         Path(capture.PROTECTED[1]).write_text(value)
         protected = capture.protected_status(H20, False)  # readable here: no sudo
-        ok, why = capture.available(H20, HardwareMode.SUDO, True, protected)
-        assert not ok and "protected_regular" in why and "not offered" in why
+        assert capture.available(H20, HardwareMode.SUDO, True) == (True, "ready")
+        notice = capture.protected_notice(protected)
+        assert said in notice and "noted, not judged" in notice
     assert not (tools / "sudo_args.txt").exists()
 
 
@@ -987,7 +973,7 @@ def test_a_failed_raised_run_turns_the_sudo_mode_off_until_a_person_deletes_the_
     assert stat.S_IMODE(mark.stat().st_mode) == 0o600
     assert stat.S_IMODE(mark.parent.stat().st_mode) == 0o700
     assert Path(os.environ["XDG_CACHE_HOME"]) in mark.parents
-    ok, why = capture.available(H20, HardwareMode.SUDO, True, ON)
+    ok, why = capture.available(H20, HardwareMode.SUDO, True)
     assert not ok and "off on this machine" in why and "/tmp/x" in why and str(mark) in why
     assert not (tools / "sudo_args.txt").exists()
     mark.unlink()
@@ -1011,9 +997,6 @@ def test_the_protections_are_read_with_sudo_only_where_the_caller_cannot(tmp_pat
     `sudo -n <sysctl> -n fs.protected_symlinks fs.protected_regular`, read only."""
     from weaveprof.platforms import nvidia
 
-    # What needs no sudo is ready: only the protections are judged here.
-    monkeypatch.setattr(Nvidia, "available", lambda self, mode, p, full=False: (True, "ready"))
-
     asked = []
 
     def sysctl(command):
@@ -1029,8 +1012,7 @@ def test_the_protections_are_read_with_sudo_only_where_the_caller_cannot(tmp_pat
     )
     unread = capture.protected_status(H20, False)
     assert unread["protected_symlinks"] is None and "root's 0600" in unread["why"] and asked == []
-    ok, why = capture.available(H20, HardwareMode.SUDO, False, unread)
-    assert not ok and "a normal user cannot read them" in why
+    assert "fs.protected_symlinks is unknown" in capture.protected_notice(unread)
     _, sysctl_file = _install(tmp_path)  # a stand-in, out of reach as the collector's is
     described = H20.model_copy(update={"sudo_sysctl": str(sysctl_file)})
     found = capture.protected_status(described, True)
@@ -1042,8 +1024,5 @@ def test_the_protections_are_read_with_sudo_only_where_the_caller_cannot(tmp_pat
     monkeypatch.setattr(nvidia, "_sudo_sysctl", lambda c: (1, "", "sudo: a password is required"))
     failed = capture.protected_status(described, True)
     assert failed["protected_regular"] is None and "a password is required" in failed["why"]
-    zero = {"protected_symlinks": 0, "protected_regular": 1}
-    ok, why = capture.available(described, HardwareMode.SUDO, True, zero)
-    assert not ok and "not both on" in why
     none = described.model_copy(update={"sudo_sysctl": None})
     assert "names no sysctl" in capture.protected_status(none, True)["why"]

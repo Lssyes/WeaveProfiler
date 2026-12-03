@@ -219,26 +219,23 @@ class _Call:
         # else as usual, the call ends with code 2 saying what is missing (UI 3.4).
         hardware_why = None
         if self.hardware != HardwareMode.OFF:
-            if self.hardware == HardwareMode.SUDO:
-                if capture.sudo_off() is None:
-                    if self.known_full_sudo is not None:  # an answer already listed: not asked
-                        self.full_sudo, when = self.known_full_sudo
-                        said = "full" if self.full_sudo else "not full"
-                        self.notices.append(
-                            f"sudo -n -l not asked: the result of {when} is reused: {said}"
-                        )
-                    else:
-                        self.full_sudo = capture.full_sudo(platform)  # the call's one listing
-                # What needs no sudo first; the protections (with sudo, where they must be)
-                # only when nothing else stands in the way (review 24, fifth recheck).
-                ok, why_not = capture.sudo_ready(platform, self.full_sudo)
-                if ok:
-                    self.protected = capture.protected_status(platform, self.full_sudo)
-                    ok, why_not = capture.available(
-                        platform, self.hardware, self.full_sudo, self.protected
+            sudo = self.hardware == HardwareMode.SUDO
+            if sudo and capture.sudo_off() is None:
+                if self.known_full_sudo is not None:  # an answer already listed: not asked
+                    self.full_sudo, when = self.known_full_sudo
+                    said = "full" if self.full_sudo else "not full"
+                    self.notices.append(
+                        f"sudo -n -l not asked: the result of {when} is reused: {said}"
                     )
-            else:
-                ok, why_not = capture.available(platform, self.hardware, self.full_sudo)
+                else:
+                    self.full_sudo = capture.full_sudo(platform)  # the call's one listing
+            ok, why_not = capture.available(platform, self.hardware, self.full_sudo)
+            if ok and sudo:
+                # Read only when nothing stands in the way (with sudo, where they must be:
+                # review 24, fifth recheck); recorded and said, never judged (decision 39).
+                self.protected = capture.protected_status(platform, self.full_sudo)
+                if note := capture.protected_notice(self.protected):
+                    self.notices.append(note)
             hardware_why = None if ok else f"not collected: {why_not}"
             if not ok and self.hardware == HardwareMode.SUDO:
                 self.collector_facts = {"refused": why_not}
@@ -481,8 +478,8 @@ class _Call:
             what = f"root's processes of this run were still running {capture.WAIT_S} s after "
             what += f"it ended: {running}; its working directory {self.work} is kept as it is"
             raise _raised_failed(name, [{"what": what, "path": str(self.work)}], {})
-        if watch_error:
-            findings.append({"what": f"the watch while the run lasted failed: {watch_error}"})
+        if watch_error:  # the watch only notes: so is its own failure
+            self.notices.append(f"{name}: the watch while the run lasted failed: {watch_error}")
 
         def step(what: str, do):
             """A step after the run; with a raised collector, a failure is a finding."""
@@ -929,33 +926,19 @@ def _values(path: Path) -> tuple[tuple[str, ...], int]:
 
 
 def _checks_after_run(findings, report, kept, unread) -> dict:
-    """env.hardware.checks_after_run: whether a raised run passed its checks, what the watch
-    saw of the collector's accepted transient files, how many values the search knew, and
-    whether the directories made beforehand were used as they were."""
-    transient = [
-        {
-            k: t.get(k)
-            for k in ("path", "uid", "mode", "first_seen_s", "values_held", "values_checked")
-        }
-        for t in report.get("transient", [])
-    ]
-    counts = {t.get("values_checked") for t in report.get("transient", [])} - {None}
-    checked = max(counts) if counts else None
-    found = {
+    """env.hardware.checks_after_run: whether a raised run passed its checks, whether the
+    directories made beforehand were used as they were, what is left for root to delete, and
+    what was only noted (root's entries seen while the run lasted or new after it)."""
+    return {
         "passed": not findings,
         "findings": [f["what"] for f in findings],
-        "transient_seen": transient,
-        "values_checked": checked,
         "precreated_kept": not report.get("precreated_not_kept"),
         "precreated_not_kept": report.get("precreated_not_kept", []),
         "left_for_root": [n["what"] for n in kept],
-        "other_root_entries": [n["what"] for n in report.get("notices", [])],
+        "noted": [n["what"] for n in report.get("notices", [])],
         "sudo_said": report.get("sudo", []),
         "files_not_searched": list(unread),
     }
-    if checked == 0:
-        found["values_note"] = "no secret-looking values were known to look for: not checkable"
-    return found
 
 
 def _raised_failed(name: str, findings: Sequence[dict], report: dict) -> Rejected:

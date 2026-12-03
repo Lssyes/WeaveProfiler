@@ -54,21 +54,16 @@ SUDO_TMP = "tmp"
 # second recheck).
 SUDO_PRECREATED = ("nvidia", "nvidia/nsight_systems", "nvidia/nsight_systems/telemetry-0")
 # The tree nsys shares between all its runs on a machine, whoever runs them: a raised nsys given
-# its own TMPDIR does not touch it (V1); a new or changed root entry there is a failure.
+# its own TMPDIR does not touch it (V1); it is watched while a raised run lasts, and root's new
+# entries there are noted.
 SHARED_TREE = "/tmp/nvidia"
 # Names of what nsys makes (base names, any case): seen on H20 in V1 and in the run as the user.
+# Two of them a raised nsys puts outside its TMPDIR while it collects, whatever TMPDIR says:
+# /tmp/injection_config_<8 hex> and /dev/shm/sem.NSys-process_waiter-... (644, gone at the end).
+# Only files of these names are searched for values while a raised run is watched.
 FAMILY = re.compile(
     r"^(nsys|injection_config_|sem\.nsys|quadd|telemetry-)|\.(qdstrm|nsys-rep|sqlite|qdlog)$",
     re.IGNORECASE,
-)
-# The two things a raised nsys puts outside its TMPDIR while it collects, whatever TMPDIR says
-# (V1, and the run as the user: 644, no secret's value, gone at the end). Accepted only as
-# root's regular files that neither group nor others may write, gone once root's processes of
-# the run have ended (review 24, second recheck). Full paths; anything else of the family is a
-# failure.
-TRANSIENT = (
-    re.compile(r"/tmp/injection_config_[0-9a-f]{8}"),
-    re.compile(r"/dev/shm/sem\.NSys-process_waiter-\d+-\d+-[0-9][0-9.]*"),
 )
 # The sudo mode needs the caller to have full password-free sudo (review 24): only there is
 # root writing temporary files into a directory the caller (the program) may write no
@@ -93,9 +88,8 @@ class Nvidia:
     raised_precreated = SUDO_PRECREATED
     raised_shared_tree = SHARED_TREE
     raised_family = FAMILY
-    raised_transient = TRANSIENT
     # What nsys tells its injection to use as temporary directory: noted by the program's first
-    # step (capture._enter) and checked to be the run's own (review 24, second recheck).
+    # step (capture._enter); said when it is not the run's own.
     agent_temp_variable = "NSYS_AGENT_TMP_DIR"
     # What nsys sets in the environment of the program it starts (its injection): kept when
     # the program's own environment is put back after a raised nsys (capture.launch).
