@@ -79,9 +79,20 @@ NOT_DONE = ("register-spill flags", "Perfetto trace", "seal")
 
 
 def profile(
-    source_dir: Path, input_dir: Path, hardware: HardwareMode, out_dir: Path | None
+    source_dir: Path,
+    input_dir: Path,
+    hardware: HardwareMode,
+    out_dir: Path | None,
+    known_full_sudo: tuple[bool, str] | None = None,
 ) -> ProfileResult:
     """Profile the kernel named in `<input_dir>/probe.json` (UI 3.1).
+
+    `known_full_sudo`, for the sudo mode: (whether the caller has full password-free sudo,
+    when that was listed), from a `sudo -n -l` already asked on this machine for the same
+    approval; then it is not asked again, and the summary says whose answer it reused. Only
+    for a person's own driver script: not on the command line or through MCP, never for an
+    agent. `when` is an ISO 8601 time with its offset, or `<start>/<end>`, the latest at
+    most a day ago (`_reused_when`); otherwise the call fails (code 3).
 
     `source_dir` is only read and copied. `input_dir` holds what the agent
     wrote and must be outside `source_dir`. `out_dir` defaults to a new
@@ -92,11 +103,13 @@ def profile(
     MCP call have something to show (UI 3.2).
     """
     host = socket.gethostname()
-    artifacts = work = None
+    artifacts = work = call = None
     try:
+        if known_full_sudo is not None:
+            _reused_when(known_full_sudo[1])
         artifacts = _artifact_dir(input_dir, out_dir)
         work = runner.private_dir(Path(tempfile.mkdtemp(prefix="weaveprof-")))
-        call = _Call(Path(source_dir), Path(input_dir), hardware, artifacts, work)
+        call = _Call(Path(source_dir), Path(input_dir), hardware, artifacts, work, known_full_sudo)
         code = call.run()
         _keep_secrets_out(artifacts, code)
         return _result(code, host, artifacts, call.failed)
@@ -134,7 +147,9 @@ def profile(
             error=runner.mask_text(f"{type(error).__name__}: {error}", os.environ),
         )
     finally:
-        if work is not None:
+        # Kept when a raised collector of this call was still running (review 24 recheck):
+        # removing its directory under it would send what it writes elsewhere.
+        if work is not None and not (call is not None and call.keep_work):
             shutil.rmtree(work, ignore_errors=True)
 
 
@@ -164,8 +179,16 @@ class _Call:
     """One profile call's state while its steps run."""
 
     def __init__(
-        self, source: Path, inputs: Path, hardware: HardwareMode, artifacts: Path, work: Path
+        self,
+        source: Path,
+        inputs: Path,
+        hardware: HardwareMode,
+        artifacts: Path,
+        work: Path,
+        known_full_sudo: tuple[bool, str] | None = None,
     ) -> None:
+        self.known_full_sudo = known_full_sudo
+        self.protected: dict = {}  # fs.protected_*, read once (env.hardware.fs_protected)
         self.source, self.inputs, self.hardware = source, inputs, hardware
         self.artifacts, self.work = artifacts, work
         self.logs = runner.private_dir(artifacts / "logs")
@@ -174,14 +197,17 @@ class _Call:
         # Per run, the names whose values the collector's report held, and those whose
         # values were in the run's own files (log, results, outputs).
         self.leaks: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
+        # Hardware counters with sudo: whether the caller has full password-free sudo (asked
+        # once per call, here, and passed to the launcher), and what the launcher found
+        # about the raised collector in run 6 (summary.json's env.hardware).
+        self.full_sudo = False
+        self.collector_facts: dict = {}
+        self.hardware_why: str | None = None
+        self.hardware_measured: dict = {}  # what a failed run 6 with hardware found
+        self.raised_checks: dict = {}  # env.hardware.checks_after_run (review 24)
+        self.keep_work = False  # a raised collector outlived its run: its directory is kept
 
     def run(self) -> ExitCode:
-        if self.hardware != HardwareMode.OFF:
-            raise _stop(
-                Check.ENVIRONMENT,
-                f"hardware counters ({self.hardware.value}) are not implemented yet: "
-                "call with hardware off",
-            )
         spec = run_format.load(self.inputs)
         probe = probe_format.load(self.inputs, self.source)
         shutil.copytree(self.inputs, self.artifacts / "input", dirs_exist_ok=True)
@@ -189,6 +215,33 @@ class _Call:
         traced, why = capture.available(platform, HardwareMode.OFF)
         if not traced:
             self.notices.append(f"no collector trace ({why}): overhead on the call basis")
+        # Hardware counters (PR 14): run 6 only; asked for and not possible: everything
+        # else as usual, the call ends with code 2 saying what is missing (UI 3.4).
+        hardware_why = None
+        if self.hardware != HardwareMode.OFF:
+            if self.hardware == HardwareMode.SUDO:
+                if capture.sudo_off() is None:
+                    if self.known_full_sudo is not None:  # an answer already listed: not asked
+                        self.full_sudo, when = self.known_full_sudo
+                        said = "full" if self.full_sudo else "not full"
+                        self.notices.append(
+                            f"sudo -n -l not asked: the result of {when} is reused: {said}"
+                        )
+                    else:
+                        self.full_sudo = capture.full_sudo(platform)  # the call's one listing
+                # What needs no sudo first; the protections (with sudo, where they must be)
+                # only when nothing else stands in the way (review 24, fifth recheck).
+                ok, why_not = capture.sudo_ready(platform, self.full_sudo)
+                if ok:
+                    self.protected = capture.protected_status(platform, self.full_sudo)
+                    ok, why_not = capture.available(
+                        platform, self.hardware, self.full_sudo, self.protected
+                    )
+            else:
+                ok, why_not = capture.available(platform, self.hardware, self.full_sudo)
+            hardware_why = None if ok else f"not collected: {why_not}"
+            if not ok and self.hardware == HardwareMode.SUDO:
+                self.collector_facts = {"refused": why_not}
         plan = inject.plan(probe, self.source)
         frontend = frontend_of(plan.frontend)
         orig = runner.make_copy(self.source, self.inputs, self.work, "orig")
@@ -232,7 +285,25 @@ class _Call:
             mark_calls=(RECORD_CALL, RECORD_CALL) if traced else None,
             buffer_bytes=size,
         )
-        run6 = self._run(inst, spec, record, "run6-record", platform, traced, original=False)
+        mode = self.hardware if hardware_why is None else HardwareMode.OFF
+        try:
+            run6 = self._run(
+                inst, spec, record, "run6-record", platform, traced, original=False, mode=mode
+            )
+        except Rejected as failed:
+            if mode == HardwareMode.OFF:
+                raise
+            hardware_why = f"not collected: run 6 with the hardware counters failed: {failed}"
+            self.hardware_measured = {k: v for p in failed.problems for k, v in p.measured.items()}
+            record = RunPlan(
+                calls=RECORD_CALL,
+                record_call=RECORD_CALL,
+                mark_calls=(RECORD_CALL, RECORD_CALL) if traced else None,
+                buffer_bytes=size,
+            )
+            run6 = self._run(
+                inst, spec, record, "run6-record-again", platform, traced, original=False
+            )
 
         vendor = vendor_of(platform)
         found = [
@@ -250,6 +321,18 @@ class _Call:
             gpu: decode.read_timeline(p.directory / "records.bin", final, plan)
             for gpu, p in run6[0].items()
         }
+        hardware_rows = self._hardware(run6, kernel[1].name, timelines, probe, hardware_why)
+        missing = [b["why"] for _, b in hardware_rows.values() if b.get("not_collected")]
+        if self.hardware != HardwareMode.OFF and missing:
+            extra.append(
+                Problem(
+                    check=Check.ENVIRONMENT,
+                    what=f"hardware data was asked for ({self.hardware.value}) and {missing[0]}",
+                    measured={"hardware": self.hardware.value} | self.hardware_measured,
+                    action=Action.NONE,
+                    who="user",
+                )
+            )
         evidence = checks.Evidence(
             probe=probe,
             plan=plan,
@@ -278,6 +361,8 @@ class _Call:
                 shown,
                 self.artifacts / "overview.png",
                 sm_count=platform.compute_units,
+                hardware=hardware_rows[min(hardware_rows, key=int)][0],
+                hardware_why=hardware_rows[min(hardware_rows, key=int)][1].get("why"),
             )
         except Exception as error:  # the numbers stand without the picture (review 21)
             self.notices.append(f"the figure could not be drawn: {type(error).__name__}: {error}")
@@ -300,12 +385,15 @@ class _Call:
             run6[1],
             {1: run1, 2: run2, 3: run3, 4: run4, 5: run5, 6: run6},
             shown,
+            hardware_rows,
         )
         (self.artifacts / "summary.json").write_text(json.dumps(summary, indent=1))
         if problems:
             nexts = [r.next for r in results if not r.passed and r.next]
-            if extra:
+            if any(p.check != Check.ENVIRONMENT for p in extra):
                 nexts.append(_LAUNCHES_NEXT)
+            if any(p.check == Check.ENVIRONMENT for p in extra):
+                nexts.append(_HARDWARE_NEXT)
             _write_feedback(self.artifacts, problems, " ".join(dict.fromkeys(nexts)))
         return code
 
@@ -357,25 +445,116 @@ class _Call:
         platform: Platform,
         traced: bool,
         original: bool,
+        mode: HardwareMode = HardwareMode.OFF,
     ) -> tuple[dict[str, checks.Process], CaptureData | None]:
-        """One run: its processes by GPU label, and the trace of it if it was traced."""
+        """One run: its processes by GPU label, and the trace of it if it was traced (with
+        the hardware counters, in `mode`, when that is not off)."""
         out_dir = self.work / "runs" / name
-        prefix = capture.command_prefix(platform, HardwareMode.OFF, True, out_dir) if traced else []
-        outcome = runner.run(copy, spec, plan, prefix, {}, out_dir)
-        self._keep(outcome.log, f"{name}.log")
-        if outcome.leaked:  # which files: the report is deleted, the rest may be kept
-            raw = set(capture.raw_files(out_dir))
-            own = [p for p in out_dir.rglob("*") if p.is_file() and p not in raw]
-            self.leaks[name] = (
-                runner.leaked(sorted(raw), os.environ),
-                runner.leaked(own, os.environ),
+        if mode != HardwareMode.OFF:  # hardware counters: run 6 only
+            prefix = capture.command_prefix(platform, mode, False, out_dir, self.full_sudo)
+        elif traced:
+            prefix = capture.command_prefix(platform, HardwareMode.OFF, True, out_dir)
+        else:
+            prefix = []
+        raised = mode == HardwareMode.SUDO
+        before: dict = {}
+        watch = None
+        if raised:  # review 24 and its rechecks: watched while it lasts, checked after
+            runner.private_dir(self.work / "runs")  # every level up to the work dir: 0700
+            before = capture.root_entries(self.work)
+            watch = capture.RaisedWatch(platform, self.work, _values).start()
+        findings: list[dict] = []
+        outcome = None
+        try:
+            outcome = runner.run(copy, spec, plan, prefix, {}, out_dir)
+        except Exception as error:
+            if not raised:
+                raise
+            # Review 24, third recheck: the run itself failing is one more finding; the
+            # checks, the removal and turning the sudo mode off still follow.
+            findings.append({"what": f"the run itself failed: {type(error).__name__}: {error}"})
+        finally:
+            running = capture.wait_raised(out_dir) if raised else []
+            watch_error = watch.stop() if watch is not None else None
+        if running:  # not checked, not removed: the collector could still write
+            self.keep_work = True
+            what = f"root's processes of this run were still running {capture.WAIT_S} s after "
+            what += f"it ended: {running}; its working directory {self.work} is kept as it is"
+            raise _raised_failed(name, [{"what": what, "path": str(self.work)}], {})
+        if watch_error:
+            findings.append({"what": f"the watch while the run lasted failed: {watch_error}"})
+
+        def step(what: str, do):
+            """A step after the run; with a raised collector, a failure is a finding."""
+            if not raised:
+                return do()
+            try:
+                return do()
+            except Exception as error:  # noqa: BLE001 - said, and nothing of the run is used
+                findings.append({"what": f"{what} failed: {type(error).__name__}: {error}"})
+                return None
+
+        step("keeping the log", lambda: self._keep(out_dir / "run.log", f"{name}.log"))
+        report = {}
+        if raised:
+            report = (
+                step(
+                    "the checks after the run",
+                    lambda: capture.after_raised(platform, out_dir, before, self.work, watch.seen),
+                )
+                or {}
+            )
+            findings += report.get("findings", [])
+        if outcome is not None and outcome.leaked:  # the report is deleted, the rest may be kept
+            step("searching the run's files for values", lambda: self._leaks(name, out_dir))
+        facts = out_dir / capture.COLLECTOR_FILE
+        if raised and facts.exists():  # found by the launcher in run 6
+            self.collector_facts = (
+                step("reading collector.json", lambda: json.loads(facts.read_text()))
+                or self.collector_facts
             )
         data = None
-        if traced and (out_dir / capture.RAW_DIR / capture.LAUNCH_FILE).exists():
-            data = capture.read(platform, out_dir)
+        if (
+            not findings
+            and (traced or mode != HardwareMode.OFF)
+            and (out_dir / capture.RAW_DIR / capture.LAUNCH_FILE).exists()
+        ):
+            data = step("reading the collection", lambda: capture.read(platform, out_dir))
+        if raised:
+            left, kept = step(
+                "removing the raw directory",
+                lambda: capture.remove_raw(platform, out_dir, self.work),
+            ) or ([], [])
+            findings += left
+            notices = report.get("notices", []) + kept
+            for n in notices:
+                self.notices.append(f"{name}: {n['what']}")
+            unread = outcome.unread if outcome is not None else ()
+            self.raised_checks = _checks_after_run(findings, report, kept, unread)
+            if findings:
+                raise _raised_failed(name, findings, report)
+        assert outcome is not None  # a raised run whose runner failed has raised above
         errors = [p["error"] for p in outcome.processes if p.get("error")]
         if outcome.timed_out or outcome.exit_code != 0 or not outcome.processes or errors:
             raise _run_failed(name, outcome, errors, original)
+        me = os.getuid()
+        other = [p for p in outcome.processes if p.get("uid", me) != me or p.get("euid", me) != me]
+        if other:  # the program must run as the caller, never raised with the collector
+            p = other[0]
+            raise Rejected(
+                [
+                    Problem(
+                        check=Check.ENVIRONMENT,
+                        what=f"{name}: the program ran as uid {p.get('uid')}, "
+                        f"euid {p.get('euid')}, not as the caller (uid {me}); its results "
+                        "are not used",
+                        measured={"uid": p.get("uid"), "euid": p.get("euid"), "caller": me},
+                        action=Action.NONE,
+                        who="user",
+                    )
+                ],
+                "Tell the user the program did not run as the caller; nothing of this run is kept.",
+            )
         by_ordinal = sorted(
             outcome.processes, key=lambda p: ((p.get("device") or {}).get("ordinal", 0), p["pid"])
         )
@@ -384,6 +563,49 @@ class _Call:
             for i, p in enumerate(by_ordinal)
         }
         return processes, data
+
+    def _hardware(
+        self, run6, mangled: str, timelines, probe: ProbeSpec, why: str | None
+    ) -> dict[str, tuple[Any, dict[str, Any]]]:
+        """Per GPU label: its hardware samples on its records' axis (or None), and the
+        summary's `hardware` part. `not_collected` marks what makes a call that asked
+        for hardware end with code 2 (a curve that is collected but cannot be placed,
+        beyond the alignment limit, does not)."""
+        processes, data = run6
+        hw = data.hardware if data is not None else None
+        rows: dict[str, tuple[Any, dict[str, Any]]] = {}
+        for gpu, timeline in timelines.items():
+            if self.hardware == HardwareMode.OFF:
+                rows[gpu] = (None, {"available": False, "why": "not asked for (hardware off)"})
+                continue
+            if why or hw is None:
+                why_here = why or "not collected: the collection holds no GPU metrics"
+                rows[gpu] = (None, {"available": False, "why": why_here, "not_collected": True})
+                continue
+            result = processes[gpu].result
+            uuid = str((result.get("device") or {}).get("uuid", "")).replace("-", "").lower()
+            index = next((i for i, u in hw.uuids.items() if u.endswith(uuid) and uuid), None)
+            if index is None and len(hw.samples) == 1:
+                index = next(iter(hw.samples))
+            if index not in hw.samples:
+                found = {"available": False, "why": "not collected: no GPU metrics for this GPU"}
+                rows[gpu] = (None, found | {"not_collected": True})
+                continue
+            windows = capture.profiled_windows(data, mangled, int(result["pid"]))
+            launch = probe.launch or 0
+            window = windows[launch] if len(windows) > launch else None
+            rows[gpu] = decode.align_hardware(timeline, window, hw.samples[index], hw.source)
+        return rows
+
+    def _leaks(self, name: str, out_dir: Path) -> None:
+        """Which secret-looking values the run's files hold: the collector's raw files (deleted)
+        apart from the rest (which may be kept)."""
+        raw = set(capture.raw_files(out_dir))
+        own = [p for p in out_dir.rglob("*") if p.is_file() and p not in raw]
+        self.leaks[name] = (
+            runner.leaked(sorted(raw), os.environ),
+            runner.leaked(own, os.environ),
+        )
 
     def _keep(self, log: Path, name: str) -> None:
         if log.exists():
@@ -405,6 +627,7 @@ class _Call:
         trace,
         runs,
         shown,
+        hardware_rows,
     ) -> dict[str, Any]:
         run6_processes = runs[6][0]
         first = timelines[min(timelines, key=int)]
@@ -432,12 +655,14 @@ class _Call:
         }
         per_gpu = []
         for gpu in sorted(timelines, key=int):
-            row = {"gpu": int(gpu), **decode.summarize(timelines[gpu], plan, probe, trace)}
+            aligned, block = hardware_rows[gpu]
+            row = {"gpu": int(gpu), **decode.summarize(timelines[gpu], plan, probe, trace, aligned)}
             process = run6_processes.get(gpu)
             row["device"] = process.result.get("device") if process else None
+            row["hardware"] = {k: v for k, v in block.items() if k != "not_collected"}
             per_gpu.append(row)
         check_part = {r.check.value: r.summary for r in results}
-        for p in extra:
+        for p in (p for p in extra if p.check != Check.ENVIRONMENT):
             check_part.setdefault("launches", {"pass": False, "problems": []})
             check_part["launches"]["problems"].append(p.what)
         cards, by_run, moved = _gpus_used({n: r[0] for n, r in runs.items()})
@@ -469,7 +694,13 @@ class _Call:
                 "gpus_used": cards,
                 "gpus_by_run": by_run,
                 "weaveprof": getattr(weaveprof, "__version__", None),
-                "hardware": self.hardware.value,
+                # The mode, and for a raised collector which file and what of its way root
+                # does not own (user's decision 29: said, not hidden).
+                "hardware": {"mode": self.hardware.value}
+                | self.collector_facts
+                | ({"fs_protected": self.protected} if self.protected else {})
+                | ({"full_sudo_from": self.known_full_sudo[1]} if self.known_full_sudo else {})
+                | ({"checks_after_run": self.raised_checks} if self.raised_checks else {}),
                 "collector": trace.source if trace else None,
                 "wrap": list(spec.wrap),
             },
@@ -582,6 +813,10 @@ def _keep_secrets_out(artifacts: Path, code: ExitCode) -> None:
         summary_file.write_text(json.dumps(summary, indent=1))
 
 
+_HARDWARE_NEXT = (
+    "Hardware data was asked for and not collected: everything else is in the artifacts. "
+    "Tell the user what is missing (see the problem); do not change the input for it."
+)
 _LAUNCHES_NEXT = (
     "The profiled kernel's launches in the trace do not fit the traced calls; read the "
     "problems: fix probe.json's launch if asked, otherwise tell the user."
@@ -658,6 +893,104 @@ def _with_kernel_times(runs, names, probe: ProbeSpec):
 
 def _replace(process: checks.Process, kernel_ns) -> checks.Process:
     return checks.Process(process.directory, process.result, kernel_ns)
+
+
+REUSED_MAX_S = 24 * 3600  # how old a reused `sudo -n -l` answer may be
+
+
+def _reused_when(when: str) -> None:
+    """`known_full_sudo`'s time: one ISO 8601 time with its offset, or `<start>/<end>`; the
+    latest no more than a day ago, and not in the future. Raises ValueError otherwise."""
+    parts = [p.strip() for p in when.split("/")]
+    if len(parts) > 2:
+        raise ValueError(f"known_full_sudo: {when!r} is not a time or a <start>/<end> range")
+    try:
+        times = [datetime.fromisoformat(p) for p in parts]
+    except ValueError as error:
+        raise ValueError(f"known_full_sudo: {when!r} is not an ISO 8601 time: {error}") from None
+    if any(t.tzinfo is None for t in times) or (len(times) == 2 and times[0] > times[1]):
+        raise ValueError(f"known_full_sudo: {when!r} needs offsets, and start before end")
+    age = time.time() - times[-1].timestamp()
+    if age > REUSED_MAX_S or age < -300:
+        raise ValueError(
+            f"known_full_sudo: {when!r} is {age / 3600:.1f} h ago: a reused sudo -n -l answer "
+            "must be from the last day (ask again instead)"
+        )
+
+
+def _values(path: Path) -> tuple[tuple[str, ...], int]:
+    """For the watch of a raised run: which secret-looking values a file outside the run's
+    directory holds (names), and how many values were known to look for (0: not checkable)."""
+    unread: list[Path] = []
+    names = runner.leaked([path], os.environ, unread)
+    if unread:
+        raise PermissionError(f"{path} cannot be read")
+    return names, runner.secret_count(os.environ)
+
+
+def _checks_after_run(findings, report, kept, unread) -> dict:
+    """env.hardware.checks_after_run: whether a raised run passed its checks, what the watch
+    saw of the collector's accepted transient files, how many values the search knew, and
+    whether the directories made beforehand were used as they were."""
+    transient = [
+        {
+            k: t.get(k)
+            for k in ("path", "uid", "mode", "first_seen_s", "values_held", "values_checked")
+        }
+        for t in report.get("transient", [])
+    ]
+    counts = {t.get("values_checked") for t in report.get("transient", [])} - {None}
+    checked = max(counts) if counts else None
+    found = {
+        "passed": not findings,
+        "findings": [f["what"] for f in findings],
+        "transient_seen": transient,
+        "values_checked": checked,
+        "precreated_kept": not report.get("precreated_not_kept"),
+        "precreated_not_kept": report.get("precreated_not_kept", []),
+        "left_for_root": [n["what"] for n in kept],
+        "other_root_entries": [n["what"] for n in report.get("notices", [])],
+        "sudo_said": report.get("sudo", []),
+        "files_not_searched": list(unread),
+    }
+    if checked == 0:
+        found["values_note"] = "no secret-looking values were known to look for: not checkable"
+    return found
+
+
+def _raised_failed(name: str, findings: Sequence[dict], report: dict) -> Rejected:
+    """A raised run that failed its checks (review 24): the sudo mode is turned off here, and
+    the problem says what was found, where, who may read it, what root must remove, what
+    sudo itself said, and how to turn the mode back on. code 2, who: user (run 6 is then
+    done again, trace only)."""
+    try:
+        mark: str | None = str(capture.turn_sudo_off(findings))
+        off = f"The sudo mode is now off on this machine; delete {mark} to turn it back on"
+    except OSError as error:
+        mark = None
+        off = f"The mark that turns the sudo mode off could NOT be written ({error}): it is not off"
+    remove = [f["path"] for f in findings if f.get("root_must_remove")]
+    what = f"{name}: the raised collector's checks failed: " + "; ".join(
+        f["what"] + (f" (mode {f['mode']}, readable by {f['readable_by']})" if "mode" in f else "")
+        for f in findings
+    )
+    if remove:
+        what += f". Someone with root must remove {remove}"
+    if report.get("sudo"):
+        what += f". sudo said: {report['sudo']}"
+    what += f". {off}"
+    problem = Problem(
+        check=Check.ENVIRONMENT,
+        what=what,
+        measured={
+            "raised_run": list(findings),
+            "sudo_off_mark": mark,
+            "sudo_said": report.get("sudo", []),
+        },
+        action=Action.NONE,
+        who="user",
+    )
+    return Rejected([problem], "Tell the user what root must remove; nothing of this run is used.")
 
 
 def _run_failed(name: str, outcome, errors: Sequence[str], original: bool) -> Rejected:

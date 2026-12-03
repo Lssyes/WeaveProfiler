@@ -585,3 +585,61 @@ def test_the_launchs_shared_memory_is_carried_only_when_a_warp_opened():
     )
     assert decode.timeline_of(opened, 2, PLAN).dynamic_shared == 4096
     assert decode.timeline_of(make({}, dynamic_shared=0), 2, PLAN).dynamic_shared is None
+
+
+# --- hardware curves on the records' axis (PR 14) ------------------------------------
+
+HW = np.dtype([("time", "<i8"), ("tensor_active_pct", "<f8"), ("sm_active_pct", "<f8")])
+
+
+def test_hardware_samples_are_moved_onto_the_records_axis_within_the_kernel():
+    """The kernel's start on the collector's clock is the first warp's start; samples
+    outside the kernel are left out; a curve the collection lacked is None."""
+    t = decode.timeline_of(two_warps(), 2, PLAN)
+    last = int(t.warps["end"].max())
+    k0 = 5_000_000
+    samples = np.zeros(13, HW)
+    samples["time"] = k0 + np.linspace(-last // 10, last + last // 10, 13).astype(int)
+    samples["tensor_active_pct"] = 50.0
+    samples["sm_active_pct"] = np.nan
+    aligned, block = decode.align_hardware(t, (k0, k0 + last), samples, "test source")
+    inside = (samples["time"] >= k0) & (samples["time"] <= k0 + last)
+    assert block["available"] and block["alignment_error_pct"] == 0.0
+    assert block["samples_in_window"] == int(inside.sum()) == len(aligned)
+    assert aligned["time"].tolist() == (samples["time"][inside] - k0).tolist()
+    assert block["curves"] == {
+        "tensor_active_pct": {"mean": 50.0, "peak": 50.0},
+        "sm_active_pct": None,
+    }
+    rows = decode.summarize(t, PLAN, PROBE, None, aligned)["phases"]
+    assert rows and all("hardware" in r for r in rows)
+    assert "hardware" not in decode.summarize(t, PLAN, PROBE, None)["phases"][0]
+
+
+def test_a_kernel_whose_duration_disagrees_with_the_records_gets_no_curves():
+    """Beyond 1% of the kernel's duration the two clocks are not trusted to line up."""
+    t = decode.timeline_of(two_warps(), 2, PLAN)
+    last = int(t.warps["end"].max())
+    samples = np.zeros(3, HW)
+    aligned, block = decode.align_hardware(t, (0, int(last * 1.05)), samples, "s")
+    assert aligned is None and not block["available"]
+    assert 4.0 < block["alignment_error_pct"] < 5.0 and "not placed" in block["why"]
+    assert decode.align_hardware(t, None, samples, "s")[1]["why"].startswith("the profiled")
+    assert decode.align_hardware(t, (0, last), None, "s")[1]["why"].startswith("no hardware")
+
+
+def test_a_regions_curves_are_weighted_by_how_many_of_its_warps_are_in_it():
+    """Two warps run the region: one over [0, 10), one over [5, 15). A sample at t has
+    weight 1/2 when one of them is inside, 1 when both are, 0 when none. With the
+    value t at t = 0..19: (0.5 x 10 + 35 + 0.5 x 60) / (2.5 + 5 + 2.5) = 7.0."""
+    from types import SimpleNamespace
+
+    span = np.zeros(2, decode.SPAN)
+    span["segment"], span["start"], span["end"] = (0, 1), (0, 5), (10, 15)
+    timeline = SimpleNamespace(refs=("/regions/0",), spans={"/regions/0": span})
+    aligned = np.zeros(20, HW)
+    aligned["time"] = np.arange(20)
+    aligned["tensor_active_pct"] = np.arange(20)
+    aligned["sm_active_pct"] = np.nan
+    found = decode.region_hardware(timeline, aligned)
+    assert found == {"/regions/0": {"tensor_active_pct": 7.0, "sm_active_pct": None}}

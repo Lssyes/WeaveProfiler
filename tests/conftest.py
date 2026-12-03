@@ -24,3 +24,44 @@ def write_input(tmp_path):
         return tmp_path
 
     return write
+
+
+@pytest.fixture(autouse=True)
+def no_real_sudo(monkeypatch):
+    """No test runs the machine's sudo, not even its listing mode: the engine's one
+    sudo listing (`sudo -n -l`) answers "no rules" in every test, unless a test puts its
+    own fake `sudo` on PATH and calls the real function it saved (`REAL_SUDO_LISTING`)."""
+    from weaveprof.platforms import nvidia
+
+    monkeypatch.setattr(nvidia, "_sudo_listing", lambda: (1, ""))
+    monkeypatch.setattr(nvidia, "_sudo_sysctl", lambda command: (1, "", "no sudo in tests"))
+
+
+@pytest.fixture(autouse=True)
+def private_cache(tmp_path_factory, monkeypatch):
+    """The sudo mode's off mark (capture.turn_sudo_off) goes in the caller's cache
+    directory: in tests, a new one each time, never the real home's."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path_factory.mktemp("cache")))
+
+
+def _real_sudo_listing():
+    from weaveprof.platforms import nvidia
+
+    return nvidia._sudo_listing
+
+
+REAL_SUDO_LISTING = _real_sudo_listing()
+
+
+@pytest.fixture(autouse=True)
+def kernel_protections(tmp_path_factory, monkeypatch):
+    """The kernel's protections for sticky world-writable directories, read before sudo
+    (capture.PROTECTED): on in tests, from files of the test's own (macOS has none)."""
+    from weaveprof import capture
+
+    where = tmp_path_factory.mktemp("protected")
+    for name in ("protected_symlinks", "protected_regular"):
+        (where / name).write_text("1\n")
+    monkeypatch.setattr(
+        capture, "PROTECTED", (str(where / "protected_symlinks"), str(where / "protected_regular"))
+    )

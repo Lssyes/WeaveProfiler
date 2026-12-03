@@ -77,7 +77,15 @@ def run(call: Callable[[], None], outputs: Mapping[str, Any]) -> None:
     _ran = True
     out = Path(plan["out_dir"]) / f"process-{os.getpid()}"
     out.mkdir(parents=True, exist_ok=True)
-    result: dict[str, Any] = {"pid": os.getpid(), "call_us": [], "outputs": {}}
+    # uid and euid: the engine checks the program was not run as anyone else (PR 14:
+    # with the collector raised by sudo, the program must still be the caller).
+    result: dict[str, Any] = {
+        "pid": os.getpid(),
+        "uid": os.getuid(),
+        "euid": os.geteuid(),
+        "call_us": [],
+        "outputs": {},
+    }
     core = None
     try:
         core = _core(Path(plan["lib_dir"]))
