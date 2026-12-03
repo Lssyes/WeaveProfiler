@@ -19,6 +19,7 @@ from weaveprof.formats.run import RunSpec
 from weaveprof.formats.vocab import HardwareMode
 from weaveprof.model import RunPlan
 from weaveprof.platforms import load
+from weaveprof.platforms import nvidia as nvidia_module
 from weaveprof.platforms.nvidia import Nvidia
 
 H20 = load("h20")
@@ -148,7 +149,7 @@ def test_each_traced_process_is_matched_to_its_card_by_process_id(tmp_path):
 # --- hardware counters (PR 14): no real sudo, nvidia-smi or GPU here ------------------
 
 FAKE_SMI = """#!/bin/sh
-printf '0, GPU-aaaa0000-1111\\n1, GPU-bbbb0000-2222\\n2, GPU-cccc0000-3333\\n'
+printf '0, GPU-aaaa0000-1111\\n1, GPU-bbbb0000-2222\\n2, GPU-1ccc0000-3333\\n'
 """
 # Stands in for sudo: writes its arguments down and runs them with a cleared environment,
 # as sudo's env_reset does (only PATH kept, HOME root's).
@@ -175,6 +176,8 @@ def tools(tmp_path, monkeypatch):
         (bin_dir / name).write_text(text)
         (bin_dir / name).chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(nvidia_module, "SUDO", str(bin_dir / "sudo"))
+    monkeypatch.setattr(nvidia_module, "_no_sudo", lambda: None)  # the fake is not root's
     return bin_dir
 
 
@@ -194,7 +197,7 @@ def test_with_sudo_only_nsys_is_raised_and_it_runs_the_program_as_the_caller(tmp
     # the caller's inside the raw directory; never --preserve-env.
     temp = tmp_path / "tmp"
     assert raised[:6] == [
-        "sudo",
+        nvidia.SUDO,
         "-n",
         f"TMPDIR={temp}",
         "/opt/nsys/bin/nsys",
@@ -214,12 +217,42 @@ def test_with_sudo_only_nsys_is_raised_and_it_runs_the_program_as_the_caller(tmp
     assert "sudo" not in timed and not [a for a in timed if "gpu-metrics" in a]
 
 
+def test_sudo_is_the_systems_by_its_path_whatever_the_runs_path_says(tmp_path, monkeypatch):
+    """PR 14c, S3 on H20: run.json's PATH put gcc-toolset's bash `sudo` first; found through
+    PATH, it emptied the arguments with quotes and ran `env ... scl` as root. The engine's
+    sudo is /usr/bin/sudo, root's and setuid, or the sudo mode is not offered."""
+    from tests.conftest import REAL_SUDO
+    from weaveprof.platforms import nvidia
+
+    assert REAL_SUDO == "/usr/bin/sudo"
+    wrapper = tmp_path / "gcc-toolset" / "sudo"
+    wrapper.parent.mkdir()
+    wrapper.write_text("#!/bin/bash\nexit 0\n")
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{wrapper.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(nvidia, "_trusted_nsys", lambda p, full=False: ("/opt/nsys", [], [], full))
+    monkeypatch.setattr(nvidia, "_user", lambda: "me")
+    monkeypatch.setattr(nvidia, "_nsys", lambda: "/usr/local/bin/nsys")
+    devices = [(1, "u")]
+    command = Nvidia().collector_command(HardwareMode.SUDO, False, {}, tmp_path, H20, devices, True)
+    assert command[0] == nvidia.SUDO and os.path.isabs(command[0])
+    monkeypatch.setattr(nvidia, "SUDO", str(wrapper))  # the caller's own file, not setuid
+    assert "is not root's setuid sudo" in nvidia._no_sudo()
+    assert Nvidia().available(HardwareMode.SUDO, H20, True)[0] is False
+    assert nvidia._full_sudo() is False
+    monkeypatch.setattr(nvidia, "SUDO", str(tmp_path / "none"))
+    assert "is not there" in nvidia._no_sudo()
+
+
 def test_the_devices_to_sample_are_the_ones_the_lock_gave(tools):
-    every = [(0, "GPU-aaaa0000-1111"), (1, "GPU-bbbb0000-2222"), (2, "GPU-cccc0000-3333")]
+    every = [(0, "GPU-aaaa0000-1111"), (1, "GPU-bbbb0000-2222"), (2, "GPU-1ccc0000-3333")]
     nv = Nvidia()
     assert nv.hardware_devices({}) == every
     assert nv.hardware_devices({"CUDA_VISIBLE_DEVICES": "2,0"}) == [every[2], every[0]]
     assert nv.hardware_devices({"CUDA_VISIBLE_DEVICES": "GPU-bbbb0000"}) == [every[1]]
+    # PR 14b's S3: an index is never read as the start of a UUID (GPU 2's starts with 1).
+    assert nv.hardware_devices({"CUDA_VISIBLE_DEVICES": "1,2"}) == [every[1], every[2]]
+    assert nv.hardware_devices({"CUDA_VISIBLE_DEVICES": "GPU-1ccc"}) == [every[2]]
     with pytest.raises(ValueError, match="not one GPU"):
         nv.hardware_devices({"CUDA_VISIBLE_DEVICES": "7"})
 
@@ -417,6 +450,9 @@ def test_with_sudo_the_program_gets_its_own_environment_back_from_a_private_file
     assert launched["mode"] == "sudo" and launched["hardware_devices"] == [[1, "GPU-bbbb0000-2222"]]
 
 
+GPU4, GPU6 = 0x1000100000004, 0x1000100000006  # nsys's typeIds: the low byte is the GPU
+
+
 def test_gpu_metrics_are_read_as_the_descriptions_curves(tmp_path):
     """Per device: the samples' times and each curve, its metrics summed and scaled (H20:
     Tensor Active x 4); curves whose metrics the collection lacked are NaN and listed."""
@@ -439,18 +475,21 @@ def test_gpu_metrics_are_read_as_the_descriptions_curves(tmp_path):
         ]
         db.executemany(
             "INSERT INTO TARGET_INFO_GPU_METRICS VALUES (?, ?, ?)",
-            [(t, i, n) for t in (7, 9) for i, n in enumerate(names)],
+            [(t, i, n) for t in (GPU4, GPU6) for i, n in enumerate(names)]
+            + [(t + 0x100, 99, "One Other Metric") for t in (GPU4, GPU6)],  # as on H20 (14c)
         )
         rows = [
-            (1000 + 5 * k, t, i, 10.0 + i + k + (100 if t == 9 else 0))
-            for t in (7, 9)
+            (1000 + 5 * k, t, i, 10.0 + i + k + (100 if t == GPU6 else 0))
+            for t in (GPU6, GPU4)  # not in the order of the devices
             for k in range(3)
             for i in range(4)
-        ]
+        ] + [(1000, GPU4 + 0x100, 99, 1.0), (1000, GPU6 + 0x100, 99, 1.0)]
         db.executemany("INSERT INTO GPU_METRICS VALUES (?, ?, ?, ?)", rows)
     launched = json.loads((raw / capture.LAUNCH_FILE).read_text())
     launched["hardware_devices"] = [[4, "GPU-aaaa0000-1111"], [6, "GPU-bbbb0000-2222"]]
     (raw / capture.LAUNCH_FILE).write_text(json.dumps(launched))
+    with pytest.raises(ValueError, match="not one per device"):  # GPU 7 has no source
+        nvidia_module._hardware(raw / "collect.sqlite", H20, [(4, "a"), (7, "b")])
     data = capture.read(H20, tmp_path)
     hw = data.hardware
     assert hw.frequency_hz == 200000 and set(hw.samples) == {4, 6}
@@ -470,14 +509,10 @@ def test_the_trace_is_available_when_nsys_is(fake_nsys):
     assert ok and str(fake_nsys) in why
 
 
-def test_a_secret_in_the_collectors_report_is_found_by_name_and_the_report_deleted(
-    tmp_path, fake_nsys, monkeypatch
-):
+def test_the_collectors_report_stays_in_the_run_and_is_deleted(tmp_path, fake_nsys):
     """Review-18: nsys's report holds environments (on H20 even other processes'). The
-    report stays in the run's out_dir, the search for secrets over the raw files names
-    what it holds, and read() deletes it even when reading fails. Nothing of it but
-    kernel facts would go further."""
-    monkeypatch.setenv("WP_CANARY_TOKEN", "FAKE-canary-value-not-a-real-secret")
+    report stays in the run's out_dir and read() deletes it even when reading fails.
+    Nothing of it but kernel facts would go further."""
     source, inputs = tmp_path / "src", tmp_path / "in"
     source.mkdir()
     inputs.mkdir()
@@ -491,14 +526,13 @@ def test_a_secret_in_the_collectors_report_is_found_by_name_and_the_report_delet
     )
     prefix = capture.command_prefix(H20, HardwareMode.OFF, True, out_dir)
     out = runner.run(copy, spec, RunPlan(calls=1), prefix, {}, out_dir)
-    assert out.exit_code == 0 and "WP_CANARY_TOKEN" in out.leaked
-    report = capture.raw_files(out_dir)
+    assert out.exit_code == 0
+    report = sorted(p for p in (out_dir / capture.RAW_DIR).rglob("*") if p.is_file())
     assert re.fullmatch(r"collect-[0-9a-f]{16}\.nsys-rep", report[0].name)
     assert report[1].name == capture.LAUNCH_FILE
-    assert "WP_CANARY_TOKEN" in runner.leaked(report, os.environ)
     with pytest.raises(subprocess.CalledProcessError):
         capture.read(H20, out_dir)
-    assert capture.raw_files(out_dir) == [] and not (out_dir / capture.RAW_DIR).exists()
+    assert not (out_dir / capture.RAW_DIR).exists()
 
 
 def test_capture_data_carries_kernel_facts_only():
@@ -676,7 +710,8 @@ def test_full_sudo_asks_one_listing_and_keeps_only_the_answer(tmp_path, monkeypa
 
     bin_dir = tmp_path / "b"
     bin_dir.mkdir()
-    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(nvidia, "SUDO", str(bin_dir / "sudo"))
+    monkeypatch.setattr(nvidia, "_no_sudo", lambda: None)  # the fake is not root's
     monkeypatch.setattr(nvidia, "_sudo_listing", REAL_SUDO_LISTING)
     for code, full in ((0, True), (1, False)):
         (bin_dir / "sudo").write_text(
@@ -826,8 +861,8 @@ def test_roots_entries_while_the_run_lasted_and_after_it_are_noted_never_judged(
     tmp_path, monkeypatch
 ):
     """14b (user's decisions 39 and 42): root's files and semaphores in /tmp and /dev/shm,
-    whatever their names, modes or the values found in them, and changes in /tmp/nvidia, are
-    said, each once; none is a finding."""
+    whatever their names or modes, and changes in /tmp/nvidia, are said, each once; none is
+    a finding."""
     work = tmp_path / "work"
     out = work / "runs" / "run6"
     (out / capture.RAW_DIR / "tmp").mkdir(parents=True)
@@ -838,10 +873,10 @@ def test_roots_entries_while_the_run_lasted_and_after_it_are_noted_never_judged(
 
     def seen(path, mode="644", **more):
         record = {"path": path, "kind": "file", "regular": True, "uid": 0, "mode": mode}
-        return {path: record | {"first_seen_s": 0.5, "values_held": [], "values_checked": 5} | more}
+        return {path: record | {"first_seen_s": 0.5} | more}
 
     watched = (
-        seen("/tmp/injection_config_0123abcd", "666", values_held=["SOME_API_KEY"])
+        seen("/tmp/injection_config_0123abcd", "666")
         | seen("/dev/shm/sem.NSys-process_waiter-376411-4026544993-2026.1.3")
         | seen("/tmp/nvidia/nsight_systems/anything")
         | seen(str(left))
@@ -851,7 +886,7 @@ def test_roots_entries_while_the_run_lasted_and_after_it_are_noted_never_judged(
     whats = {n["path"]: n["what"] for n in report["notices"]}
     assert len(whats) == len(report["notices"]) == 5  # the one seen twice is said once
     config = whats["/tmp/injection_config_0123abcd"]
-    assert "mode 666" in config and "held the values of ['SOME_API_KEY']" in config
+    assert "mode 666" in config and "values" not in config
     assert "gone now" in config and "still there" in whats[str(left)]
     assert "new since the run started" in whats["/tmp/logtail_check_point"]
 
@@ -881,25 +916,21 @@ def test_what_the_caller_cannot_remove_is_said_when_no_one_else_can_reach_it(tmp
     assert capture.remove_raw(H20, out, work) == ([], []) and not raw.exists()
 
 
-def test_the_watch_notes_roots_new_entries_once_with_their_values_searched(tmp_path):
+def test_the_watch_notes_roots_new_entries_once(tmp_path):
     """Here the test's own uid stands for root, a tree of the test's for /tmp."""
     tree = tmp_path / "t"
     tree.mkdir()
-    watch = capture.RaisedWatch(
-        H20, tmp_path / "work", lambda p: (("A_KEY",), 3), 0.05, os.getuid()
-    )
+    watch = capture.RaisedWatch(H20, tmp_path / "work", 0.05, os.getuid())
     watch.watched = ((str(tree), 1),)
     watch.before = capture.root_entries(tmp_path / "work", watch.watched, os.getuid())
     watch.start()
     (tree / "injection_config_0123abcd").write_text("x")
-    (tree / "logtail_check_point").write_text("y")  # not the collector's: not read
+    (tree / "logtail_check_point").write_text("y")
     time.sleep(0.3)
     assert watch.stop() is None
     record = watch.seen[str(tree.resolve() / "injection_config_0123abcd")]
-    assert record["values_held"] == ["A_KEY"] and record["values_checked"] == 3
     assert record["mode"] and record["regular"] and record["first_seen_s"] >= 0
-    other = watch.seen[str(tree.resolve() / "logtail_check_point")]
-    assert "values_held" not in other and "values" not in other
+    assert str(tree.resolve() / "logtail_check_point") in watch.seen
 
 
 def test_the_wait_is_for_this_runs_processes_only(tmp_path):
@@ -948,20 +979,6 @@ def test_without_the_kernels_protections_the_sudo_mode_is_offered_and_it_is_said
         notice = capture.protected_notice(protected)
         assert said in notice and "noted, not judged" in notice
     assert not (tools / "sudo_args.txt").exists()
-
-
-def test_the_search_for_values_passes_by_what_it_cannot_read(tmp_path):
-    secret = tmp_path / "secret"
-    secret.write_text("x")
-    secret.chmod(0)
-    skipped: list[Path] = []
-    try:
-        assert runner.leaked([secret], {"A_TOKEN": "a-long-value-1"}, skipped) == ()
-        assert skipped == [secret] or os.getuid() == 0
-    finally:
-        secret.chmod(0o600)
-    assert runner.secret_count({"A_TOKEN": "a-long-value-1", "PLAIN": "x" * 20}) == 1
-    assert runner.secret_count({}) == 0
 
 
 def test_a_failed_raised_run_turns_the_sudo_mode_off_until_a_person_deletes_the_mark(tools):
@@ -1017,7 +1034,8 @@ def test_the_protections_are_read_with_sudo_only_where_the_caller_cannot(tmp_pat
     described = H20.model_copy(update={"sudo_sysctl": str(sysctl_file)})
     found = capture.protected_status(described, True)
     real = str(sysctl_file.resolve())
-    assert asked == [["sudo", "-n", real, "-n", "fs.protected_symlinks", "fs.protected_regular"]]
+    sudo = nvidia_module.SUDO
+    assert asked == [[sudo, "-n", real, "-n", "fs.protected_symlinks", "fs.protected_regular"]]
     assert (found["protected_symlinks"], found["protected_regular"]) == (1, 2)
     assert found["read_by"] == f"sudo -n {real} -n"
     assert found["sysctl_path_checks_not_enforced"]  # the test's own file: recorded, said

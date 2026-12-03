@@ -35,6 +35,7 @@ def no_real_sudo(monkeypatch):
 
     monkeypatch.setattr(nvidia, "_sudo_listing", lambda: (1, ""))
     monkeypatch.setattr(nvidia, "_sudo_sysctl", lambda command: (1, "", "no sudo in tests"))
+    monkeypatch.setattr(nvidia, "SUDO", "/nonexistent/sudo-in-tests")  # a test's own fake, or none
 
 
 @pytest.fixture(autouse=True)
@@ -50,7 +51,14 @@ def _real_sudo_listing():
     return nvidia._sudo_listing
 
 
+def _real_sudo():
+    from weaveprof.platforms import nvidia
+
+    return nvidia.SUDO
+
+
 REAL_SUDO_LISTING = _real_sudo_listing()
+REAL_SUDO = _real_sudo()  # the engine's, before any test changes it
 
 
 @pytest.fixture(autouse=True)

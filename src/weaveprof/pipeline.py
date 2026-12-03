@@ -194,9 +194,6 @@ class _Call:
         self.logs = runner.private_dir(artifacts / "logs")
         self.notices: list[str] = []
         self.failed: tuple[Check, ...] = ()
-        # Per run, the names whose values the collector's report held, and those whose
-        # values were in the run's own files (log, results, outputs).
-        self.leaks: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
         # Hardware counters with sudo: whether the caller has full password-free sudo (asked
         # once per call, here, and passed to the launcher), and what the launcher found
         # about the raised collector in run 6 (summary.json's env.hardware).
@@ -459,7 +456,7 @@ class _Call:
         if raised:  # review 24 and its rechecks: watched while it lasts, checked after
             runner.private_dir(self.work / "runs")  # every level up to the work dir: 0700
             before = capture.root_entries(self.work)
-            watch = capture.RaisedWatch(platform, self.work, _values).start()
+            watch = capture.RaisedWatch(platform, self.work).start()
         findings: list[dict] = []
         outcome = None
         try:
@@ -502,8 +499,6 @@ class _Call:
                 or {}
             )
             findings += report.get("findings", [])
-        if outcome is not None and outcome.leaked:  # the report is deleted, the rest may be kept
-            step("searching the run's files for values", lambda: self._leaks(name, out_dir))
         facts = out_dir / capture.COLLECTOR_FILE
         if raised and facts.exists():  # found by the launcher in run 6
             self.collector_facts = (
@@ -526,8 +521,7 @@ class _Call:
             notices = report.get("notices", []) + kept
             for n in notices:
                 self.notices.append(f"{name}: {n['what']}")
-            unread = outcome.unread if outcome is not None else ()
-            self.raised_checks = _checks_after_run(findings, report, kept, unread)
+            self.raised_checks = _checks_after_run(findings, report, kept)
             if findings:
                 raise _raised_failed(name, findings, report)
         assert outcome is not None  # a raised run whose runner failed has raised above
@@ -594,16 +588,6 @@ class _Call:
             rows[gpu] = decode.align_hardware(timeline, window, hw.samples[index], hw.source)
         return rows
 
-    def _leaks(self, name: str, out_dir: Path) -> None:
-        """Which secret-looking values the run's files hold: the collector's raw files (deleted)
-        apart from the rest (which may be kept)."""
-        raw = set(capture.raw_files(out_dir))
-        own = [p for p in out_dir.rglob("*") if p.is_file() and p not in raw]
-        self.leaks[name] = (
-            runner.leaked(sorted(raw), os.environ),
-            runner.leaked(own, os.environ),
-        )
-
     def _keep(self, log: Path, name: str) -> None:
         if log.exists():
             (self.logs / name).write_text("\n".join(_tail(log, LOG_LINES)) + "\n")
@@ -669,7 +653,6 @@ class _Call:
                 "overhead and the original's drift compare different physical GPUs; "
                 "env.gpus_by_run lists the GPUs of each run, in the order of their GPU labels"
             )
-        self.notices += _leak_notices(self.leaks)
         return {
             "schema": 1,
             "code": int(code),
@@ -737,31 +720,6 @@ def _gpus_used(
         by_run[str(number)] = mine
         sets.add(tuple(mine))
     return sorted(cards.values(), key=lambda c: str(c["pci_bus"])), by_run, len(sets) > 1
-
-
-def _leak_notices(leaks: dict[str, tuple[tuple[str, ...], tuple[str, ...]]]) -> list[str]:
-    """One sentence per source, names only (appendix 52). The collector's report is
-    deleted with the working directory; what of a run's own files is kept in the
-    artifacts is masked and reported in feedback.json (`_keep_secrets_out`)."""
-    found = []
-    report = {run: names for run, (names, _) in leaks.items() if names}
-    if report:
-        names = sorted({n for ns in report.values() for n in ns})
-        found.append(
-            f"the collector's report of {', '.join(report)} held the values of {names}: it "
-            "records the environments of the same user's other processes on this machine "
-            "(appendix 52); the reports are deleted and nothing of them is kept. Not finding a "
-            "name does not mean a report held no secret: only the tool's own values are known"
-        )
-    own = {run: names for run, (_, names) in leaks.items() if names}
-    if own:
-        names = sorted({n for ns in own.values() for n in ns})
-        found.append(
-            f"the values of {names} turned up in what the program or wrap wrote itself in "
-            f"{', '.join(own)} (log, results): those files stay in the working directory, "
-            "which is deleted; copies kept here are masked (feedback.json)"
-        )
-    return found
 
 
 def _keep_secrets_out(artifacts: Path, code: ExitCode) -> None:
@@ -915,17 +873,7 @@ def _reused_when(when: str) -> None:
         )
 
 
-def _values(path: Path) -> tuple[tuple[str, ...], int]:
-    """For the watch of a raised run: which secret-looking values a file outside the run's
-    directory holds (names), and how many values were known to look for (0: not checkable)."""
-    unread: list[Path] = []
-    names = runner.leaked([path], os.environ, unread)
-    if unread:
-        raise PermissionError(f"{path} cannot be read")
-    return names, runner.secret_count(os.environ)
-
-
-def _checks_after_run(findings, report, kept, unread) -> dict:
+def _checks_after_run(findings, report, kept) -> dict:
     """env.hardware.checks_after_run: whether a raised run passed its checks, whether the
     directories made beforehand were used as they were, what is left for root to delete, and
     what was only noted (root's entries seen while the run lasted or new after it)."""
@@ -937,7 +885,6 @@ def _checks_after_run(findings, report, kept, unread) -> dict:
         "left_for_root": [n["what"] for n in kept],
         "noted": [n["what"] for n in report.get("notices", [])],
         "sudo_said": report.get("sudo", []),
-        "files_not_searched": list(unread),
     }
 
 

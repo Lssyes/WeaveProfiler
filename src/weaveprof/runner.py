@@ -3,8 +3,8 @@
 Responsible for: copying the source and the input files into a working copy;
 running the `build` commands; starting one run with an allow-listed
 environment, the caller's `wrap` outermost, and a timeout; collecting what
-each tested process reported; looking for secrets in what a run left;
-removing the working directory.
+each tested process reported; masking the values of secret-looking variables
+in what a call keeps; removing the working directory.
 Not responsible for: choosing GPUs, queueing or locking. Those belong to the
 caller and arrive through `wrap` and `env` (Spec 5.3). What a run measures
 is decided by the plan it is given (pipeline).
@@ -60,7 +60,6 @@ PLAN_VARIABLE = "WEAVEPROF_RUNONCE"  # the helper reads its plan from the file t
 SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSW|CREDENTIAL|(?<!X)AUTH|COOKIE", re.IGNORECASE)
 # Between `wrap` and the program: note when the program really starts, and its process.
 _STARTER = 'echo "$$" > "$0"; exec "$@"'
-_CHUNK = 64 << 20  # bytes of a file searched at a time
 _GRACE_S = 10  # after SIGTERM, how long the command and the program get to end
 
 
@@ -205,9 +204,6 @@ def run(
     ended = time.time()
     start = started.stat().st_mtime if started.exists() else None
     results = sorted(out_dir.glob("process-*/result.json"))
-    files = [p for p in out_dir.rglob("*") if p.is_file()]
-    unread: list[Path] = []
-    found = leaked(files, os.environ, unread)
     return RunOutcome(
         exit_code=None if timed_out else exit_code,
         started=start is not None,
@@ -216,8 +212,6 @@ def run(
         ran_s=round(ended - start, 3) if start else 0.0,
         processes=tuple(json.loads(path.read_text()) for path in results),
         log=log,
-        leaked=found,
-        unread=tuple(str(p) for p in unread),
     )
 
 
@@ -228,54 +222,15 @@ def clean(work_dir: Path) -> None:
     shutil.rmtree(work_dir)
 
 
-def leaked(
-    files: list[Path],
-    environ: os._Environ | dict[str, str],
-    skipped: list[Path] | None = None,
-) -> tuple[str, ...]:
-    """Names (never values) of the engine's secret-looking environment
-    variables whose values turn up in any of these files.
-
-    Every file is searched whatever its size, a piece at a time, except the
-    saved outputs and records (`*.bin`): raw numbers, and the largest files.
-    A file this user cannot read (a raised collector's, 0600) is passed by and,
-    when `skipped` is given, put in it: not searched is not "holds nothing".
-    """
-    secrets = _secrets(environ)
-    found: set[str] = set()
-    overlap = max((len(form) for forms in secrets.values() for form in forms), default=0)
-    for path in files:
-        if not secrets or path.suffix == ".bin":
-            continue
-        try:
-            f = path.open("rb")
-        except OSError:
-            if skipped is not None:
-                skipped.append(path)
-            continue
-        with f:
-            tail = b""
-            while piece := f.read(_CHUNK):
-                data = tail + piece  # a value across two pieces is found too
-                found |= {n for n, forms in secrets.items() if any(f in data for f in forms)}
-                tail = data[-overlap:]
-    return tuple(sorted(found))
-
-
-def secret_count(environ: os._Environ | dict[str, str]) -> int:
-    """How many values `leaked` knows to look for: 0 means a search finds nothing because
-    there is nothing to look for, not because nothing is there (review 24)."""
-    return len(_secrets(environ))
-
-
 def mask(files: list[Path], environ: os._Environ | dict[str, str]) -> dict[Path, tuple[str, ...]]:
     """In these files, replace each value of the engine's secret-looking environment
     variables with `[NAME removed]`; per file changed, the names (never the values).
 
     For the small files a call keeps (log tails, summary, feedback, the diff, the
-    inputs): each is read whole. Saved outputs and records (`*.bin`) are not read, as
-    in `leaked`. A value is looked for as it is and as JSON escapes it (a value with a
-    quote, a backslash or a non-ASCII letter is written differently in summary.json).
+    inputs): each is read whole. Saved outputs and records (`*.bin`) are not read: raw
+    numbers, and the largest files. A value is looked for as it is and as JSON escapes
+    it (a value with a quote, a backslash or a non-ASCII letter is written differently
+    in summary.json).
     A file with a NUL byte is binary, whatever its name: editing it would break it, so
     one that holds a value is deleted (the caller sees it gone), not edited.
     """

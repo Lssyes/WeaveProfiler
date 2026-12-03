@@ -10,7 +10,6 @@ adding one module that implements Vendor.
 """
 
 import os
-import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Protocol
@@ -94,9 +93,8 @@ class Vendor(Protocol):
     raised_temp: str
     raised_precreated: tuple[str, ...]
     # The tree the collector shares between all its runs on a machine (watched while a raised
-    # run lasts); names of what it makes (base names: the files searched for values then).
+    # run lasts).
     raised_shared_tree: str
-    raised_family: re.Pattern
     # The variable by which the collector tells its injection where its temporary files are.
     agent_temp_variable: str
 
