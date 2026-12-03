@@ -23,13 +23,16 @@ raw directory) and becomes the collector, which runs the program.
 If hardware data was asked for and cannot be collected, that is an error.
 There is no silent downgrade and no synthetic curve.
 
-With `sudo` (review 24), after the raised run: what the collector printed must
-say it wrote only in the run's directory, nothing new of root's may be under
-/tmp or /var/tmp, and the run's raw directory must be removable by the caller
+With `sudo` (review 24), after the raised run: its root processes must have
+ended, what the collector printed must say it wrote its report in the run's
+directory, and the run's raw directory must be removable by the caller
 (`after_raised`, `remove_raw`). If any of that fails, the run's results are not
 used and the sudo mode is turned off on this machine (`turn_sudo_off`): the one
 thing remembered between calls, in the caller's own 0700 cache directory, until
-a person deletes it.
+a person deletes it. Where a report or a temporary file might hold values of the
+job's environment is noted, never judged (user's decisions 39 and 42): root's new
+entries under the shared temporary directories, the values found in them, the
+kernel's protections of such directories.
 """
 
 import json
@@ -315,63 +318,38 @@ def profiled_windows(data: CaptureData, mangled: str, pid: int) -> list[tuple[in
     return [(int(s), int(e)) for s, e in zip(mine["start"], mine["end"], strict=True)]
 
 
-def available(
-    platform: Platform, mode: HardwareMode, full_sudo: bool = False, protected: dict | None = None
-) -> tuple[bool, str]:
+def available(platform: Platform, mode: HardwareMode, full_sudo: bool = False) -> tuple[bool, str]:
     """Whether `mode` works on this machine right now, and if not, why (UI 3.4). The sudo
-    mode is not where `sudo_ready` says no, nor where the kernel's protections of links and
-    files in world-writable sticky directories are not both known to be on. For the sudo
-    mode `protected` (`protected_status`, read by the caller, last) must be given: this never
-    starts sudo itself (review 24, fifth recheck)."""
-    if mode == HardwareMode.SUDO:
-        if protected is None:
-            raise ValueError(
-                "available(sudo) needs the protections already read (protected_status): "
-                "it never starts sudo itself"
-            )
-        ready, why = sudo_ready(platform, full_sudo)
-        if not ready:
-            return False, why
-        values = {k: protected.get(k) for k in PROTECTED_KEYS}
-        if not all((v or 0) >= 1 for v in values.values()):
-            if any(v is None for v in values.values()):
-                why = (
-                    f"fs.protected_symlinks and fs.protected_regular are root's 0600, a normal "
-                    f"user cannot read them, and they could not be read with sudo either "
-                    f"({protected.get('why')})"
-                )
-            else:
-                why = f"the kernel's protections are not both on here ({values})"
-            return False, (
-                f"{why}: a raised collector makes files in /tmp and /dev/shm, which others "
-                "could then redirect or take first; the sudo mode is not offered (review 24)"
-            )
-        return True, why
-    return vendor_of(platform).available(mode, platform, full_sudo)
-
-
-def sudo_ready(platform: Platform, full_sudo: bool) -> tuple[bool, str]:
-    """All the sudo mode needs that is known without sudo: no off mark here (`sudo_off`), and
-    the vendor's own conditions (sudo on PATH, full sudo, the collector out of reach). Runs
-    no sudo: checked before the protections are read (with sudo, when they must be)."""
-    if (off := sudo_off()) is not None:
+    mode is not where its off mark is (`sudo_off`). Never starts sudo itself."""
+    if mode == HardwareMode.SUDO and (off := sudo_off()) is not None:
         return False, sudo_off_text(off)
-    return vendor_of(platform).available(HardwareMode.SUDO, platform, full_sudo)
-
-
-PROTECTED_KEYS = ("protected_symlinks", "protected_regular")
+    return vendor_of(platform).available(mode, platform, full_sudo)
 
 
 def protected_status(platform: Platform, full_sudo: bool = False) -> dict:
     """The two values and how they were read: from /proc/sys/fs as the caller where it can
     (no sudo); where it cannot (root's 0600) and the caller has full sudo, once with the
-    description's sysctl under sudo (read only: `protected_by_sudo`)."""
+    description's sysctl under sudo (read only: `protected_by_sudo`). A value not read is
+    None (unknown), with `why`. Recorded, never judged (`protected_notice`)."""
     found = fs_protected()
     if all(v is not None for v in found.values()):
         return found | {"read_by": "/proc/sys/fs"}
     if not full_sudo:
         return found | {"read_by": None, "why": "root's 0600: a normal user cannot read them"}
     return vendor_of(platform).protected_by_sudo(platform, full_sudo)
+
+
+def protected_notice(protected: Mapping[str, Any]) -> str | None:
+    """What to say when the two are not both known to be on (None when they are): the sudo
+    mode is offered all the same (user's decisions 39 and 42)."""
+    values = {Path(p).name: protected.get(Path(p).name) for p in PROTECTED}
+    if all((v or 0) >= 1 for v in values.values()):
+        return None
+    said = ", ".join(f"fs.{k} is {'unknown' if v is None else v}" for k, v in values.items())
+    return (
+        f"{said}: root's collector makes files in /tmp and /dev/shm while it collects, which "
+        "another user of this machine could take first or redirect; noted, not judged"
+    )
 
 
 # Read before sudo (review 24, second and fourth rechecks): root makes files in /tmp and
@@ -461,15 +439,8 @@ def new_root_entries(before: dict[str, tuple], after: dict[str, tuple]) -> list[
             except OSError:
                 facts = {}
             kind = "directory" if is_dir else "file"
-            found.append(
-                {
-                    "what": f"{path}: root's {kind}, {'new' if new else 'changed'} since the run "
-                    "started",
-                    "path": path,
-                    "root_must_remove": True,
-                }
-                | facts
-            )
+            what = f"{path}: root's {kind}, {'new' if new else 'changed'} since the run started"
+            found.append({"what": what, "path": path} | facts)
     return found
 
 
@@ -616,17 +587,19 @@ def after_raised(
     """The checks after a run with a raised collector (review 24 and its rechecks), once its
     root processes have ended. Findings (a failure) and notices (said, not judged):
 
-    - the run's raw directory and the collector's temporary directory in it are still the
-      caller's own directories, not links; whether the directories made in it beforehand
-      are still the caller's is noted;
-    - when the collector was started (launch.json): what it printed says it wrote only in
-      the raw directory; the temporary directory it gave its injection (noted by the
-      program's first step, ENTER_FILE) is the run's own; sudo's own lines are kept;
-    - root's entries new since `before` (taken before the run, `skip` left out) and those
-      `watched` while the run lasted (`RaisedWatch.seen`): in the collector's shared tree, or
-      of its family of names, a finding, but for the vendor's transient ones, which must be
-      root's regular files neither group nor others may write, holding no secret's value,
-      and gone now. Root's other new entries (a machine's own services) are notices."""
+    - findings: the run's raw directory or the collector's temporary directory in it is
+      not the caller's own directory any more (a link, another owner's); when the collector
+      was started (launch.json), what it printed does not say it wrote its report in the
+      raw directory (`raised_output`);
+    - notices (user's decisions 39 and 42: where values of the job's environment might be
+      is said, never a reason to stop): the temporary directory the collector gave its
+      injection (noted by the program's first step, ENTER_FILE) when it is not the run's
+      own; root's entries `watched` while the run lasted (`RaisedWatch.seen`), with the
+      names of the values found in them; root's other entries new since `before` (taken
+      before the run, `skip` left out).
+
+    Whether the directories made beforehand are still the caller's, and sudo's own lines,
+    are kept too."""
     raw_dir = out_dir / RAW_DIR
     vendor = vendor_of(platform)
     temp = raw_dir / vendor.raised_temp
@@ -659,57 +632,29 @@ def after_raised(
         found += vendor.raised_output(text, raw_dir, outputs[0] if outputs else "")
         sudo_lines = [ln.strip() for ln in text.splitlines() if ln.strip().startswith("sudo:")]
         entered = raw_dir / ENTER_FILE
-        if not entered.is_file():
-            what = f"the program's first step left no {ENTER_FILE}: where the collector told "
-            found.append({"what": what + "its injection to keep temporary files is not known"})
-        else:
-            agent = json.loads(entered.read_text()).get(vendor.agent_temp_variable)
-            if not agent or not _under(os.path.normpath(agent), str(temp)):
-                what = f"the collector told its injection to keep temporary files in {agent!r}"
-                found.append({"what": what + f", not in the run's {temp}"})
-    family, shared = vendor.raised_family, vendor.raised_shared_tree
-    shared_real = os.path.realpath(shared)
-
-    def ours(path: str) -> bool:
-        in_tree = _under(path, shared) or _under(path, shared_real)  # as given, or resolved
-        return bool(family.search(os.path.basename(path))) or in_tree
-
-    for f in new_root_entries(before, root_entries(skip)):
-        if "path" not in f or ours(f["path"]):
-            found.append(f)
-        else:
-            notes.append(f | {"what": f["what"] + " (not a name of the collector's: not judged)"})
-    transient: list[dict] = []
-    known = {f.get("path") for f in found}
-    for path, record in sorted((watched or {}).items()):
-        listed = any(t.fullmatch(path) for t in vendor.raised_transient)
-        if not ours(path):
-            what = f"{path}: root's {record['kind']}, seen while the run lasted, at "
-            what += f"{record['first_seen_s']} s (not a name of the collector's: not judged)"
-            notes.append(record | {"what": what})
-        elif listed:
-            transient.append(record)
-            wrong = []
-            if not record.get("regular"):
-                wrong.append("not a regular file")
-            if int(record.get("mode", "0"), 8) & 0o022:
-                wrong.append("group or others may write it")
-            if record.get("values_held"):
-                wrong.append(f"it held the values of {record['values_held']}")
-            if "values_held" not in record:
-                wrong.append(f"it could not be searched ({record.get('values', 'not read')})")
-            if os.path.lexists(path):
-                wrong.append("it is still there after the run's root processes ended")
-            if wrong:
-                what = f"{path}: root's, which the collector may leave while it collects, but "
-                found.append(record | {"what": what + "; ".join(wrong), "root_must_remove": True})
-        elif path not in known:
-            what = f"{path}: root's {record['kind']}, the collector's, seen while the run lasted"
-            found.append(record | {"what": what, "root_must_remove": os.path.lexists(path)})
+        agent = (
+            json.loads(entered.read_text()).get(vendor.agent_temp_variable)
+            if entered.is_file()
+            else None
+        )
+        if not agent or not _under(os.path.normpath(agent), str(temp)):
+            where = repr(agent) if agent else f"a place not known (no {ENTER_FILE})"
+            what = f"the collector told its injection to keep temporary files in {where}"
+            notes.append({"what": what + f", not in the run's {temp}"})
+    watched = watched or {}
+    for path, record in sorted(watched.items()):
+        what = f"{path}: root's {record['kind']}, mode {record.get('mode')}, seen while the run "
+        what += f"lasted, at {record['first_seen_s']} s"
+        what += ", still there" if os.path.lexists(path) else ", gone now"
+        if record.get("values_held"):
+            what += f"; it held the values of {record['values_held']}"
+        notes.append(record | {"what": what})
+    notes += [
+        f for f in new_root_entries(before, root_entries(skip)) if f.get("path") not in watched
+    ]
     return {
         "findings": found,
         "notices": notes,
-        "transient": transient,
         "precreated_not_kept": not_kept,
         "sudo": sudo_lines,
     }

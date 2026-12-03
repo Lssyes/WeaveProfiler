@@ -93,12 +93,10 @@ class Vendor(Protocol):
     # the directories made in it beforehand, as the caller.
     raised_temp: str
     raised_precreated: tuple[str, ...]
-    # The tree the collector shares between all its runs on a machine; names of what it makes
-    # (base names); the full paths of what it may leave outside its temporary directory while
-    # it collects (accepted under conditions: capture.after_raised).
+    # The tree the collector shares between all its runs on a machine (watched while a raised
+    # run lasts); names of what it makes (base names: the files searched for values then).
     raised_shared_tree: str
     raised_family: re.Pattern
-    raised_transient: tuple[re.Pattern, ...]
     # The variable by which the collector tells its injection where its temporary files are.
     agent_temp_variable: str
 
