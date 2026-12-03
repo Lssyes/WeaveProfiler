@@ -402,6 +402,14 @@ def align_hardware(
         return None, block
     t = samples["time"] - start
     inside = (t >= 0) & (t <= span)
+    if not inside.any():  # PR 14c, S3: one of four GPUs had none in its window
+        where = f"from {int(t.min())} to {int(t.max())} ns" if len(t) else "nowhere (no sample)"
+        block["why"] = (
+            f"no sample of this GPU falls in the kernel's window (0 to {span} ns): its "
+            f"{len(t)} samples lie {where} from the kernel's start"
+        )
+        block["samples_in_window"] = 0
+        return None, block
     aligned = samples[inside].copy()
     aligned["time"] = t[inside]
     block.update(available=True, samples_in_window=int(inside.sum()))

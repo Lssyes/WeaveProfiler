@@ -628,6 +628,21 @@ def test_a_kernel_whose_duration_disagrees_with_the_records_gets_no_curves():
     assert decode.align_hardware(t, (0, last), None, "s")[1]["why"].startswith("no hardware")
 
 
+def test_a_gpu_with_no_sample_in_the_kernels_window_has_no_curves_and_says_where_they_are():
+    """PR 14c, S3 on H20: GPU 4 of 1, 3, 4, 5 had samples, none inside the kernel; it was
+    said to be available with no curves."""
+    t = decode.timeline_of(two_warps(), 2, PLAN)
+    last = int(t.warps["end"].max())
+    samples = np.zeros(3, HW)
+    samples["time"] = [last + 10, last + 20, last + 30]
+    aligned, block = decode.align_hardware(t, (0, last), samples, "s")
+    assert aligned is None and not block["available"] and block["samples_in_window"] == 0
+    assert "no sample of this GPU" in block["why"]
+    assert f"from {last + 10} to {last + 30}" in block["why"]
+    empty = decode.align_hardware(t, (0, last), np.zeros(0, HW), "s")[1]
+    assert not empty["available"] and "no sample)" in empty["why"]
+
+
 def test_a_regions_curves_are_weighted_by_how_many_of_its_warps_are_in_it():
     """Two warps run the region: one over [0, 10), one over [5, 15). A sample at t has
     weight 1/2 when one of them is inside, 1 when both are, 0 when none. With the
