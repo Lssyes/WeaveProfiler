@@ -57,6 +57,10 @@ SUDO_PRECREATED = ("nvidia", "nvidia/nsight_systems", "nvidia/nsight_systems/tel
 # its own TMPDIR does not touch it (V1); it is watched while a raised run lasts, and root's new
 # entries there are noted.
 SHARED_TREE = "/tmp/nvidia"
+# sudo by its absolute path, never through PATH: the launcher runs inside the run, with run.json's
+# PATH, and gcc-toolset's PATH holds a bash `sudo` that empties every argument with a quote and
+# runs `env ... scl enable ...` as root (S3 of PR 14c on H20). Must be root's and setuid.
+SUDO = "/usr/bin/sudo"
 # The sudo mode needs the caller to have full password-free sudo (review 24): only there is
 # root writing temporary files into a directory the caller (the program) may write no
 # step up. Elsewhere it is not offered.
@@ -123,7 +127,7 @@ class Nvidia:
                 # On sudo's command line, not --preserve-env: sudo is setuid, and the dynamic
                 # loader drops TMPDIR from its environment before sudo sees it (review 24).
                 # A rule for ALL implies SETENV, which the sudo mode requires (full sudo).
-                command = ["sudo", "-n", f"TMPDIR={temp}", nsys, "profile", f"--run-as={_user()}"]
+                command = [SUDO, "-n", f"TMPDIR={temp}", nsys, "profile", f"--run-as={_user()}"]
             command += [
                 f"--gpu-metrics-devices={','.join(str(index) for index, _ in devices)}",
                 f"--gpu-metrics-set={platform.metric_set}",
@@ -214,8 +218,8 @@ class Nvidia:
         self, mode: HardwareMode, platform: Platform, full_sudo: bool = False
     ) -> tuple[bool, str]:
         if mode == HardwareMode.SUDO:
-            if not shutil.which("sudo"):
-                return False, "sudo is not on PATH"
+            if why := _no_sudo():
+                return False, why
             if not full_sudo:
                 return False, NEEDS_FULL_SUDO
             try:
@@ -449,7 +453,7 @@ def protected_by_sudo(platform: Platform, full_sudo: bool) -> dict[str, Any]:
         real, not_root, waived = _trusted_reader(Path(platform.sudo_sysctl))
     except (PermissionError, FileNotFoundError) as error:
         return found | {"read_by": None, "why": str(error)}
-    command = ["sudo", "-n", real, "-n", *PROTECTED_NAMES]
+    command = [SUDO, "-n", real, "-n", *PROTECTED_NAMES]
     assert not any("=" in a for a in command[3:])  # read only
     code, out, err = _sudo_sysctl(command)
     values = out.split()
@@ -488,7 +492,7 @@ def _full_sudo() -> bool:
     `sudo -n -l` (listing mode, runs nothing as root), read in memory for a rule whose
     command is ALL, tagged NOPASSWD, run as root or ALL. Its text is not kept, printed or
     returned: only the answer. A non-zero exit, or nothing that reads so: False."""
-    if not shutil.which("sudo"):
+    if _no_sudo():
         return False
     code, listing = _sudo_listing()
     return code == 0 and _grants_everything(listing)
@@ -496,8 +500,19 @@ def _full_sudo() -> bool:
 
 def _sudo_listing() -> tuple[int, str]:
     """`sudo -n -l`: the caller's rules, listed; nothing is run as root."""
-    asked = subprocess.run(["sudo", "-n", "-l"], capture_output=True, text=True)
+    asked = subprocess.run([SUDO, "-n", "-l"], capture_output=True, text=True)
     return asked.returncode, asked.stdout
+
+
+def _no_sudo() -> str | None:
+    """Why SUDO is not the system's sudo (not there, not root's, not setuid), or None."""
+    try:
+        st = os.stat(SUDO)
+    except OSError:
+        return f"{SUDO} is not there"
+    if st.st_uid != 0 or not st.st_mode & stat.S_ISUID:
+        return f"{SUDO} is not root's setuid sudo (uid {st.st_uid}, mode {oct(st.st_mode)[-4:]})"
+    return None
 
 
 _RULE = re.compile(r"^\s*\((?P<runas>[^)]*)\)\s*(?P<rest>.*)$")
@@ -767,31 +782,43 @@ def _uuid(text: str) -> str:
 def _hardware(
     database: Path, platform: Platform, devices: Sequence[tuple[int, str]]
 ) -> HardwareData | None:
-    """The GPU metrics of the export, as the device description's curves. One collector
-    source (typeId) per device, in the order of the devices asked for."""
+    """The GPU metrics of the export, as the device description's curves. A device's source
+    (typeId) is one that holds every metric of a curve; its low byte is the device's index
+    (H20, PR 14c: 4 devices gave typeIds ...01, ...03, ...04, ...05 with 30 metrics each,
+    and ...101 ... ...105 with one metric, none of a curve). One device: its one such source."""
     with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as db:
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not {"GPU_METRICS", "TARGET_INFO_GPU_METRICS"} <= tables:
             return None
-        names = dict(
-            db.execute("SELECT DISTINCT metricId, metricName FROM TARGET_INFO_GPU_METRICS")
-        )
+        listed = db.execute(
+            "SELECT DISTINCT typeId, metricId, metricName FROM TARGET_INFO_GPU_METRICS"
+        ).fetchall()
         rows = db.execute(
             "SELECT typeId, timestamp, metricId, value FROM GPU_METRICS ORDER BY typeId, timestamp"
         ).fetchall()
     data = np.array(rows, dtype=float).reshape(-1, 4)
-    sources = sorted(set(data[:, 0].astype(np.int64).tolist()))
-    if len(sources) != len(devices):
-        raise ValueError(
-            f"the GPU metrics have {len(sources)} devices, {len(devices)} were asked for"
-        )
-    ids = {name: metric for metric, name in names.items()}
+    held: dict[int, set[str]] = {}
+    for type_id, _, name in listed:
+        held.setdefault(int(type_id), set()).add(name)
+    sources = sorted(
+        t for t, names in held.items() if any(set(c.metrics) <= names for c in platform.curves)
+    )
+    if len(devices) == 1 and len(sources) == 1:
+        by_device = {devices[0][0]: sources[0]}
+    else:
+        by_device = {t & 0xFF: t for t in sources}
+        if len(by_device) != len(sources) or set(by_device) != {i for i, _ in devices}:
+            raise ValueError(
+                f"the GPU metrics' sources {[hex(t) for t in sources]} are not one per device "
+                f"asked for, {[i for i, _ in devices]}"
+            )
+    ids = {name: int(metric) for _, metric, name in listed}
     have = {c.name for c in platform.curves if all(m in ids for m in c.metrics)}
     missing = tuple(c.name for c in platform.curves if c.name not in have)
     dtype = np.dtype([("time", "<i8")] + [(c.name, "<f8") for c in platform.curves])
     samples = {}
-    for source, (index, _) in zip(sources, devices, strict=True):
-        mine = data[data[:, 0] == source]
+    for index, _ in devices:
+        mine = data[data[:, 0] == by_device[index]]
         times = np.unique(mine[:, 1].astype(np.int64))
         table = np.zeros(len(times), dtype)
         table["time"] = times

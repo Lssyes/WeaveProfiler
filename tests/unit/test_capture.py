@@ -19,6 +19,7 @@ from weaveprof.formats.run import RunSpec
 from weaveprof.formats.vocab import HardwareMode
 from weaveprof.model import RunPlan
 from weaveprof.platforms import load
+from weaveprof.platforms import nvidia as nvidia_module
 from weaveprof.platforms.nvidia import Nvidia
 
 H20 = load("h20")
@@ -175,6 +176,8 @@ def tools(tmp_path, monkeypatch):
         (bin_dir / name).write_text(text)
         (bin_dir / name).chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(nvidia_module, "SUDO", str(bin_dir / "sudo"))
+    monkeypatch.setattr(nvidia_module, "_no_sudo", lambda: None)  # the fake is not root's
     return bin_dir
 
 
@@ -194,7 +197,7 @@ def test_with_sudo_only_nsys_is_raised_and_it_runs_the_program_as_the_caller(tmp
     # the caller's inside the raw directory; never --preserve-env.
     temp = tmp_path / "tmp"
     assert raised[:6] == [
-        "sudo",
+        nvidia.SUDO,
         "-n",
         f"TMPDIR={temp}",
         "/opt/nsys/bin/nsys",
@@ -212,6 +215,33 @@ def test_with_sudo_only_nsys_is_raised_and_it_runs_the_program_as_the_caller(tmp
     assert direct[:2] == ["/usr/local/bin/nsys", "profile"] and "sudo" not in direct
     timed = Nvidia().collector_command(HardwareMode.SUDO, True, {}, tmp_path / "t", H20, devices)
     assert "sudo" not in timed and not [a for a in timed if "gpu-metrics" in a]
+
+
+def test_sudo_is_the_systems_by_its_path_whatever_the_runs_path_says(tmp_path, monkeypatch):
+    """PR 14c, S3 on H20: run.json's PATH put gcc-toolset's bash `sudo` first; found through
+    PATH, it emptied the arguments with quotes and ran `env ... scl` as root. The engine's
+    sudo is /usr/bin/sudo, root's and setuid, or the sudo mode is not offered."""
+    from tests.conftest import REAL_SUDO
+    from weaveprof.platforms import nvidia
+
+    assert REAL_SUDO == "/usr/bin/sudo"
+    wrapper = tmp_path / "gcc-toolset" / "sudo"
+    wrapper.parent.mkdir()
+    wrapper.write_text("#!/bin/bash\nexit 0\n")
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{wrapper.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(nvidia, "_trusted_nsys", lambda p, full=False: ("/opt/nsys", [], [], full))
+    monkeypatch.setattr(nvidia, "_user", lambda: "me")
+    monkeypatch.setattr(nvidia, "_nsys", lambda: "/usr/local/bin/nsys")
+    devices = [(1, "u")]
+    command = Nvidia().collector_command(HardwareMode.SUDO, False, {}, tmp_path, H20, devices, True)
+    assert command[0] == nvidia.SUDO and os.path.isabs(command[0])
+    monkeypatch.setattr(nvidia, "SUDO", str(wrapper))  # the caller's own file, not setuid
+    assert "is not root's setuid sudo" in nvidia._no_sudo()
+    assert Nvidia().available(HardwareMode.SUDO, H20, True)[0] is False
+    assert nvidia._full_sudo() is False
+    monkeypatch.setattr(nvidia, "SUDO", str(tmp_path / "none"))
+    assert "is not there" in nvidia._no_sudo()
 
 
 def test_the_devices_to_sample_are_the_ones_the_lock_gave(tools):
@@ -420,6 +450,9 @@ def test_with_sudo_the_program_gets_its_own_environment_back_from_a_private_file
     assert launched["mode"] == "sudo" and launched["hardware_devices"] == [[1, "GPU-bbbb0000-2222"]]
 
 
+GPU4, GPU6 = 0x1000100000004, 0x1000100000006  # nsys's typeIds: the low byte is the GPU
+
+
 def test_gpu_metrics_are_read_as_the_descriptions_curves(tmp_path):
     """Per device: the samples' times and each curve, its metrics summed and scaled (H20:
     Tensor Active x 4); curves whose metrics the collection lacked are NaN and listed."""
@@ -442,18 +475,21 @@ def test_gpu_metrics_are_read_as_the_descriptions_curves(tmp_path):
         ]
         db.executemany(
             "INSERT INTO TARGET_INFO_GPU_METRICS VALUES (?, ?, ?)",
-            [(t, i, n) for t in (7, 9) for i, n in enumerate(names)],
+            [(t, i, n) for t in (GPU4, GPU6) for i, n in enumerate(names)]
+            + [(t + 0x100, 99, "One Other Metric") for t in (GPU4, GPU6)],  # as on H20 (14c)
         )
         rows = [
-            (1000 + 5 * k, t, i, 10.0 + i + k + (100 if t == 9 else 0))
-            for t in (7, 9)
+            (1000 + 5 * k, t, i, 10.0 + i + k + (100 if t == GPU6 else 0))
+            for t in (GPU6, GPU4)  # not in the order of the devices
             for k in range(3)
             for i in range(4)
-        ]
+        ] + [(1000, GPU4 + 0x100, 99, 1.0), (1000, GPU6 + 0x100, 99, 1.0)]
         db.executemany("INSERT INTO GPU_METRICS VALUES (?, ?, ?, ?)", rows)
     launched = json.loads((raw / capture.LAUNCH_FILE).read_text())
     launched["hardware_devices"] = [[4, "GPU-aaaa0000-1111"], [6, "GPU-bbbb0000-2222"]]
     (raw / capture.LAUNCH_FILE).write_text(json.dumps(launched))
+    with pytest.raises(ValueError, match="not one per device"):  # GPU 7 has no source
+        nvidia_module._hardware(raw / "collect.sqlite", H20, [(4, "a"), (7, "b")])
     data = capture.read(H20, tmp_path)
     hw = data.hardware
     assert hw.frequency_hz == 200000 and set(hw.samples) == {4, 6}
@@ -674,7 +710,8 @@ def test_full_sudo_asks_one_listing_and_keeps_only_the_answer(tmp_path, monkeypa
 
     bin_dir = tmp_path / "b"
     bin_dir.mkdir()
-    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(nvidia, "SUDO", str(bin_dir / "sudo"))
+    monkeypatch.setattr(nvidia, "_no_sudo", lambda: None)  # the fake is not root's
     monkeypatch.setattr(nvidia, "_sudo_listing", REAL_SUDO_LISTING)
     for code, full in ((0, True), (1, False)):
         (bin_dir / "sudo").write_text(
@@ -997,7 +1034,8 @@ def test_the_protections_are_read_with_sudo_only_where_the_caller_cannot(tmp_pat
     described = H20.model_copy(update={"sudo_sysctl": str(sysctl_file)})
     found = capture.protected_status(described, True)
     real = str(sysctl_file.resolve())
-    assert asked == [["sudo", "-n", real, "-n", "fs.protected_symlinks", "fs.protected_regular"]]
+    sudo = nvidia_module.SUDO
+    assert asked == [[sudo, "-n", real, "-n", "fs.protected_symlinks", "fs.protected_regular"]]
     assert (found["protected_symlinks"], found["protected_regular"]) == (1, 2)
     assert found["read_by"] == f"sudo -n {real} -n"
     assert found["sysctl_path_checks_not_enforced"]  # the test's own file: recorded, said
