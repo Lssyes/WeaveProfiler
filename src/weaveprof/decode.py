@@ -403,12 +403,20 @@ def align_hardware(
     t = samples["time"] - start
     inside = (t >= 0) & (t <= span)
     if not inside.any():  # PR 14c, S3: one of four GPUs had none in its window
-        where = f"from {int(t.min())} to {int(t.max())} ns" if len(t) else "nowhere (no sample)"
+        if len(t) and t.min() < 0 < t.max():  # on both sides: the sampling stopped in between
+            where = (
+                f"samples lie both before and after it ({int(t.min())} to {int(t.max())} ns from "
+                "the kernel's start): the sampling had a gap over this stretch"
+            )
+        elif len(t):
+            where = f"its {len(t)} samples lie from {int(t.min())} to {int(t.max())} ns from it"
+        else:
+            where = "this GPU has no sample at all"
         block["why"] = (
-            f"no sample of this GPU falls in the kernel's window (0 to {span} ns): its "
-            f"{len(t)} samples lie {where} from the kernel's start"
+            f"not collected: no sample falls in the kernel's window (0 to {span} ns): {where}"
         )
         block["samples_in_window"] = 0
+        block["not_collected"] = True  # as a GPU with no metrics at all: code 2 (review 27)
         return None, block
     aligned = samples[inside].copy()
     aligned["time"] = t[inside]

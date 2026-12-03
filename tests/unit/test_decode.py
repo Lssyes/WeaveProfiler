@@ -637,10 +637,23 @@ def test_a_gpu_with_no_sample_in_the_kernels_window_has_no_curves_and_says_where
     samples["time"] = [last + 10, last + 20, last + 30]
     aligned, block = decode.align_hardware(t, (0, last), samples, "s")
     assert aligned is None and not block["available"] and block["samples_in_window"] == 0
-    assert "no sample of this GPU" in block["why"]
+    assert "no sample falls in the kernel's window" in block["why"]
     assert f"from {last + 10} to {last + 30}" in block["why"]
+    assert block["not_collected"]  # review 27: the same as a GPU with no metrics, code 2
     empty = decode.align_hardware(t, (0, last), np.zeros(0, HW), "s")[1]
-    assert not empty["available"] and "no sample)" in empty["why"]
+    assert not empty["available"] and "no sample at all" in empty["why"] and empty["not_collected"]
+
+
+def test_samples_on_both_sides_of_the_window_are_said_to_be_a_gap():
+    """Review 27: with samples before AND after the kernel, the reason must not read as one
+    range that contains the window; the sampling stopped over that stretch."""
+    t = decode.timeline_of(two_warps(), 2, PLAN)
+    last = int(t.warps["end"].max())
+    samples = np.zeros(4, HW)
+    samples["time"] = [-500, -100, last + 100, last + 500]
+    aligned, block = decode.align_hardware(t, (0, last), samples, "s")
+    assert aligned is None and block["not_collected"] and block["samples_in_window"] == 0
+    assert "both before and after" in block["why"] and "gap" in block["why"]
 
 
 def test_a_regions_curves_are_weighted_by_how_many_of_its_warps_are_in_it():
