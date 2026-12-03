@@ -148,7 +148,7 @@ def test_each_traced_process_is_matched_to_its_card_by_process_id(tmp_path):
 # --- hardware counters (PR 14): no real sudo, nvidia-smi or GPU here ------------------
 
 FAKE_SMI = """#!/bin/sh
-printf '0, GPU-aaaa0000-1111\\n1, GPU-bbbb0000-2222\\n2, GPU-cccc0000-3333\\n'
+printf '0, GPU-aaaa0000-1111\\n1, GPU-bbbb0000-2222\\n2, GPU-1ccc0000-3333\\n'
 """
 # Stands in for sudo: writes its arguments down and runs them with a cleared environment,
 # as sudo's env_reset does (only PATH kept, HOME root's).
@@ -215,11 +215,14 @@ def test_with_sudo_only_nsys_is_raised_and_it_runs_the_program_as_the_caller(tmp
 
 
 def test_the_devices_to_sample_are_the_ones_the_lock_gave(tools):
-    every = [(0, "GPU-aaaa0000-1111"), (1, "GPU-bbbb0000-2222"), (2, "GPU-cccc0000-3333")]
+    every = [(0, "GPU-aaaa0000-1111"), (1, "GPU-bbbb0000-2222"), (2, "GPU-1ccc0000-3333")]
     nv = Nvidia()
     assert nv.hardware_devices({}) == every
     assert nv.hardware_devices({"CUDA_VISIBLE_DEVICES": "2,0"}) == [every[2], every[0]]
     assert nv.hardware_devices({"CUDA_VISIBLE_DEVICES": "GPU-bbbb0000"}) == [every[1]]
+    # PR 14b's S3: an index is never read as the start of a UUID (GPU 2's starts with 1).
+    assert nv.hardware_devices({"CUDA_VISIBLE_DEVICES": "1,2"}) == [every[1], every[2]]
+    assert nv.hardware_devices({"CUDA_VISIBLE_DEVICES": "GPU-1ccc"}) == [every[2]]
     with pytest.raises(ValueError, match="not one GPU"):
         nv.hardware_devices({"CUDA_VISIBLE_DEVICES": "7"})
 
@@ -470,14 +473,10 @@ def test_the_trace_is_available_when_nsys_is(fake_nsys):
     assert ok and str(fake_nsys) in why
 
 
-def test_a_secret_in_the_collectors_report_is_found_by_name_and_the_report_deleted(
-    tmp_path, fake_nsys, monkeypatch
-):
+def test_the_collectors_report_stays_in_the_run_and_is_deleted(tmp_path, fake_nsys):
     """Review-18: nsys's report holds environments (on H20 even other processes'). The
-    report stays in the run's out_dir, the search for secrets over the raw files names
-    what it holds, and read() deletes it even when reading fails. Nothing of it but
-    kernel facts would go further."""
-    monkeypatch.setenv("WP_CANARY_TOKEN", "FAKE-canary-value-not-a-real-secret")
+    report stays in the run's out_dir and read() deletes it even when reading fails.
+    Nothing of it but kernel facts would go further."""
     source, inputs = tmp_path / "src", tmp_path / "in"
     source.mkdir()
     inputs.mkdir()
@@ -491,14 +490,13 @@ def test_a_secret_in_the_collectors_report_is_found_by_name_and_the_report_delet
     )
     prefix = capture.command_prefix(H20, HardwareMode.OFF, True, out_dir)
     out = runner.run(copy, spec, RunPlan(calls=1), prefix, {}, out_dir)
-    assert out.exit_code == 0 and "WP_CANARY_TOKEN" in out.leaked
-    report = capture.raw_files(out_dir)
+    assert out.exit_code == 0
+    report = sorted(p for p in (out_dir / capture.RAW_DIR).rglob("*") if p.is_file())
     assert re.fullmatch(r"collect-[0-9a-f]{16}\.nsys-rep", report[0].name)
     assert report[1].name == capture.LAUNCH_FILE
-    assert "WP_CANARY_TOKEN" in runner.leaked(report, os.environ)
     with pytest.raises(subprocess.CalledProcessError):
         capture.read(H20, out_dir)
-    assert capture.raw_files(out_dir) == [] and not (out_dir / capture.RAW_DIR).exists()
+    assert not (out_dir / capture.RAW_DIR).exists()
 
 
 def test_capture_data_carries_kernel_facts_only():
@@ -826,8 +824,8 @@ def test_roots_entries_while_the_run_lasted_and_after_it_are_noted_never_judged(
     tmp_path, monkeypatch
 ):
     """14b (user's decisions 39 and 42): root's files and semaphores in /tmp and /dev/shm,
-    whatever their names, modes or the values found in them, and changes in /tmp/nvidia, are
-    said, each once; none is a finding."""
+    whatever their names or modes, and changes in /tmp/nvidia, are said, each once; none is
+    a finding."""
     work = tmp_path / "work"
     out = work / "runs" / "run6"
     (out / capture.RAW_DIR / "tmp").mkdir(parents=True)
@@ -838,10 +836,10 @@ def test_roots_entries_while_the_run_lasted_and_after_it_are_noted_never_judged(
 
     def seen(path, mode="644", **more):
         record = {"path": path, "kind": "file", "regular": True, "uid": 0, "mode": mode}
-        return {path: record | {"first_seen_s": 0.5, "values_held": [], "values_checked": 5} | more}
+        return {path: record | {"first_seen_s": 0.5} | more}
 
     watched = (
-        seen("/tmp/injection_config_0123abcd", "666", values_held=["SOME_API_KEY"])
+        seen("/tmp/injection_config_0123abcd", "666")
         | seen("/dev/shm/sem.NSys-process_waiter-376411-4026544993-2026.1.3")
         | seen("/tmp/nvidia/nsight_systems/anything")
         | seen(str(left))
@@ -851,7 +849,7 @@ def test_roots_entries_while_the_run_lasted_and_after_it_are_noted_never_judged(
     whats = {n["path"]: n["what"] for n in report["notices"]}
     assert len(whats) == len(report["notices"]) == 5  # the one seen twice is said once
     config = whats["/tmp/injection_config_0123abcd"]
-    assert "mode 666" in config and "held the values of ['SOME_API_KEY']" in config
+    assert "mode 666" in config and "values" not in config
     assert "gone now" in config and "still there" in whats[str(left)]
     assert "new since the run started" in whats["/tmp/logtail_check_point"]
 
@@ -881,25 +879,21 @@ def test_what_the_caller_cannot_remove_is_said_when_no_one_else_can_reach_it(tmp
     assert capture.remove_raw(H20, out, work) == ([], []) and not raw.exists()
 
 
-def test_the_watch_notes_roots_new_entries_once_with_their_values_searched(tmp_path):
+def test_the_watch_notes_roots_new_entries_once(tmp_path):
     """Here the test's own uid stands for root, a tree of the test's for /tmp."""
     tree = tmp_path / "t"
     tree.mkdir()
-    watch = capture.RaisedWatch(
-        H20, tmp_path / "work", lambda p: (("A_KEY",), 3), 0.05, os.getuid()
-    )
+    watch = capture.RaisedWatch(H20, tmp_path / "work", 0.05, os.getuid())
     watch.watched = ((str(tree), 1),)
     watch.before = capture.root_entries(tmp_path / "work", watch.watched, os.getuid())
     watch.start()
     (tree / "injection_config_0123abcd").write_text("x")
-    (tree / "logtail_check_point").write_text("y")  # not the collector's: not read
+    (tree / "logtail_check_point").write_text("y")
     time.sleep(0.3)
     assert watch.stop() is None
     record = watch.seen[str(tree.resolve() / "injection_config_0123abcd")]
-    assert record["values_held"] == ["A_KEY"] and record["values_checked"] == 3
     assert record["mode"] and record["regular"] and record["first_seen_s"] >= 0
-    other = watch.seen[str(tree.resolve() / "logtail_check_point")]
-    assert "values_held" not in other and "values" not in other
+    assert str(tree.resolve() / "logtail_check_point") in watch.seen
 
 
 def test_the_wait_is_for_this_runs_processes_only(tmp_path):
@@ -948,20 +942,6 @@ def test_without_the_kernels_protections_the_sudo_mode_is_offered_and_it_is_said
         notice = capture.protected_notice(protected)
         assert said in notice and "noted, not judged" in notice
     assert not (tools / "sudo_args.txt").exists()
-
-
-def test_the_search_for_values_passes_by_what_it_cannot_read(tmp_path):
-    secret = tmp_path / "secret"
-    secret.write_text("x")
-    secret.chmod(0)
-    skipped: list[Path] = []
-    try:
-        assert runner.leaked([secret], {"A_TOKEN": "a-long-value-1"}, skipped) == ()
-        assert skipped == [secret] or os.getuid() == 0
-    finally:
-        secret.chmod(0o600)
-    assert runner.secret_count({"A_TOKEN": "a-long-value-1", "PLAIN": "x" * 20}) == 1
-    assert runner.secret_count({}) == 0
 
 
 def test_a_failed_raised_run_turns_the_sudo_mode_off_until_a_person_deletes_the_mark(tools):

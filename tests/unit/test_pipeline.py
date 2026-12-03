@@ -382,17 +382,6 @@ def test_a_figure_that_cannot_be_drawn_leaves_the_summary(call, monkeypatch):
     assert any("figure could not be drawn" in n for n in notices)
 
 
-def test_the_leak_notices_say_where_once_for_all_runs():
-    """Review 21 §3: one sentence for the reports, with the reason; another for the
-    program's own files; names only."""
-    leaks = {"run1-orig": (("A_KEY", "B_TOKEN"), ()), "run3-inst": (("A_KEY",), ("A_KEY",))}
-    report, own = pipeline._leak_notices(leaks)
-    assert "run1-orig, run3-inst" in report and "['A_KEY', 'B_TOKEN']" in report
-    assert "other processes" in report and "deleted" in report
-    assert "run3-inst" in own and "run1-orig" not in own and "masked" in own
-    assert pipeline._leak_notices({}) == []
-
-
 def _sudo_available(monkeypatch):
     """The sudo mode as available here (no trace for the timed runs), through the engine's
     own `capture.available`, so that the off mark counts."""
@@ -504,7 +493,7 @@ def test_a_raised_run_that_passes_says_what_it_checked(call, monkeypatch):
     Path(pipeline.capture.PROTECTED[1]).write_text("0\n")
     config = "/tmp/injection_config_0123abcd"
     record = {"path": config, "kind": "file", "regular": True, "uid": 0, "mode": "666"}
-    record |= {"first_seen_s": 0.5, "values_held": ["SOME_API_KEY"], "values_checked": 5}
+    record |= {"first_seen_s": 0.5}
     service = {"path": "/tmp/logtail_check_point", "kind": "file", "regular": True, "uid": 0}
     service |= {"mode": "644", "first_seen_s": 1.0}
     monkeypatch.setattr(_Watch, "seen", {config: record, service["path"]: service})
@@ -512,7 +501,7 @@ def test_a_raised_run_that_passes_says_what_it_checked(call, monkeypatch):
     summary = json.loads((out / "summary.json").read_text())
     checks = summary["env"]["hardware"]["checks_after_run"]
     assert checks["passed"] and checks["findings"] == [] and len(checks["noted"]) == 3
-    assert "held the values of ['SOME_API_KEY']" in checks["noted"][0]
+    assert config in checks["noted"][0] and "files_not_searched" not in checks
     for said in ("logtail_check_point", stray, "the watch broke", "fs.protected_regular is 0"):
         assert any(said in n for n in summary["notices"])
     assert summary["env"]["hardware"]["fs_protected"]["protected_regular"] == 0

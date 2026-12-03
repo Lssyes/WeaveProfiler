@@ -31,8 +31,8 @@ used and the sudo mode is turned off on this machine (`turn_sudo_off`): the one
 thing remembered between calls, in the caller's own 0700 cache directory, until
 a person deletes it. Where a report or a temporary file might hold values of the
 job's environment is noted, never judged (user's decisions 39 and 42): root's new
-entries under the shared temporary directories, the values found in them, the
-kernel's protections of such directories.
+entries under the shared temporary directories, the kernel's protections of such
+directories. Their contents are never read.
 """
 
 import json
@@ -62,7 +62,7 @@ LAUNCH_FILE = "launch.json"  # in the raw directory: what the launcher saw insid
 COLLECTOR_FILE = "collector.json"
 ENV_FILE = "env.json"  # in the raw directory, 0600: the program's environment, while it starts
 NOT_THE_CALLER = 97  # the exit status of a program step that refused to start (`_enter`)
-RAW_DIR = "raw"  # inside the run's out_dir: the runner's search for secrets sees the report
+RAW_DIR = "raw"  # inside the run's out_dir (0700): the report never leaves the work directory
 _ENGINE_ROOT = str(Path(weaveprof.__file__).resolve().parent.parent)
 
 
@@ -74,9 +74,8 @@ def command_prefix(
     full_sudo: bool = False,
 ) -> list[str]:
     """The command to put in front of the tested program: it starts `launch`. The raw
-    collection goes in the run's `out_dir` (RAW_DIR), so that the runner's search for
-    secrets in what a run left covers the collector's report too, before `read`
-    deletes it."""
+    collection goes in the run's `out_dir` (RAW_DIR), in the caller's 0700 working
+    directory, which `read` deletes it from."""
     starter = (
         f"import sys; sys.path.insert(0, {_ENGINE_ROOT!r}); "
         "from weaveprof import capture; capture._main()"
@@ -256,15 +255,6 @@ def _login_groups(uid: int, gid: int) -> list[int]:
     if sys.platform.startswith("linux"):
         return sorted(set(os.getgrouplist(pwd.getpwuid(uid).pw_name, gid)))
     return sorted(set(os.getgroups()))
-
-
-def raw_files(out_dir: Path) -> list[Path]:
-    """The raw collection's files, to search for secrets before `read` deletes them. A
-    collector's report can hold other processes' environments (the trace tool does,
-    on a machine shared with them): it never leaves the run's directory, and what is found in it is
-    reported by name only."""
-    raw_dir = out_dir / RAW_DIR
-    return sorted(p for p in raw_dir.rglob("*") if p.is_file()) if raw_dir.exists() else []
 
 
 def read(platform: Platform, out_dir: Path) -> CaptureData:
@@ -447,19 +437,12 @@ def new_root_entries(before: dict[str, tuple], after: dict[str, tuple]) -> list[
 class RaisedWatch:
     """While a raised run lasts, and until its root processes have all ended: every period,
     root's entries under WATCHED and the collector's shared tree that were not there before,
-    each noted once, when first seen: path, kind, owner, mode, and for a regular file of the
-    collector's family of names (no one else's files are read), which secret-looking values
-    it holds (`values(path)` -> (names, how many values were known);
-    the pipeline gives the runner's search). Contents are otherwise never read. An error
-    inside the watch is kept and said (`stop`)."""
+    each noted once, when first seen: path, kind, owner, mode. Contents are never read. An
+    error inside the watch is kept and said (`stop`)."""
 
-    def __init__(
-        self, platform: Platform, skip: Path, values=None, period=WATCH_PERIOD_S, owner: int = 0
-    ):
-        vendor = vendor_of(platform)
-        self.watched = (*WATCHED, (vendor.raised_shared_tree, 6))
-        self.family = vendor.raised_family  # only the collector's files are searched for values
-        self.skip, self.values, self.period, self.owner = skip, values, period, owner
+    def __init__(self, platform: Platform, skip: Path, period=WATCH_PERIOD_S, owner: int = 0):
+        self.watched = (*WATCHED, (vendor_of(platform).raised_shared_tree, 6))
+        self.skip, self.period, self.owner = skip, period, owner
         self.before = root_entries(skip, self.watched, owner)
         self.seen: dict[str, dict] = {}
         self.error: str | None = None
@@ -497,14 +480,6 @@ class RaisedWatch:
                 "kind": "directory" if is_dir else "file",
                 "regular": stat.S_ISREG(st.st_mode),
             } | file_facts(st)
-            ours = self.family.search(os.path.basename(path))
-            if record["regular"] and ours and self.values is not None:
-                try:
-                    names, count = self.values(Path(path))
-                except OSError as error:
-                    record["values"] = f"not searched: {error.strerror or error}"
-                else:
-                    record["values_held"], record["values_checked"] = list(names), count
             self.seen[path] = record
 
     def stop(self) -> str | None:
@@ -594,8 +569,8 @@ def after_raised(
     - notices (user's decisions 39 and 42: where values of the job's environment might be
       is said, never a reason to stop): the temporary directory the collector gave its
       injection (noted by the program's first step, ENTER_FILE) when it is not the run's
-      own; root's entries `watched` while the run lasted (`RaisedWatch.seen`), with the
-      names of the values found in them; root's other entries new since `before` (taken
+      own; root's entries `watched` while the run lasted (`RaisedWatch.seen`); root's other
+      entries new since `before` (taken
       before the run, `skip` left out).
 
     Whether the directories made beforehand are still the caller's, and sudo's own lines,
@@ -646,8 +621,6 @@ def after_raised(
         what = f"{path}: root's {record['kind']}, mode {record.get('mode')}, seen while the run "
         what += f"lasted, at {record['first_seen_s']} s"
         what += ", still there" if os.path.lexists(path) else ", gone now"
-        if record.get("values_held"):
-            what += f"; it held the values of {record['values_held']}"
         notes.append(record | {"what": what})
     notes += [
         f for f in new_root_entries(before, root_entries(skip)) if f.get("path") not in watched

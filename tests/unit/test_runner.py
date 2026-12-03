@@ -99,7 +99,7 @@ def test_the_program_gets_the_allow_list_not_the_login_environment(copy, monkeyp
     assert f"HOME = {copy.parent / 'home-orig'}" in text
     assert "engine not importable" in text
     assert f"helper at {copy.parent / 'helper' / 'weaveprof' / 'runonce'}" in text
-    assert outcome.leaked == () and outcome.exit_code == 0 and outcome.started
+    assert outcome.exit_code == 0 and outcome.started
 
 
 def test_the_plan_is_written_and_each_process_result_collected(copy):
@@ -148,19 +148,6 @@ def test_a_wrap_that_ends_before_the_program_starts_is_reported(copy):
         copy, spec(wrap=["/bin/sh", "-c", "exit 125"]), RunPlan(calls=1), [], {}, copy.parent / "r5"
     )
     assert not outcome.started and outcome.exit_code == 125 and outcome.processes == ()
-
-
-def test_a_secret_that_reaches_the_files_is_named_but_not_shown(copy, monkeypatch):
-    monkeypatch.setenv("WEAVEPROF_API_KEY", "abcdef123456")
-    outcome = runner.run(
-        copy,
-        spec(env={"PASSED_ON": "abcdef123456"}, run=(sys.executable, "run_once.py", "PASSED_ON")),
-        RunPlan(calls=1),
-        [],
-        {},
-        copy.parent / "r6",
-    )
-    assert outcome.leaked == ("WEAVEPROF_API_KEY",)
 
 
 def test_clean_removes_only_a_working_directory_of_the_engine(copy, tmp_path):
@@ -332,15 +319,6 @@ def test_a_directory_the_engine_did_not_make_is_never_marked(tmp_path, copy):
     assert runner.make_copy(source, inputs, copy.parent, "inst").is_dir()  # already the engine's
 
 
-def test_a_large_log_is_searched_in_pieces_and_saved_buffers_are_not(tmp_path, monkeypatch):
-    monkeypatch.setattr(runner, "_CHUNK", 16)
-    log, records = tmp_path / "run.log", tmp_path / "records.bin"
-    log.write_bytes(b"x" * 10 + b"log-secret-1234" + b"y" * 80)  # across a piece's edge
-    records.write_bytes(b"bin-secret-5678")
-    environ = {"LOG_TOKEN": "log-secret-1234", "BIN_TOKEN": "bin-secret-5678"}
-    assert runner.leaked([log, records], environ) == ("LOG_TOKEN",)
-
-
 H20_SECRET_NAMES = (  # names only: found on H20 in nsys's report (review-18, c05)
     "ACCESS_KEY",
     "ALIYUN_API_KEY",
@@ -354,21 +332,18 @@ H20_SECRET_NAMES = (  # names only: found on H20 in nsys's report (review-18, c0
 
 
 @pytest.mark.parametrize("name", H20_SECRET_NAMES)
-def test_the_secret_names_seen_on_h20_are_known_and_kept_out(tmp_path, name):
-    """Every name nsys's report held values for on H20: searched for by value, and kept
-    out of the program's environment."""
+def test_the_secret_names_seen_on_h20_are_known_and_kept_out(name):
+    """Every name nsys's report held values for on H20 is kept out of the program's
+    environment."""
     assert runner.SECRET_NAME.search(name)
     assert not runner._allowed(name)
-    report = tmp_path / "collect.nsys-rep"
-    report.write_bytes(b"\x00junk" + b"fake-value-for-the-test" + b"\x00")
-    assert runner.leaked([report], {name: "fake-value-for-the-test"}) == (name,)
 
 
 def test_xauthority_is_a_path_not_a_secret(tmp_path):
     log = tmp_path / "run.log"
     log.write_text("display auth in /home/me/.Xauthority\n")
     environ = {"XAUTHORITY": "/home/me/.Xauthority", "GH_AUTH": "/home/me/.Xauthority"}
-    assert runner.leaked([log], environ) == ("GH_AUTH",)
+    assert runner.mask([log], environ) == {log: ("GH_AUTH",)}
 
 
 def test_the_programs_group_is_taken_once_so_a_reused_process_number_is_never_killed(copy):

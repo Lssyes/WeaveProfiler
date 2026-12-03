@@ -57,14 +57,6 @@ SUDO_PRECREATED = ("nvidia", "nvidia/nsight_systems", "nvidia/nsight_systems/tel
 # its own TMPDIR does not touch it (V1); it is watched while a raised run lasts, and root's new
 # entries there are noted.
 SHARED_TREE = "/tmp/nvidia"
-# Names of what nsys makes (base names, any case): seen on H20 in V1 and in the run as the user.
-# Two of them a raised nsys puts outside its TMPDIR while it collects, whatever TMPDIR says:
-# /tmp/injection_config_<8 hex> and /dev/shm/sem.NSys-process_waiter-... (644, gone at the end).
-# Only files of these names are searched for values while a raised run is watched.
-FAMILY = re.compile(
-    r"^(nsys|injection_config_|sem\.nsys|quadd|telemetry-)|\.(qdstrm|nsys-rep|sqlite|qdlog)$",
-    re.IGNORECASE,
-)
 # The sudo mode needs the caller to have full password-free sudo (review 24): only there is
 # root writing temporary files into a directory the caller (the program) may write no
 # step up. Elsewhere it is not offered.
@@ -87,7 +79,6 @@ class Nvidia:
     raised_temp = SUDO_TMP  # the raised collector's TMPDIR, inside the run's raw directory
     raised_precreated = SUDO_PRECREATED
     raised_shared_tree = SHARED_TREE
-    raised_family = FAMILY
     # What nsys tells its injection to use as temporary directory: noted by the program's first
     # step (capture._enter); said when it is not the run's own.
     agent_temp_variable = "NSYS_AGENT_TMP_DIR"
@@ -154,7 +145,8 @@ class Nvidia:
     def hardware_devices(self, env: Mapping[str, str]) -> list[tuple[int, str]]:
         """The devices the run sees, as (physical index, UUID): what --gpu-metrics-devices
         takes, from the visible-devices variable the lock set (indices or UUIDs). sudo
-        clears that variable, so the indices are worked out here, as the caller."""
+        clears that variable, so the indices are worked out here, as the caller. A token of
+        digits is an index only: on H20, GPU 6's UUID starts with 3 (S3 of PR 14b)."""
         listed = subprocess.run(
             ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
             capture_output=True,
@@ -170,7 +162,10 @@ class Nvidia:
             return every
         found = []
         for token in (t.strip() for t in visible.split(",") if t.strip()):
-            match = [d for d in every if str(d[0]) == token or _uuid(d[1]).startswith(_uuid(token))]
+            if token.isdigit():
+                match = [d for d in every if d[0] == int(token)]
+            else:
+                match = [d for d in every if _uuid(d[1]).startswith(_uuid(token))]
             if len(match) != 1:
                 raise ValueError(
                     f"{self.devices_variable} names {token!r}: not one GPU of this machine"
